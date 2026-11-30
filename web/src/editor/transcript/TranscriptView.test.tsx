@@ -11,7 +11,7 @@ import type { EditorStore } from "../core/store";
 import { createTestStore, FIXTURE, type TestStoreOptions } from "../testing";
 import type { PauseCommands } from "./pauseCommands";
 import { blockRenders } from "./renderStats";
-import { TranscriptView } from "./TranscriptView";
+import { ANNOUNCE_DELAY_MS, TranscriptView } from "./TranscriptView";
 
 const start = (i: number) => FIXTURE.words[i]?.start_ms ?? -1;
 const word = (i: number) => document.querySelector<HTMLElement>(`[data-word="${i}"]`);
@@ -71,7 +71,7 @@ describe("rendering", () => {
   });
 
   it("hides cut words behind a ⋯ marker that expands on click", async () => {
-    const { user } = setup({ cuts: [{ kind: "words", start_word: 5, end_word: 7 }] });
+    const { user, store } = setup({ cuts: [{ kind: "words", start_word: 5, end_word: 7 }] });
     const toggle = screen.getByRole("button", { name: "Hide cut words" });
     await user.click(toggle);
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
@@ -83,6 +83,12 @@ describe("rendering", () => {
     await user.click(run);
     expect(w(5).hasAttribute("data-cut")).toBe(true);
     expect(document.querySelector("[data-run]")).toBeNull();
+    // Cutting the word just before the open run keeps it open.
+    act(() => {
+      store.cutWords({ start: 4, end: 5 });
+    });
+    expect(w(4).hasAttribute("data-cut")).toBe(true);
+    expect(w(5).hasAttribute("data-cut")).toBe(true);
     // Turning it off and on collapses again.
     await user.click(toggle);
     await user.click(toggle);
@@ -133,6 +139,35 @@ describe("rendering", () => {
 });
 
 describe("pause markers", () => {
+  it("disables a cut pause next to a cut word, and P says why", async () => {
+    const { store, user } = setup({ cuts: [...fixturePauseCuts(), { kind: "words", start_word: 13, end_word: 14 }] });
+    const marker = pause(14) as HTMLElement;
+    expect(store.getState().cuts.some((c) => c.kind === "pause" && c.gap === 14)).toBe(true);
+    expect(marker.hasAttribute("data-cut")).toBe(true);
+    expect(marker.hasAttribute("data-disabled")).toBe(true);
+    expect(marker.title).toBe("Restore the neighbouring word first to restore this pause");
+    const cuts = store.getState().cuts;
+    await user.click(marker);
+    expect(store.getState().cuts).toBe(cuts);
+    await user.click(w(13));
+    await user.keyboard("p");
+    expect(store.getState().cuts).toBe(cuts);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe("Restore the neighbouring word first to restore this pause");
+    });
+  });
+
+  it("cutting the word before a block re-renders that block's pause marker", () => {
+    const { store } = setup({ cuts: fixturePauseCuts() });
+    expect(pause(14)?.hasAttribute("data-disabled")).toBe(false);
+    const before = blockRenders();
+    act(() => {
+      store.cutWords({ start: 13, end: 14 });
+    });
+    expect(pause(14)?.hasAttribute("data-disabled")).toBe(true);
+    expect(blockRenders() - before).toBe(2); // block 0 (word 13) and block 1 (gap 14)
+  });
+
   it("restores a cut pause on click (one undo step)", async () => {
     const { store, user } = setup({ cuts: fixturePauseCuts() });
     await user.click(pause(14) as HTMLElement);
@@ -159,6 +194,17 @@ describe("pause markers", () => {
     expect(restorePause).toHaveBeenCalledWith(14);
   });
 
+  it("with the core commands, a cut pause next to a cut word can be restored", async () => {
+    const restorePause = vi.fn<(gap: number) => boolean>(() => true);
+    const { user } = setup({
+      cuts: [...fixturePauseCuts(), { kind: "words", start_word: 13, end_word: 14 }],
+      wrap: (store): EditorStore & PauseCommands => ({ ...store, cutPause: () => true, restorePause }),
+    });
+    expect(pause(14)?.hasAttribute("data-disabled")).toBe(false);
+    await user.click(pause(14) as HTMLElement);
+    expect(restorePause).toHaveBeenCalledWith(14);
+  });
+
   it("can't cut a single kept pause until the core has the command, and says so", async () => {
     const { store, user } = setup();
     const marker = pause(23) as HTMLElement;
@@ -177,11 +223,14 @@ describe("pause markers", () => {
     await waitFor(() => {
       expect(screen.getByRole("status").textContent).toBe("Pause restored");
     });
-    // No pause after word 12: P passes the key on and changes nothing.
+    // No pause after word 12: P changes nothing and says so.
     await user.click(w(12));
     const cuts = store.getState().cuts;
     await user.keyboard("p");
     expect(store.getState().cuts).toBe(cuts);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe("No pause after the selection");
+    });
   });
 });
 
@@ -220,10 +269,12 @@ describe("mouse selection", () => {
   });
 
   it("double-click selects the sentence", async () => {
-    const { store, user } = setup();
+    const { store, clock, user } = setup();
     await user.dblClick(w(10));
     // "You know, it was my first talk."
     expect(store.getState().selection).toEqual({ anchor: 7, focus: 13 });
+    // The first click seeks; the second click of the double-click doesn't.
+    expect(clock.callsOf("seekSource")).toEqual([["seekSource", start(10)]]);
   });
 });
 
@@ -385,6 +436,19 @@ describe("auto-scroll", () => {
     expect(scrolls.mock.contexts.at(-1)).toBe(w(4));
   });
 
+  it("a scroll of something outside the transcript doesn't stop following", () => {
+    const { clock } = setup();
+    act(() => {
+      clock.play();
+    });
+    const other = document.createElement("div");
+    document.body.append(other);
+    now += 1000;
+    fireEvent.scroll(other);
+    expect(screen.queryByRole("button", { name: "Follow playback" })).toBeNull();
+    other.remove();
+  });
+
   it("scrolling while paused doesn't stop following", () => {
     setup();
     now += 1000;
@@ -407,6 +471,24 @@ describe("auto-scroll", () => {
 });
 
 describe("accessibility", () => {
+  it("doesn't announce a range the user has already moved away from", async () => {
+    const { user, list } = setup();
+    list().focus();
+    await user.keyboard("{ArrowRight}{Shift>}{ArrowRight}{ArrowRight}{/Shift}{ArrowRight}");
+    await new Promise((resolve) => setTimeout(resolve, ANNOUNCE_DELAY_MS + 150));
+    expect(screen.getByRole("status").textContent).toBe("");
+  });
+
+  it("shows the focus ring when keys follow a mouse focus", async () => {
+    const { user, list } = setup();
+    await user.click(w(3));
+    expect(list().hasAttribute("data-keyboard")).toBe(false);
+    await user.keyboard("{ArrowRight}");
+    expect(list().hasAttribute("data-keyboard")).toBe(true);
+    await user.click(w(6));
+    expect(list().hasAttribute("data-keyboard")).toBe(false);
+  });
+
   it("is a labelled, focusable, multi-select listbox of words with a polite status", () => {
     const { list } = setup();
     const box = list();

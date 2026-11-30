@@ -37,14 +37,33 @@ export function pauseState(gap: number, cutMask: Uint8Array, pauseCut: ReadonlyS
   return pauseCut.has(gap) ? "cut" : "kept";
 }
 
-/** What clicking the marker would do, or null when it can't. */
-export function pauseAction(store: EditorStore, gap: number): "cut" | "restore" | null {
-  const { cutMask, cuts } = store.getState();
-  const state = pauseState(gap, cutMask, pauseCutGaps(cuts));
+export type PauseAction = "cut" | "restore";
+
+/**
+ * What clicking gap g's marker would do, or null when it can't, from the view's data.
+ * `hasCommands`: the store has cutPause/restorePause.
+ */
+export function pauseActionFor(gap: number, cutMask: Uint8Array, pauseCut: ReadonlySet<number>, hasCommands: boolean): PauseAction | null {
+  const state = pauseState(gap, cutMask, pauseCut);
   if (state === "in-word-cut") return null;
-  if (hasPauseCommands(store)) return state === "cut" ? "restore" : "cut";
+  if (hasCommands) return state === "cut" ? "restore" : "cut";
+  // The restoreWords fallback is exact only when neither neighbour is cut.
   if (state === "cut") return cutMask[gap - 1] === 0 && cutMask[gap] === 0 ? "restore" : null;
   return null;
+}
+
+/** Why a marker can't be toggled (for its tooltip and the P key's status message). */
+export function pauseBlockedReason(gap: number, cutMask: Uint8Array, pauseCut: ReadonlySet<number>): string {
+  const state = pauseState(gap, cutMask, pauseCut);
+  if (state === "in-word-cut") return "This pause is inside cut words";
+  if (state === "cut") return "Restore the neighbouring word first to restore this pause";
+  return "Cutting one pause isn’t available yet: use “Remove pauses” in the toolbar";
+}
+
+/** What clicking the marker would do, or null when it can't. */
+export function pauseAction(store: EditorStore, gap: number): PauseAction | null {
+  const { cutMask, cuts } = store.getState();
+  return pauseActionFor(gap, cutMask, pauseCutGaps(cuts), hasPauseCommands(store));
 }
 
 /** Toggle the cut of the pause in gap g. True if the cuts changed. */

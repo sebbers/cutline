@@ -1,6 +1,6 @@
 /**
  * The floating toolbar over a selection: Cut / Restore / Play from here. Positioned above
- * the first selected word (below it near the top edge) by measuring the DOM after each
+ * the focus end of the selection, where the user is working (below it near the top edge), by measuring the DOM after each
  * render; no state, so moving it never re-renders anything.
  */
 import { useLayoutEffect, useRef } from "react";
@@ -18,19 +18,21 @@ export interface MiniToolbarProps {
   /** Inclusive selection bounds. */
   lo: number;
   hi: number;
+  /** The selection focus (the end the user moves). */
+  focus: number;
   wordId: (i: number) => string;
 }
 
 const GAP_PX = 6;
 
-export function MiniToolbar({ store, clock, words, cutMask, lo, hi, wordId }: MiniToolbarProps) {
+export function MiniToolbar({ store, clock, words, cutMask, lo, hi, focus, wordId }: MiniToolbarProps) {
   const ref = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     const bar = ref.current;
     const host = bar?.parentElement;
     if (!bar || !host) return;
-    const anchor = document.getElementById(wordId(lo)) ?? document.getElementById(wordId(hi));
+    const anchor = document.getElementById(wordId(focus)) ?? document.getElementById(wordId(lo));
     if (anchor === null) {
       bar.style.visibility = "hidden";
       return;

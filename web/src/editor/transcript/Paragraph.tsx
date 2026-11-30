@@ -8,7 +8,7 @@ import { memo, type ReactNode } from "react";
 import type { TranscriptWord } from "../../api/types";
 import { formatSeconds } from "../core/format";
 import type { Block, Layout } from "./layout";
-import { pauseState } from "./pauseCommands";
+import { pauseActionFor, pauseBlockedReason, pauseState, type PauseAction, type PauseState } from "./pauseCommands";
 import { countBlockRender } from "./renderStats";
 import styles from "./TranscriptView.module.css";
 
@@ -24,7 +24,7 @@ export interface ParagraphProps {
   /** The selection focus if it is in this block, else -1. */
   focus: number;
   hideCut: boolean;
-  /** Start indices of cut runs the user expanded in hide-cut mode. */
+  /** Word indices of cut runs the user expanded in hide-cut mode (a run shows if any of its words is here). */
   expanded: ReadonlySet<number>;
   /** False until the store can cut a single pause (see pauseCommands.ts). */
   canCutPause: boolean;
@@ -64,23 +64,23 @@ function equal(p: ParagraphProps, q: ParagraphProps): boolean {
   );
 }
 
-function PauseMarker({ gap, ms, state, canCut }: { gap: number; ms: number; state: ReturnType<typeof pauseState>; canCut: boolean }) {
+interface PauseMarkerProps {
+  gap: number;
+  ms: number;
+  state: PauseState;
+  action: PauseAction | null;
+  blocked: string;
+}
+
+function PauseMarker({ gap, ms, state, action, blocked }: PauseMarkerProps) {
   const label = formatSeconds(ms).replace(" ", "");
-  const toggleable = state === "cut" || (state === "kept" && canCut);
-  const title =
-    state === "in-word-cut"
-      ? "This pause is inside cut words"
-      : state === "cut"
-        ? "Cut pause: click to restore (P)"
-        : canCut
-          ? "Click to cut this pause (P)"
-          : "Use “Remove pauses” in the toolbar to shorten pauses";
+  const title = action === "restore" ? "Cut pause: click to restore (P)" : action === "cut" ? "Click to cut this pause (P)" : blocked;
   return (
     <span
       className={styles.pause}
       data-pause={gap}
       data-cut={state === "kept" ? undefined : ""}
-      data-disabled={toggleable ? undefined : ""}
+      data-disabled={action === null ? "" : undefined}
       title={title}
       aria-hidden="true"
     >
@@ -101,13 +101,16 @@ function ParagraphImpl(props: ParagraphProps) {
       let runEnd = i;
       while (runEnd < block.end && cutMask[runEnd] === 1) runEnd += 1;
       const touchesSelection = selLo !== -1 && selLo < runEnd && selHi >= i;
-      if (!expanded.has(i) && !touchesSelection) {
+      let isExpanded = false;
+      for (let k = i; k < runEnd && !isExpanded; k += 1) isExpanded = expanded.has(k);
+      if (!isExpanded && !touchesSelection) {
         const count = runEnd - i;
         out.push(
           <span
             key={`run${i}`}
             className={styles.collapsed}
             data-run={i}
+            data-run-end={runEnd}
             title={`${count} cut ${count === 1 ? "word" : "words"}: click to show`}
             aria-hidden="true"
           >
@@ -126,7 +129,11 @@ function ParagraphImpl(props: ParagraphProps) {
     const pause = i > 0 ? (layout.pauseMs[i] ?? 0) : 0;
     const pState = pause > 0 ? pauseState(i, cutMask, pauseCut) : "kept";
     const filler = layout.fillerMask[i] === 1;
-    if (pause > 0) out.push(<PauseMarker key={`p${i}`} gap={i} ms={pause} state={pState} canCut={canCutPause} />, " ");
+    if (pause > 0) {
+      const action = pauseActionFor(i, cutMask, pauseCut, canCutPause);
+      const blocked = action === null ? pauseBlockedReason(i, cutMask, pauseCut) : "";
+      out.push(<PauseMarker key={`p${i}`} gap={i} ms={pause} state={pState} action={action} blocked={blocked} />, " ");
+    }
     const notes: string[] = [];
     if (cut) notes.push("cut");
     if (filler) notes.push("filler");
@@ -143,14 +150,20 @@ function ParagraphImpl(props: ParagraphProps) {
         data-cut={cut ? "" : undefined}
         data-filler={filler ? "" : undefined}
         data-selected={selected ? "" : undefined}
-        data-sel-end={selected && i === selHi ? "" : undefined}
         data-focus={i === focus ? "" : undefined}
         className={styles.word}
       >
         {w.text}
         {notes.length > 0 && <span className="visually-hidden">{` (${notes.join(", ")})`}</span>}
       </span>,
-      " ",
+      // The space between two selected words is part of the selection band.
+      selected && i < selHi ? (
+        <span key={`s${i}`} className={styles.space} data-selected="">
+          {" "}
+        </span>
+      ) : (
+        " "
+      ),
     );
     i += 1;
   }

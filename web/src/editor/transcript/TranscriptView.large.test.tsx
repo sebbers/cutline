@@ -3,7 +3,7 @@
  * A 60-minute transcript (~9,000 words): it renders, windows and edits within a generous
  * time budget in jsdom, and an edit re-renders only the block it touches.
  */
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createShortcutRegistry } from "../core/shortcuts";
@@ -109,6 +109,9 @@ describe("a 9,000-word transcript", () => {
     expect(block(0).style.height).toBe("240px"); // keeps its measured height
     expect(block(100).hasAttribute("data-unmounted")).toBe(false);
     expect(document.querySelector('[data-word="6000"]')).not.toBeNull();
+    // The hide-cut toggle changes every block's height: measured heights are dropped.
+    fireEvent.click(screen.getByRole("button", { name: "Hide cut words" }));
+    expect(block(0).style.height).toMatch(/em$/);
   });
 
   it("follows playback into a block that isn't mounted", () => {

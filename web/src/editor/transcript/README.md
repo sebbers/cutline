@@ -77,12 +77,15 @@ words come from core `findFillers` and get a soft underline highlight.
   rest are empty wrappers that keep the height they had when they left (or an estimate
   from their character count), so the scrollbar doesn't jump. The blocks holding the
   selection focus and the playhead are always mounted. Without IntersectionObserver
-  (jsdom) the first 8 blocks mount. A 9,000-word transcript is ~150 blocks.
+  (jsdom) the first 8 blocks mount. Measured heights belong to one container width
+  (a ResizeObserver clears them on resize, and the hide-cut toggle clears them too);
+  estimates use the measured width and font size. A 9,000-word transcript is ~150 blocks.
 - **One edit, one block.** `Paragraph` is `memo` with a comparator that looks only at its
   own slice of the cut mask, the pause cuts, the selection (clipped to the block) and the
   expanded ⋯ runs. Events are delegated to the root, so blocks take no handler props.
-- **Playhead.** `useClockFrame` toggles a `data-playing` attribute on the word's element
-  (found by id). No React state changes per frame; the only render is when the playhead
+- **Playhead.** `useClockFrame` toggles a `data-playing` attribute on the word's element,
+  which is cached in a ref (looked up only when the word changes, or after a commit
+  that remounted its block). No React state changes per frame; the only render is when the playhead
   enters a block that isn't mounted (once per block).
 
 ### Selection: own pointer handling, not native text selection
@@ -111,7 +114,8 @@ J/K/L, Escape, undo/redo) work as they are. The view adds:
 
 While playing, the current word is kept between 80 px from the top and 180 px from the
 bottom of the viewport (the player bar is sticky there); when it leaves, it scrolls to
-the centre. A scroll the view didn't make, or a selection change that isn't a plain click
+the centre (`.word` has matching `scroll-margin`s). A scroll the view didn't make, of the
+page or of a container holding the transcript (not, say, the waveform), or a selection change that isn't a plain click
 (drag, Shift-click, keyboard), turns following off and shows **Follow playback**, which
 turns it back on. Starting playback again also resumes following. Scrolling while paused
 changes nothing.
@@ -119,7 +123,8 @@ changes nothing.
 ### Hide cut words
 
 The **Hide cut words** toggle collapses each run of cut words to a ⋯ marker; clicking it
-shows that run. A run the selection touches is always shown, so keyboard moves never land
+shows that run. The view remembers every word of an opened run, so cutting a word next to
+it doesn't close it again. A run the selection touches is always shown, so keyboard moves never land
 on a hidden word.
 
 ### Accessibility
@@ -133,7 +138,27 @@ on a hidden word.
 - A polite `status` region announces range selections ("3 words selected") and edits
   made from the transcript ("2 words cut", "Pause restored"), debounced so arrow-key
   repeats don't flood it.
-- The listbox and the focus word have visible focus rings.
+- The listbox and the focus word have visible focus rings, also when keys follow a mouse
+  focus (a `data-keyboard` attribute set on keydown, cleared on mousedown).
+- P always answers: it toggles the pause after the selection, or the status says why it
+  can't ("No pause after the selection", "Restore the neighbouring word first to restore
+  this pause"). A pause marker that can't be toggled is styled as disabled with the same
+  reason as its tooltip; markers and P share `pauseActionFor`.
+- A selection change cancels any pending announcement, so a range the user has already
+  left is never read out.
+
+### Contrast (light / dark, WCAG)
+
+| Element | Colours | Ratio |
+|---|---|---|
+| Cut word | cut on surface | 4.81 / 6.01 |
+| Selected cut word | cut-hover on accent-soft | 5.37 / 5.94 |
+| Cut pause, ⋯ marker | cut-hover on cut-soft | 5.20 / 6.49 |
+| Kept pause marker | text-subtle on surface | 5.61 / 5.50 |
+| Selection cue (underline) | accent on surface / on accent-soft | 6.28 / 6.89, 5.38 / 5.52 |
+| Selected text | text on accent-soft | 14.5 / 11.6 |
+| Playing word | text on 28 % accent tint | 11.1 / 8.63 |
+| Focus ring | focus on surface / on accent-soft | 5.09 / 7.23, 4.36 / 5.80 |
 
 ## Core change requests
 

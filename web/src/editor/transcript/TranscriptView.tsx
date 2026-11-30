@@ -20,7 +20,7 @@ import { wordIndexAt } from "../core/words";
 import { buildLayout, sentenceAt } from "./layout";
 import { centerX, lineTarget } from "./lineMove";
 import { MiniToolbar } from "./MiniToolbar";
-import { hasPauseCommands, pauseAction, pauseCutGaps, togglePause } from "./pauseCommands";
+import { hasPauseCommands, pauseAction, pauseBlockedReason, pauseCutGaps, togglePause } from "./pauseCommands";
 import { Paragraph } from "./Paragraph";
 import styles from "./TranscriptView.module.css";
 import { useVisibleBlocks } from "./useVisibleBlocks";
@@ -38,9 +38,16 @@ const FOLLOW_BOTTOM_PX = 180;
 /** Scroll events this soon after our own scroll are ours, not the user's. */
 const PROGRAMMATIC_SCROLL_MS = 250;
 export const ANNOUNCE_DELAY_MS = 450;
-/** Height estimate of an unmounted block: lines of ~70 characters at the transcript's line height. */
-const EST_CHARS_PER_LINE = 70;
+/** Height estimate of an unmounted block: its characters at ~0.5 em each, at the transcript's line height. */
+const EST_CHAR_EM = 0.5;
 const EST_LINE_EM = 1.8;
+const FALLBACK_CHARS_PER_LINE = 70;
+
+function estimateHeight(chars: number, width: number, fontPx: number): string {
+  if (width <= 0 || fontPx <= 0) return `${Math.max(1, Math.ceil(chars / FALLBACK_CHARS_PER_LINE)) * EST_LINE_EM}em`;
+  const perLine = Math.max(10, Math.floor(width / (fontPx * EST_CHAR_EM)));
+  return `${Math.round(Math.max(1, Math.ceil(chars / perLine)) * EST_LINE_EM * fontPx)}px`;
+}
 const EMPTY: ReadonlySet<number> = new Set();
 
 function scrollIntoViewSafe(el: Element, block: ScrollLogicalPosition): void {
@@ -66,11 +73,9 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
   const cutMask = useEditorState(store, (s) => s.cutMask);
   const cuts = useEditorState(store, (s) => s.cuts);
   const selection = useEditorState(store, (s) => s.selection);
-  const playing = useSyncExternalStore(
-    (l) => clock.subscribe(l),
-    () => clock.state.playing,
-    () => clock.state.playing,
-  );
+  const subscribeClock = useCallback((listener: () => void) => clock.subscribe(listener), [clock]);
+  const playingSnapshot = useCallback(() => clock.state.playing, [clock]);
+  const playing = useSyncExternalStore(subscribeClock, playingSnapshot, playingSnapshot);
 
   const layout = useMemo(() => buildLayout(words, durationMs), [words, durationMs]);
   const pauseCut = useMemo(() => pauseCutGaps(cuts), [cuts]);
@@ -91,6 +96,8 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
   const liveRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const activeRef = useRef(-1);
+  /** The element of the playing word, cached so frames don't look it up. */
+  const activeElRef = useRef<HTMLElement | null>(null);
   const wasPlayingRef = useRef(false);
   const playBlockRef = useRef(-1);
   const programmaticUntil = useRef(0);
@@ -129,8 +136,18 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
 
   // The user scrolling while playing stops follow mode; "Follow playback" brings it back.
   useEffect(() => {
-    const onScroll = () => {
+    const onScroll = (e: Event) => {
       if (performance.now() < programmaticUntil.current) return;
+      // Only the page's scroll, or a scroll container holding the transcript, counts.
+      const t = e.target;
+      // (A non-Node target is the window itself.)
+      const ours =
+        !(t instanceof Node) ||
+        t === document ||
+        t === document.documentElement ||
+        t === document.body ||
+        (listRef.current !== null && t.contains(listRef.current));
+      if (!ours) return;
       if (clock.state.playing && followRef.current) setFollowing(false);
     };
     window.addEventListener("scroll", onScroll, { capture: true, passive: true });
@@ -144,8 +161,10 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
   const setActive = useCallback(
     (i: number) => {
       if (i === activeRef.current) return;
-      byId(activeRef.current)?.removeAttribute("data-playing");
-      byId(i)?.setAttribute("data-playing", "");
+      activeElRef.current?.removeAttribute("data-playing");
+      const el = byId(i);
+      el?.setAttribute("data-playing", "");
+      activeElRef.current = el;
       activeRef.current = i;
     },
     [byId],
@@ -160,7 +179,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
     const changed = i !== activeRef.current;
     if (changed) setActive(i);
     if (i < 0 || !isPlaying || !followRef.current || drag.current !== null) return;
-    const el = byId(i);
+    const el = activeElRef.current;
     if (el !== null) {
       if (changed || started) keepInView(el);
       return;
@@ -173,16 +192,20 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
     }
   });
 
-  // After any commit, re-apply the highlight (a block may have remounted).
+  // After any commit, re-resolve the playing word's element if its block (un)mounted.
   useLayoutEffect(() => {
-    byId(activeRef.current)?.setAttribute("data-playing", "");
+    const cached = activeElRef.current;
+    if (cached?.isConnected === true) return;
+    const el = byId(activeRef.current);
+    el?.setAttribute("data-playing", "");
+    activeElRef.current = el;
   });
   // Follow into a block that was just mounted for the playhead.
   useLayoutEffect(() => {
     if (playBlock < 0 || !followRef.current) return;
-    const el = byId(activeRef.current);
+    const el = activeElRef.current;
     if (el !== null) keepInView(el);
-  }, [playBlock, byId, keepInView]);
+  }, [playBlock, keepInView]);
 
   // The selection focus stays visible (keyboard moves, selections made elsewhere).
   useLayoutEffect(() => {
@@ -213,10 +236,15 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
       last = s;
       // Only announce what the user did here; the page toolbar announces its own actions.
       const inside = viewRef.current?.contains(document.activeElement) === true;
-      if (s.selection !== prev.selection && s.selection !== null) {
-        if (!clickSelect.current && clock.state.playing && followRef.current) setFollowing(false);
-        const count = Math.abs(s.selection.anchor - s.selection.focus) + 1;
-        if (count > 1 && inside) announce(`${count} words selected`);
+      if (s.selection !== prev.selection) {
+        // A newer selection makes any pending announcement stale.
+        if (announceTimer.current !== null) clearTimeout(announceTimer.current);
+        announceTimer.current = null;
+        if (s.selection !== null) {
+          if (!clickSelect.current && clock.state.playing && followRef.current) setFollowing(false);
+          const count = Math.abs(s.selection.anchor - s.selection.focus) + 1;
+          if (count > 1 && inside) announce(`${count} words selected`);
+        }
       }
       if (inside && s.cuts !== prev.cuts) {
         const delta = countOnes(s.cutMask) - countOnes(prev.cutMask);
@@ -250,6 +278,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
     const i = wordAt(e.target);
     if (i === null) return;
     e.preventDefault(); // no native text selection
+    listRef.current?.removeAttribute("data-keyboard");
     listRef.current?.focus({ preventScroll: true });
     if (e.detail >= 2) return; // the dblclick handler selects the sentence
     if (e.shiftKey && store.getState().selection !== null) {
@@ -282,12 +311,19 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
     }
     const run = target?.closest<HTMLElement>("[data-run]");
     if (run) {
-      const start = Number(run.dataset.run);
-      setExpanded((prev) => new Set(prev).add(start));
+      // Remember every word of the run, so the run stays open when a cut next to it moves its start.
+      const from = Number(run.dataset.run);
+      const to = Number(run.dataset.runEnd);
+      setExpanded((prev) => {
+        const next = new Set(prev);
+        for (let k = from; k < to; k += 1) next.add(k);
+        return next;
+      });
       return;
     }
     const i = wordAt(target);
-    if (i === null || e.shiftKey || drag.current?.moved === true) return;
+    // e.detail >= 2: the second click of a double-click; the first already sought.
+    if (i === null || e.shiftKey || e.detail >= 2 || drag.current?.moved === true) return;
     clock.seekSource((words[i] as TranscriptWord).start_ms);
   };
 
@@ -295,7 +331,9 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
     const i = wordAt(e.target);
     if (i === null) return;
     const { start, end } = sentenceAt(words, i);
+    clickSelect.current = true;
     store.select(start, end - 1);
+    clickSelect.current = false;
   };
 
   // --- Keyboard (through the shared registry) ----------------------------------------------
@@ -370,11 +408,20 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
     group: "Editing",
     repeat: false,
     run: () => {
-      const s = store.getState().selection;
+      const state = store.getState();
+      const s = state.selection;
       if (s === null) return false;
-      const gap = s.focus + 1;
-      if (gap >= words.length || (layout.pauseMs[gap] ?? 0) === 0 || pauseAction(store, gap) === null) return false;
-      return togglePause(store, gap);
+      const gap = Math.max(s.anchor, s.focus) + 1;
+      if (gap >= words.length || (layout.pauseMs[gap] ?? 0) === 0) {
+        announce("No pause after the selection");
+        return true;
+      }
+      if (pauseAction(store, gap) === null) {
+        announce(pauseBlockedReason(gap, state.cutMask, pauseCutGaps(state.cuts)));
+        return true;
+      }
+      togglePause(store, gap);
+      return true;
     },
   });
 
@@ -394,6 +441,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
           onClick={() => {
             setHideCut((v) => !v);
             setExpanded(EMPTY);
+            windowing.resetHeights();
           }}
         >
           Hide cut words
@@ -434,6 +482,9 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
           aria-describedby={`${idBase}help`}
           tabIndex={0}
           data-hide-cut={hideCut ? "" : undefined}
+          onKeyDown={(e) => {
+            e.currentTarget.setAttribute("data-keyboard", "");
+          }}
           onMouseDown={onMouseDown}
           onMouseMove={onMouseMove}
           onClick={onClick}
@@ -443,7 +494,6 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
             const mounted = windowing.visible.has(block.index) || block.index === focusBlock || block.index === playBlock;
             if (!mounted) {
               const h = windowing.heights.get(block.index);
-              const lines = Math.max(1, Math.ceil(block.chars / EST_CHARS_PER_LINE));
               return (
                 <div
                   key={block.index}
@@ -451,7 +501,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
                   data-block={block.index}
                   data-unmounted=""
                   className={styles.block}
-                  style={{ height: h === undefined ? `${lines * EST_LINE_EM}em` : `${h}px` }}
+                  style={{ height: h === undefined ? estimateHeight(block.chars, windowing.width, windowing.fontPx) : `${h}px` }}
                 />
               );
             }
@@ -478,7 +528,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
           })}
         </div>
         {selection !== null && !dragging && (
-          <MiniToolbar store={store} clock={clock} words={words} cutMask={cutMask} lo={lo} hi={hi} wordId={wordId} />
+          <MiniToolbar store={store} clock={clock} words={words} cutMask={cutMask} lo={lo} hi={hi} focus={focus} wordId={wordId} />
         )}
       </div>
 

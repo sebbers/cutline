@@ -21,7 +21,7 @@ LINT_LIMIT     ?= 600
 
 ALEMBIC := $(UV) run alembic -c api/alembic.ini
 
-.PHONY: help install up down migrate downgrade test test-py test-web contract contract-check lint fmt dev-api dev-web worker
+.PHONY: help install up down migrate downgrade test test-py test-e2e test-web contract contract-check lint fmt dev-api dev-web worker
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-15s %s\n", $$1, $$2}'
@@ -45,8 +45,11 @@ downgrade: ## Roll back every migration
 
 test: test-py test-web ## Run all Python and web tests
 
-test-py: ## Python tests (needs `make up`)
+test-py: ## Python tests, including the backend e2e flow (needs `make up`)
 	$(LIMIT) $(PY_TEST_LIMIT) -- $(UV) run pytest
+
+test-e2e: ## Only the backend end-to-end flow (tests/e2e; also part of test-py)
+	$(LIMIT) 300 -- $(UV) run pytest tests/e2e
 
 test-web: ## Web tests (vitest)
 	cd web && $(LIMIT) $(WEB_TEST_LIMIT) -- $(NPM) test

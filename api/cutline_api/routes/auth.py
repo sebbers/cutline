@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Response, Security, status
 from fastapi.security import APIKeyCookie
 
 from cutline_api.deps import AppSettings, ClientIp, DbErrorGuard, Email, IpLimiter, Pool
-from cutline_api.errors import AUTHED, ApiError, _error
+from cutline_api.errors import AUTHED, CONFLICT_RETRY, ApiError, _error
 from cutline_core.email import EmailUnavailable
 from cutline_core.models import MagicLinkRequest, MagicLinkVerifyRequest, OkResponse, SessionResponse, User
 from cutline_core.models.auth import SESSION_COOKIE
@@ -119,7 +119,7 @@ async def request_magic_link(
         "A token works once, and using it also cancels the address's other outstanding links. "
         "The account is created on first sign-in."
     ),
-    responses={400: _error("Token unknown, used or expired")},
+    responses={400: _error("Token unknown, used or expired"), **CONFLICT_RETRY},
 )
 async def verify_magic_link(
     body: MagicLinkVerifyRequest, response: Response, pool: Pool, settings: AppSettings

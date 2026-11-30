@@ -15,7 +15,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Response, status
 
 from cutline_api.deps import DbErrorGuard, Pool, StorageDep
-from cutline_api.errors import AUTHED, OWNED, ApiError, _error
+from cutline_api.errors import AUTHED, CONFLICT_RETRY, OWNED, ApiError, _error
 from cutline_api.routes.auth import CurrentUser
 from cutline_core.models import Project, ProjectCreate, ProjectList, ProjectUpdate
 from cutline_core.queries import projects as projects_q
@@ -76,7 +76,7 @@ async def get_project(user: CurrentUser, project_id: UUID, pool: Pool) -> Projec
     return project
 
 
-@router.patch("/{project_id}", summary="Rename a project", responses=OWNED)
+@router.patch("/{project_id}", summary="Rename a project", responses={**OWNED, **CONFLICT_RETRY})
 async def update_project(user: CurrentUser, project_id: UUID, body: ProjectUpdate, pool: Pool) -> Project:
     async with pool.acquire() as conn:
         if body.title is None:
@@ -96,7 +96,7 @@ async def update_project(user: CurrentUser, project_id: UUID, body: ProjectUpdat
     response_class=Response,
     summary="Delete a project and everything in it",
     description="Deletes the rows, then (best effort) the stored media, peaks and exports.",
-    responses=OWNED,
+    responses={**OWNED, **CONFLICT_RETRY},
 )
 async def delete_project(user: CurrentUser, project_id: UUID, pool: Pool, storage: StorageDep) -> None:
     async with pool.acquire() as conn:

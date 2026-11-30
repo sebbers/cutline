@@ -52,3 +52,29 @@ def test_contract_is_valid_json_with_stable_formatting() -> None:
     text = CONTRACT.read_text()
     assert json.loads(text) == openapi_document()
     assert text.endswith("}\n")
+
+
+# Error statuses the API answers with its own envelope. 422 is FastAPI's request
+# validation body (HTTPValidationError), which the contract types separately.
+ENVELOPE_STATUSES = {"400", "401", "404", "409", "413", "415", "429", "501", "503"}
+ERROR_MODELS = {"#/components/schemas/ErrorResponse", "#/components/schemas/EditConflictResponse"}
+
+
+def test_every_error_response_has_a_typed_body() -> None:
+    for method, path, op in _ops():
+        if not path.startswith("/v1/"):
+            continue  # /healthz answers 503 with its own Health body
+        for code, resp in op["responses"].items():
+            if code not in ENVELOPE_STATUSES:
+                continue
+            refs = {c.get("schema", {}).get("$ref") for c in resp.get("content", {}).values()}
+            assert refs & ERROR_MODELS, f"{method} {path} {code} has no ErrorResponse body"
+        if "422" in op["responses"]:
+            ref = op["responses"]["422"]["content"]["application/json"]["schema"]["$ref"]
+            assert ref.endswith("/HTTPValidationError"), f"{method} {path} 422"
+
+
+def test_every_operation_with_a_body_documents_413() -> None:
+    for method, path, op in _ops():
+        if "requestBody" in op:
+            assert "413" in op["responses"], f"{method} {path} can be refused by BodySizeLimit"

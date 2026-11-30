@@ -1680,6 +1680,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -1787,6 +1797,26 @@
               }
             },
             "description": "Token unknown, used or expired"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A concurrent change got there first; try again"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {
@@ -1967,6 +1997,13 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The export is not ready"
           },
           "422": {
@@ -2463,6 +2500,16 @@
             },
             "description": "The project already has media, or the upload is not in progress"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2604,6 +2651,16 @@
             },
             "description": "No valid session cookie"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2665,6 +2722,16 @@
               }
             },
             "description": "Not found, or not owned by the current user (C8)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A concurrent change got there first; try again"
           },
           "422": {
             "content": {
@@ -2807,6 +2874,26 @@
               }
             },
             "description": "Not found, or not owned by the current user (C8)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A concurrent change got there first; try again"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {
@@ -2973,6 +3060,16 @@
             },
             "description": "base_revision is stale"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3052,7 +3149,24 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "Media not ready, or the revision does not exist"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {
@@ -3328,7 +3442,24 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The revision does not exist"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {

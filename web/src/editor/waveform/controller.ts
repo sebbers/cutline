@@ -85,8 +85,12 @@ export class WaveformController {
   private selectionMs: readonly [number, number] | null = null;
   private colors: Colors | null = null;
 
+  /** "Show edit": the x axis is edited time, the kept ranges end to end. */
+  private showEdit = false;
+
   private drawPending = false;
-  private playheadMs = 0;
+  private sourceMs = 0;
+  private editedMs = 0;
   private playheadX = NO_PLAYHEAD;
   private ariaSecond = -1;
 
@@ -114,7 +118,8 @@ export class WaveformController {
   /** Start drawing into `els` and listening; returns the teardown. */
   attach(els: WaveformElements): Unsubscribe {
     this.els = els;
-    this.playheadMs = this.clock.state.sourceMs;
+    this.sourceMs = this.clock.state.sourceMs;
+    this.editedMs = this.clock.state.editedMs;
     const offs: Unsubscribe[] = [];
 
     this.syncStore();
@@ -213,6 +218,17 @@ export class WaveformController {
     this.setView(fitView(this.extent(), this.width));
   }
 
+  /** Switch between the source (with cuts shaded) and the edit (kept ranges end to end). */
+  setShowEdit(on: boolean): void {
+    if (on === this.showEdit) return;
+    this.showEdit = on;
+    this.fitted = true;
+    this.view = fitView(this.extent(), this.width);
+    this.ariaSecond = -1;
+    this.updateAria();
+    this.requestDraw();
+  }
+
   /** The current view (for tests and the component). */
   getView(): View {
     return this.view;
@@ -220,8 +236,12 @@ export class WaveformController {
 
   // --- internals ---------------------------------------------------------------------------
 
-  /** The time span the view covers: the media duration, or the peaks' if it has none. */
+  /**
+   * The time span the view covers: the edit's length in the edited view; else the media
+   * duration, or the peaks' if it has none.
+   */
   private extent(): number {
+    if (this.showEdit) return this.store.getState().timeline.total_ms;
     const d = this.store.getState().durationMs;
     return d > 0 ? d : (this.pyramid?.decodedMs ?? 0);
   }
@@ -230,9 +250,19 @@ export class WaveformController {
     this.setView(zoomAt(this.view, factor, anchorPx, this.extent(), this.width));
   }
 
+  /** The playhead on the x axis. */
+  private playheadMs(): number {
+    return this.showEdit ? this.editedMs : this.sourceMs;
+  }
+
+  /** A time on the x axis → source time. */
+  private toSource(ms: number): number {
+    return this.showEdit ? this.store.getState().timeline.editedToSource(Math.round(ms)) : ms;
+  }
+
   /** Zoom around the playhead when it's in view, else around the centre. */
   private zoomAnchor(): number {
-    const x = pxAtMs(this.view, this.playheadMs);
+    const x = pxAtMs(this.view, this.playheadMs());
     return x >= 0 && x <= this.width ? x : this.width / 2;
   }
 
@@ -255,6 +285,7 @@ export class WaveformController {
     if (s.timeline !== this.timeline) {
       this.timeline = s.timeline;
       this.removed = removedRanges(s.timeline, s.durationMs);
+      if (this.showEdit) this.resetViewIfFit(); // the edit's length changed
       changed = true;
     }
     if (s.selection !== this.selection) {
@@ -301,6 +332,7 @@ export class WaveformController {
     this.updateZoomState();
     const { ctx, octx, colors } = this;
     if (ctx === null || colors === null || this.width <= 0) return;
+    const timeline = this.store.getState().timeline;
     drawScene(ctx, {
       widthPx: this.width,
       heightPx: this.height,
@@ -309,8 +341,9 @@ export class WaveformController {
       durationMs: this.extent(),
       pyramid: this.pyramid,
       removed: this.removed,
-      selection: this.selectionMs,
+      selection: this.axisSelection(timeline),
       colors,
+      edited: this.showEdit ? timeline : null,
     });
     if (octx !== null) {
       octx.setTransform(1, 0, 0, 1, 0, 0);
@@ -320,19 +353,28 @@ export class WaveformController {
     }
   }
 
+  private axisSelection(timeline: Timeline): readonly [number, number] | null {
+    const span = this.selectionMs;
+    if (span === null || !this.showEdit) return span;
+    const a = timeline.sourceToEdited(span[0]);
+    const b = timeline.sourceToEdited(span[1]);
+    return b > a ? [a, b] : null; // all cut: nothing to show in the edit
+  }
+
   private movePlayhead(): void {
     const { octx, colors } = this;
     if (octx === null || colors === null) return;
-    const x = pxAtMs(this.view, this.playheadMs);
+    const x = pxAtMs(this.view, this.playheadMs());
     if (Math.round(x) === this.playheadX) return;
     this.playheadX = drawPlayhead(octx, this.playheadX, x, this.width, this.height, this.dpr, colors.playhead);
   }
 
   private readonly onFrame = (frame: PlaybackFrame): void => {
-    this.playheadMs = frame.sourceMs;
+    this.sourceMs = frame.sourceMs;
+    this.editedMs = frame.editedMs;
     // Follow the playhead a page at a time while zoomed, unless the user is steering.
     if (!this.fitted && this.width > 0 && !this.userIsInteracting()) {
-      const next = revealMs(this.view, frame.sourceMs, this.extent(), this.width);
+      const next = revealMs(this.view, this.playheadMs(), this.extent(), this.width);
       if (next !== this.view) {
         this.view = next;
         this.requestDraw(); // the redraw moves the playhead too
@@ -357,10 +399,13 @@ export class WaveformController {
   private updateAria(): void {
     const position = this.els?.position;
     if (!position) return;
-    const second = Math.floor(this.clock.state.sourceMs / 1000);
+    const { sourceMs, editedMs } = this.clock.state;
+    const ms = this.showEdit ? editedMs : sourceMs;
+    const second = Math.floor(ms / 1000);
     if (second === this.ariaSecond) return;
     this.ariaSecond = second;
-    position.textContent = `Playhead at ${formatTime(this.clock.state.sourceMs)} of ${formatTime(this.extent())}.`;
+    const which = this.showEdit ? " (showing the edit)" : "";
+    position.textContent = `Playhead at ${formatTime(ms)} of ${formatTime(this.extent())}${which}.`;
   }
 
   private xOf(e: { clientX: number }): number {
@@ -422,7 +467,11 @@ export class WaveformController {
     const x = this.xOf(e);
     if (!this.dragging && Math.abs(x - this.downX) < DRAG_THRESHOLD_PX) return;
     this.dragging = true;
-    const range = wordsInDrag(this.store.getState().words, this.downMs, msAtX(this.view, x, this.extent()));
+    const range = wordsInDrag(
+      this.store.getState().words,
+      this.toSource(this.downMs),
+      this.toSource(msAtX(this.view, x, this.extent())),
+    );
     if (range !== null) this.store.select(range.anchor, range.focus);
   };
 
@@ -434,7 +483,11 @@ export class WaveformController {
     }
     if (e.pointerId !== this.pointerId) return;
     this.pointerId = null;
-    if (!this.dragging) this.clock.seekSource(msAtX(this.view, this.xOf(e), this.extent()));
+    if (!this.dragging) {
+      const ms = msAtX(this.view, this.xOf(e), this.extent());
+      if (this.showEdit) this.clock.seekEdited(ms);
+      else this.clock.seekSource(ms);
+    }
     this.dragging = false;
   };
 

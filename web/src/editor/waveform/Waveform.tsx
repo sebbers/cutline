@@ -7,7 +7,7 @@
  * the playhead live in WaveformController, so playback never re-renders this component.
  * See ./README.md.
  */
-import { useEffect, useId, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import type { PlaybackClock } from "../core/clock";
 import { useEditorState } from "../core/hooks";
@@ -27,6 +27,7 @@ export function Waveform({ store, clock }: WaveformProps) {
   const controller = useMemo(() => new WaveformController(store, clock), [store, clock]);
   const zoom = useSyncExternalStore(controller.subscribeZoom, controller.getZoomState, controller.getZoomState);
 
+  const [showEdit, setShowEdit] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
@@ -42,6 +43,10 @@ export function Waveform({ store, clock }: WaveformProps) {
       position: position.current,
     });
   }, [controller]);
+
+  useEffect(() => {
+    controller.setShowEdit(showEdit);
+  }, [controller, showEdit]);
 
   const pyramid = peaks.status === "ready" ? peaks.pyramid : null;
   useEffect(() => {
@@ -63,6 +68,17 @@ export function Waveform({ store, clock }: WaveformProps) {
             </button>
           </span>
         )}
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          aria-pressed={showEdit}
+          title="Show the edit: the kept parts end to end"
+          onClick={() => {
+            setShowEdit((on) => !on);
+          }}
+        >
+          Show edit
+        </button>
         <div className={styles.zoom} role="group" aria-label="Waveform zoom">
           <button
             type="button"

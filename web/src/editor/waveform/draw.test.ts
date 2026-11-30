@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { buildPeaksBuffer } from "../testing/peaks";
-import { columnPeaks, cutSpans, drawPlayhead, drawScene, msAtX, NO_PLAYHEAD, RULER_PX, spanPx, type Colors, type Scene } from "./draw";
+import { COL_CUT, COL_EMPTY, COL_KEPT, columnPeaks, columnPeaksEdited, cutSpans, drawPlayhead, drawScene, msAtX, NO_PLAYHEAD, RULER_PX, spanPx, type Colors, type Scene } from "./draw";
 import { parsePeaks } from "./peaks";
 import { buildPyramid, type Pyramid } from "./pyramid";
 import { RecordingContext } from "./testing/recordingContext";
@@ -77,7 +77,7 @@ describe("columnPeaks", () => {
     expect([out[0], out[1]]).toEqual([-9, 9]);
     expect([out[6], out[7]]).toEqual([-39, 39]);
     // Column centres at 50, 150, …; 250 … 450 holds the centres 250, 350 (and not 450).
-    expect([...inCut]).toEqual([0, 0, 1, 1, 0, 0, 0, 0, 0, 0]);
+    expect([...inCut]).toEqual([0, 0, 1, 1, 0, 0, 0, 0, 0, 0].map((v) => (v === 1 ? COL_CUT : COL_KEPT)));
   });
 
   it("gives at least one bucket to a column narrower than a bucket, and nothing past the end", () => {
@@ -86,9 +86,40 @@ describe("columnPeaks", () => {
     const n = columnPeaks(p, 0, 4, 8, [], out, new Uint8Array(8)); // 4 ms columns
     expect(n).toBe(8);
     expect([...out.subarray(0, 8)]).toEqual([-1, 1, -1, 1, -1, 1, -2, 2]);
-    const m = columnPeaks(p, 25, 10, 2, [], out, new Uint8Array(2));
+    const kind = new Uint8Array(2);
+    const m = columnPeaks(p, 25, 10, 2, [], out, kind);
     expect(m).toBe(1);
     expect([...out.subarray(0, 4)]).toEqual([-3, 3, 0, 0]);
+    expect([...kind]).toEqual([COL_KEPT, COL_EMPTY]);
+  });
+});
+
+describe("columnPeaksEdited", () => {
+  // Bucket i = [-i, i]. Kept: source 0 … 200 and 500 … 800 → edited 0 … 200, 200 … 500.
+  const p = pyramid({ count: 100, bucket: (i) => [-i, i] });
+  const axis = { kept: [[0, 200], [500, 800]] as const, offsets: [0, 200] };
+
+  it("maps edited columns to the kept source audio, never the cut between", () => {
+    const out = new Int16Array(10);
+    const kind = new Uint8Array(5);
+    // 5 columns of 100 edited ms: source 0-100, 100-200, 500-600, 600-700, 700-800.
+    expect(columnPeaksEdited(p, axis, 0, 100, 5, out, kind)).toBe(5);
+    expect([...out]).toEqual([-9, 9, -19, 19, -59, 59, -69, 69, -79, 79]);
+    expect([...kind]).toEqual([COL_KEPT, COL_KEPT, COL_KEPT, COL_KEPT, COL_KEPT]);
+  });
+
+  it("combines both sides of a join in one column", () => {
+    const out = new Int16Array(2);
+    // Edited 150 … 250: source 150 … 200 (buckets 15-19) and 500 … 550 (buckets 50-54).
+    columnPeaksEdited(p, axis, 150, 100, 1, out, new Uint8Array(1));
+    expect([...out]).toEqual([-54, 54]);
+  });
+
+  it("leaves columns past the edit empty", () => {
+    const out = new Int16Array(4);
+    const kind = new Uint8Array(2);
+    expect(columnPeaksEdited(p, axis, 450, 100, 2, out, kind)).toBe(1);
+    expect([...kind]).toEqual([COL_KEPT, COL_EMPTY]);
   });
 });
 
@@ -140,6 +171,18 @@ describe("drawScene", () => {
     drawScene(ctx, scene({ pyramid: p, view: { startMs: 9_500, msPerPx: 1 } }));
     // 500 ms of peaks left in view: 500 columns, the rest of the canvas is empty.
     expect(ctx.filledRects.length).toBe(500);
+  });
+
+  it("in the edited view, draws joins instead of cut bands, and no cut peaks", () => {
+    const p = pyramid({ count: 1000 });
+    const ctx = new RecordingContext();
+    // Source 0-2 s and 3-10 s kept (1 s cut): the edit is 9 s; 9 px per 100 ms … use 9 ms/px.
+    const edited = { kept: [[0, 2000], [3000, 10_000]] as const, offsets: [0, 2000] };
+    drawScene(ctx, scene({ pyramid: p, removed: [[2000, 3000]], edited, view: { startMs: 0, msPerPx: 9 }, durationMs: 9000 }));
+    expect(ctx.rectsIn("cutBand")).toEqual([]);
+    expect(ctx.rectsIn("cutEdge").map((r) => r.x)).toEqual([Math.round(2000 / 9)]);
+    expect(ctx.filledRects.filter((r) => r.fillStyle === "cutWave")).toEqual([]);
+    expect(ctx.filledRects.length).toBe(1000);
   });
 
   it("labels the ruler", () => {

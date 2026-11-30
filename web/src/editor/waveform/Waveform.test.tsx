@@ -396,6 +396,45 @@ describe("Waveform", () => {
     expect(firstLabel()).not.toBe("0:00.0");
   });
 
+  it("shows the edit (kept ranges end to end) on request: clicks seek edited time, drags select source words", async () => {
+    const { store, clock, strip, ctx } = setup();
+    await loaded();
+    const w = FIXTURE.words;
+    act(() => {
+      store.cutWords({ start: 0, end: 7 }); // "So, … nervous." gone: the edit starts at word 7
+    });
+    const toggle = screen.getByRole("button", { name: "Show edit" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    const drawn = await redraw(ctx, () => {
+      fireEvent.click(toggle);
+    });
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    const total = store.getState().timeline.total_ms;
+    const cutBand = getComputedStyle(document.documentElement).getPropertyValue("--color-cut-soft").trim() || "#f8e4df";
+    expect(drawn.rectsIn(cutBand)).toEqual([]);
+    // The ruler ends at the edit's length.
+    expect(lastFrame(drawn).texts().at(-1)).toBe(`0:${String(Math.floor(total / 1000)).padStart(2, "0")}`);
+
+    // A click seeks in edited time.
+    pointer(strip, "pointerDown", 500);
+    pointer(strip, "pointerUp", 500);
+    expect(clock.callsOf("seekEdited")).toEqual([["seekEdited", Math.round(total / 2)]]);
+    expect(clock.callsOf("seekSource")).toEqual([]);
+
+    // A drag from the edit's start to the middle of word 9 selects words 7 … 9.
+    const timeline = store.getState().timeline;
+    const exOf = (sourceMs: number) => (timeline.sourceToEdited(sourceMs) / total) * WIDTH;
+    pointer(strip, "pointerDown", 0);
+    pointer(strip, "pointerMove", exOf((w[9]?.start_ms ?? 0) + 150));
+    pointer(strip, "pointerUp", exOf((w[9]?.start_ms ?? 0) + 150));
+    expect(store.getState().selection).toEqual({ anchor: 7, focus: 9 });
+
+    await redraw(ctx, () => {
+      fireEvent.click(toggle);
+    });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  });
+
   it("redraws in the new colours when the theme changes", async () => {
     const { strip, ctx } = setup();
     await loaded();

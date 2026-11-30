@@ -60,9 +60,20 @@ export interface Scene {
   readonly pyramid: Pyramid | null;
   /** Removed source spans, sorted (removedRanges). */
   readonly removed: readonly Range[];
-  /** The selected words' source span, or null. */
+  /** The selected words' span on the axis (source ms, or edited ms with `edited`), or null. */
   readonly selection: readonly [number, number] | null;
   readonly colors: Colors;
+  /**
+   * Draw the edit instead of the source: the x axis is edited time and the kept ranges sit
+   * end to end (`removed` is then ignored; each join gets a hairline). From the Timeline.
+   */
+  readonly edited?: EditedAxis | null;
+}
+
+/** The kept source ranges and their edited start times (`timeline.kept`, `timeline.offsets`). */
+export interface EditedAxis {
+  readonly kept: readonly Range[];
+  readonly offsets: readonly number[];
 }
 
 /** A horizontal span in CSS px, clipped to the canvas. */
@@ -97,10 +108,16 @@ export function peakScale(pyramid: Pyramid): number {
 
 const scratch = new Int16Array(2);
 
+/** `kind[c]` of columnPeaks: kept audio, cut audio, or no audio under the column. */
+export const COL_KEPT = 0;
+export const COL_CUT = 1;
+export const COL_EMPTY = 2;
+
 /**
- * Fill `out` (2 entries per column: min, max; 0, 0 for no data) with the peaks of `cols`
- * columns of `msPerCol` ms each from `startMs`, and `inCut[c]` with 1 where the column's
- * centre is in a removed span. Returns the number of columns that have data.
+ * Fill `out` (2 entries per column: min, max) with the peaks of `cols` columns of
+ * `msPerCol` source ms each from `startMs`, and `kind[c]` with COL_CUT where the column's
+ * centre is in a removed span, COL_EMPTY where there is no audio. Returns the number of
+ * columns that have audio.
  */
 export function columnPeaks(
   pyramid: Pyramid,
@@ -109,7 +126,7 @@ export function columnPeaks(
   cols: number,
   removed: readonly Range[],
   out: Int16Array,
-  inCut: Uint8Array,
+  kind: Uint8Array,
 ): number {
   const { bucketMs } = pyramid;
   let r = 0;
@@ -119,17 +136,76 @@ export function columnPeaks(
     const ms1 = ms0 + msPerCol;
     const centre = ms0 + msPerCol / 2;
     while (r < removed.length && (removed[r] as Range)[1] <= centre) r += 1;
-    inCut[c] = r < removed.length && (removed[r] as Range)[0] <= centre ? 1 : 0;
     const i0 = Math.floor(ms0 / bucketMs);
     let i1 = Math.floor(ms1 / bucketMs);
     if (i1 <= i0) i1 = i0 + 1;
     if (rangeMinMax(pyramid, i0, i1, scratch)) {
       out[2 * c] = scratch[0] as number;
       out[2 * c + 1] = scratch[1] as number;
+      kind[c] = r < removed.length && (removed[r] as Range)[0] <= centre ? COL_CUT : COL_KEPT;
       withData += 1;
     } else {
       out[2 * c] = 0;
       out[2 * c + 1] = 0;
+      kind[c] = COL_EMPTY;
+    }
+  }
+  return withData;
+}
+
+/**
+ * columnPeaks for the edited axis: column c covers edited ms `[startMs + c·msPerCol, +msPerCol)`,
+ * which may span joins; its peaks combine only the kept source audio under it, never the cut
+ * audio between two kept ranges. No column is COL_CUT.
+ */
+export function columnPeaksEdited(
+  pyramid: Pyramid,
+  axis: EditedAxis,
+  startMs: number,
+  msPerCol: number,
+  cols: number,
+  out: Int16Array,
+  kind: Uint8Array,
+): number {
+  const { bucketMs } = pyramid;
+  const { kept, offsets } = axis;
+  let k = 0;
+  let withData = 0;
+  for (let c = 0; c < cols; c += 1) {
+    const e0 = startMs + c * msPerCol;
+    const e1 = e0 + msPerCol;
+    // Skip the kept ranges that end at or before this column.
+    while (k < kept.length) {
+      const range = kept[k] as Range;
+      if ((offsets[k] as number) + (range[1] - range[0]) > e0) break;
+      k += 1;
+    }
+    let min = 32767;
+    let max = -32768;
+    let any = false;
+    for (let j = k; j < kept.length && (offsets[j] as number) < e1; j += 1) {
+      const [s, e] = kept[j] as Range;
+      const off = offsets[j] as number;
+      const from = s + Math.max(0, e0 - off);
+      const to = s + Math.min(e - s, e1 - off);
+      const i0 = Math.floor(from / bucketMs);
+      let i1 = Math.floor(to / bucketMs);
+      if (i1 <= i0) i1 = i0 + 1;
+      if (rangeMinMax(pyramid, i0, i1, scratch)) {
+        any = true;
+        if ((scratch[0] as number) < min) min = scratch[0] as number;
+        if ((scratch[1] as number) > max) max = scratch[1] as number;
+      }
+    }
+    if (any) {
+      out[2 * c] = min;
+      out[2 * c + 1] = max;
+      kind[c] = COL_KEPT;
+      withData += 1;
+    } else {
+      out[2 * c] = 0;
+      out[2 * c + 1] = 0;
+      kind[c] = COL_EMPTY;
     }
   }
   return withData;
@@ -147,7 +223,8 @@ function drawPeaks(ctx: Ctx2D, scene: Scene, pyramid: Pyramid): void {
     colCut = new Uint8Array(cols);
   }
   const msPerCol = view.msPerPx / dpr;
-  columnPeaks(pyramid, view.startMs, msPerCol, cols, removed, colPeaks, colCut);
+  if (scene.edited) columnPeaksEdited(pyramid, scene.edited, view.startMs, msPerCol, cols, colPeaks, colCut);
+  else columnPeaks(pyramid, view.startMs, msPerCol, cols, removed, colPeaks, colCut);
 
   const top = RULER_PX * dpr;
   const height = (scene.heightPx - RULER_PX) * dpr;
@@ -155,20 +232,19 @@ function drawPeaks(ctx: Ctx2D, scene: Scene, pyramid: Pyramid): void {
   const half = Math.max(1, height / 2 - dpr);
   const scale = half / peakScale(pyramid);
   const minBar = Math.max(1, Math.round(dpr));
-  const lastCol = Math.min(cols, Math.ceil(pxAtMs(view, pyramid.decodedMs) * dpr));
 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   for (let pass = 0; pass < 2; pass += 1) {
-    const wantCut = pass === 1 ? 1 : 0;
+    const wantCut = pass === 1 ? COL_CUT : COL_KEPT;
     ctx.beginPath();
-    for (let c = 0; c < lastCol; c += 1) {
+    for (let c = 0; c < cols; c += 1) {
       if (colCut[c] !== wantCut) continue;
       const yTop = Math.floor(mid - (colPeaks[2 * c + 1] as number) * scale);
       const yBottom = Math.ceil(mid - (colPeaks[2 * c] as number) * scale);
       ctx.rect(c, yTop, 1, Math.max(minBar, yBottom - yTop));
     }
-    ctx.fillStyle = wantCut === 1 ? colors.cutWave : colors.accent;
-    ctx.globalAlpha = wantCut === 1 ? 0.55 : 1;
+    ctx.fillStyle = wantCut === COL_CUT ? colors.cutWave : colors.accent;
+    ctx.globalAlpha = wantCut === COL_CUT ? 0.55 : 1;
     ctx.fill();
   }
   ctx.globalAlpha = 1;
@@ -206,8 +282,9 @@ export function drawScene(ctx: Ctx2D, scene: Scene): void {
   const waveTop = RULER_PX;
   const waveHeight = heightPx - RULER_PX;
 
-  // Cut bands, with a hairline at each edge.
-  const cuts = cutSpans(view, widthPx, scene.removed);
+  // Cut bands, with a hairline at each edge. In the edited view there are no cuts to show,
+  // only joins: a hairline where two kept ranges meet.
+  const cuts = scene.edited ? [] : cutSpans(view, widthPx, scene.removed);
   ctx.fillStyle = colors.cutBand;
   for (const s of cuts) ctx.fillRect(s.x, waveTop, s.w, waveHeight);
   ctx.fillStyle = colors.cutEdge;
@@ -215,6 +292,12 @@ export function drawScene(ctx: Ctx2D, scene: Scene): void {
   for (const s of cuts) {
     ctx.fillRect(s.x, waveTop, 1, waveHeight);
     ctx.fillRect(s.x + s.w - 1, waveTop, 1, waveHeight);
+  }
+  if (scene.edited) {
+    for (let k = 1; k < scene.edited.offsets.length; k += 1) {
+      const x = pxAtMs(view, scene.edited.offsets[k] as number);
+      if (x >= 0 && x <= widthPx) ctx.fillRect(Math.round(x), waveTop, 1, waveHeight);
+    }
   }
   ctx.globalAlpha = 1;
 

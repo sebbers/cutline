@@ -68,6 +68,14 @@ export function contractHttp<M extends Method, P extends PathsWith<M>>(
   });
 }
 
+/**
+ * An answer the contract doesn't list: a 5xx from a crashed handler or a proxy. Routes
+ * never document these, so `reply` can't produce one; tests of server failures use this.
+ */
+export function serverError(status: 500 | 502 | 503 | 504, message = "Internal server error"): Response {
+  return HttpResponse.json(errorBody("internal", message), { status });
+}
+
 /** The shared error body, for the statuses whose contract body is ErrorResponse. */
 export function errorBody(code: string, message: string) {
   return { error: { code, message } };

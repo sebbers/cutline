@@ -36,7 +36,8 @@ export class FakeEventSource implements EventSourceLike {
 
   /** The server's keep-alive: a named `ping` event. */
   ping(): void {
-    this.dispatch("ping", new MessageEvent("ping", { data: "" }));
+    // What Track B's stream sends: `event: ping` with `data: {}`.
+    this.dispatch("ping", new MessageEvent("ping", { data: "{}" }));
   }
 
   /** Send one server event the way the api does: `event: <type>`, `data: <json>`. */

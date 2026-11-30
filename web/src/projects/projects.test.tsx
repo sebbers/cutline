@@ -3,7 +3,7 @@ import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw/http";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { TEST_ORIGIN, contractHttp, errorBody } from "../api/testing/contractHttp";
+import { TEST_ORIGIN, contractHttp, errorBody, serverError } from "../api/testing/contractHttp";
 import { makeProject } from "../api/testing/fakeBackend";
 import { setupFakeBackend } from "../api/testing/server";
 import { currentLocation, renderApp } from "../app/testing/renderApp";
@@ -47,7 +47,7 @@ describe("projects list", () => {
       contractHttp("get", "/v1/projects", ({ reply }) => {
         if (failures > 0) {
           failures -= 1;
-          return reply(501, errorBody("internal", "Database unavailable"));
+          return serverError(503, "Database unavailable");
         }
         return reply(200, { items: state.projects, next_cursor: null });
       }),

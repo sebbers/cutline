@@ -6,7 +6,7 @@
 import { http, HttpResponse } from "msw/http";
 
 import type { Job, Media, Project, User } from "../types";
-import { contractHttp, errorBody } from "./contractHttp";
+import { contractHttp, errorBody, serverError } from "./contractHttp";
 
 export const STORAGE_ORIGIN = "https://storage.test";
 /** A token shaped like a real one (the verify page refuses anything under 16 characters). */
@@ -161,6 +161,7 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
   const count = (key: string) => state.calls.set(key, (state.calls.get(key) ?? 0) + 1);
   const unauthorized = () => errorBody("unauthorized", "Sign in to continue.");
   const notFound = () => errorBody("not_found", "Not found.");
+  const notUploading = () => errorBody("not_uploading", "The upload is not in progress");
 
   const cors = {
     "Access-Control-Allow-Origin": "*",
@@ -180,12 +181,15 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
     }),
     contractHttp("post", "/v1/auth/verify", ({ body, reply }) => {
       count("POST /v1/auth/verify");
-      if (!state.validTokens.delete(body.token)) return reply(400);
+      if (!state.validTokens.delete(body.token)) {
+        return reply(400, errorBody("invalid_token", "This sign-in link is invalid, used or expired"));
+      }
       state.signedIn = true;
       return reply(200, { user: state.user, expires_at: "2026-12-29T12:00:00Z" });
     }),
+    // Like the api: logout always answers 200 and clears the session, signed in or not.
     contractHttp("post", "/v1/auth/logout", ({ reply }) => {
-      if (!state.signedIn) return reply(401, unauthorized());
+      count("POST /v1/auth/logout");
       state.signedIn = false;
       return reply(200, { ok: true });
     }),
@@ -237,7 +241,7 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       if (!state.signedIn) return reply(401, unauthorized());
       const project = state.projects.find((p) => p.id === params.project_id);
       if (!project) return reply(404, notFound());
-      if (project.media_id) return reply(409);
+      if (project.media_id) return reply(409, errorBody("media_exists", "This project already has media"));
       const media = makeMedia({
         project_id: project.id,
         mime: body.mime,
@@ -272,9 +276,9 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       if (!state.signedIn) return reply(401, unauthorized());
       const upload = state.uploads.get(params.media_id);
       if (!upload) return reply(404, notFound());
-      if (!uploadOpen(upload)) return reply(409);
+      if (!uploadOpen(upload)) return reply(409, notUploading());
       if (body.part_numbers.some((n) => take(state.failUrls, n))) {
-        return reply(501, errorBody("internal", "Signing failed"));
+        return serverError(500, "Signing failed");
       }
       return reply(200, {
         expires_at: state.urlExpiresAt,
@@ -290,7 +294,7 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       const upload = state.uploads.get(params.media_id);
       const media = state.media.get(params.media_id);
       if (!upload || !media) return reply(404, notFound());
-      if (!uploadOpen(upload)) return reply(409);
+      if (!uploadOpen(upload)) return reply(409, notUploading());
       upload.completedWith = body.parts;
       media.state = "uploaded";
       const project = state.projects.find((p) => p.id === upload.projectId);
@@ -298,6 +302,26 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       const job = makeJob({ kind: "probe", project_id: upload.projectId });
       state.jobs.set(job.id, job);
       return reply(200, { job_id: job.id, media });
+    }),
+
+    // Like the api: uploading or failed media (the fake has no completion claims) is
+    // removed with its upload, so the project can start a new one; anything else is a 409.
+    contractHttp("delete", "/v1/media/{media_id}/upload", ({ params, reply }) => {
+      count("DELETE /v1/media/{media_id}/upload");
+      if (!state.signedIn) return reply(401, unauthorized());
+      const media = state.media.get(params.media_id);
+      if (!media) return reply(404, notFound());
+      if (media.state !== "uploading" && media.state !== "failed") {
+        return reply(409, errorBody("upload_finished", `The upload has finished (media is ${media.state})`));
+      }
+      state.media.delete(media.id);
+      state.uploads.delete(media.id);
+      const project = state.projects.find((p) => p.media_id === media.id);
+      if (project) {
+        project.media_id = null;
+        project.media_state = null;
+      }
+      return reply(204);
     }),
 
     // The object store: presigned part PUTs, with the CORS rules the real bucket needs

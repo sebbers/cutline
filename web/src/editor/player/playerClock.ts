@@ -74,6 +74,11 @@ export interface BoundaryEvent {
   readonly predictedErrorMs: number | null;
   /** The start latency estimate in use (wall ms). */
   readonly startLeadMs: number;
+  /** The guards in use at this join (wall ms): fade-out end before the cut, fade-in start after. */
+  readonly outGuardMs: number;
+  readonly inGuardMs: number;
+  /** The audio clock's observed step (ms). */
+  readonly clockStepMs: number;
   /** The decks left and joined, and when the fade-out ended / the fade-in began (audio clock, s). */
   readonly fromDeck: 0 | 1;
   readonly toDeck: 0 | 1;
@@ -1077,6 +1082,9 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           gapMs: (t.inAt - t.outAt) * 1000,
           predictedErrorMs: t.predictedErrorMs,
           startLeadMs: this.startLeadMs,
+          outGuardMs: this.outGuardMs(),
+          inGuardMs: this.inGuardMs(),
+          clockStepMs: (this.graph?.clockStep() ?? 0) * 1000,
           fromDeck: from.index,
           toDeck: t.to.index,
           outAt: t.outAt,
@@ -1111,6 +1119,9 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           gapMs: 0,
           predictedErrorMs: null,
           startLeadMs: this.startLeadMs,
+          outGuardMs: this.outGuardMs(),
+          inGuardMs: this.inGuardMs(),
+          clockStepMs: (this.graph?.clockStep() ?? 0) * 1000,
           fromDeck: this.active.index,
           toDeck: this.active.index,
           outAt: null,
@@ -1133,6 +1144,9 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           gapMs: 0,
           predictedErrorMs: null,
           startLeadMs: this.startLeadMs,
+          outGuardMs: this.outGuardMs(),
+          inGuardMs: this.inGuardMs(),
+          clockStepMs: (this.graph?.clockStep() ?? 0) * 1000,
           fromDeck: this.active.index,
           toDeck: this.active.index,
           outAt: null,

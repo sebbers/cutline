@@ -179,9 +179,14 @@ async def _check_constraints(conn: asyncpg.Connection) -> None:
         await conn.execute(
             "INSERT INTO exports (project_id, revision, format) VALUES ($1, 99, 'mp4')", project_id
         )
-    await conn.execute("INSERT INTO exports (project_id, revision, format) VALUES ($1, 1, 'm4a')", project_id)
+    export_id = await conn.fetchval(
+        "INSERT INTO exports (project_id, revision, format) VALUES ($1, 1, 'm4a') RETURNING id", project_id
+    )
     await conn.execute(
-        "INSERT INTO share_links (project_id, revision, token) VALUES ($1, 1, $2)", project_id, "s" * 24
+        "INSERT INTO share_links (project_id, revision, export_id, token) VALUES ($1, 1, $2, $3)",
+        project_id,
+        export_id,
+        "s" * 24,
     )
     await conn.execute("INSERT INTO jobs (kind, project_id) VALUES ('probe', $1)", project_id)
     await conn.execute(
@@ -266,6 +271,147 @@ async def test_0002_migrates_claims_and_pins_edits_both_ways(scratch_dsn: str) -
         row = await conn.fetchrow("SELECT state, error FROM media WHERE id = $1", claimed)
         assert row is not None and tuple(row) == ("uploading", "completing:tok123")
         # Deleting the project still cascades through everything.
+        await conn.execute("DELETE FROM users WHERE id = $1", user_id)
+    finally:
+        await conn.close()
+    _alembic(scratch_dsn, "upgrade", "head")
+
+
+async def test_0003_export_files_and_share_links_point_at_an_export(scratch_dsn: str) -> None:
+    _alembic(scratch_dsn, "upgrade", "0002")
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        user_id = await conn.fetchval("INSERT INTO users (email) VALUES ('s@example.com') RETURNING id")
+        project_id = await conn.fetchval(
+            "INSERT INTO projects (owner_id, title) VALUES ($1, 'P') RETURNING id", user_id
+        )
+        for rev in (1, 2):
+            await conn.execute(
+                "INSERT INTO edits (project_id, revision, base_transcript_version) VALUES ($1, $2, 1)",
+                project_id,
+                rev,
+            )
+        # A pre-0003 "ready" export (has no edit.vtt), and links on revisions 1 and 2.
+        old_ready = await conn.fetchval(
+            """INSERT INTO exports (project_id, revision, format, state, storage_key, duration_ms)
+               VALUES ($1, 1, 'm4a', 'ready', 'k/old', 100) RETURNING id""",
+            project_id,
+        )
+        for rev, token in ((1, "a" * 20), (2, "b" * 20)):
+            await conn.execute(
+                "INSERT INTO share_links (project_id, revision, token) VALUES ($1, $2, $3)",
+                project_id,
+                rev,
+                token,
+            )
+    finally:
+        await conn.close()
+
+    _alembic(scratch_dsn, "upgrade", "head")
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        # The old ready export can't meet the new C10 check, so it is failed, and no link
+        # had a ready export to point at, so none survive.
+        row = await conn.fetchrow("SELECT state, error FROM exports WHERE id = $1", old_ready)
+        assert row is not None and row["state"] == "failed" and row["error"]
+        assert await conn.fetchval("SELECT count(*) FROM share_links") == 0
+        nullable = await conn.fetchval(
+            "SELECT is_nullable FROM information_schema.columns"
+            " WHERE table_name = 'share_links' AND column_name = 'export_id'"
+        )
+        assert nullable == "NO"
+
+        # C10: a ready export has every file it promises.
+        async def ready(**cols: object) -> None:
+            base: dict[str, object] = {
+                "project_id": project_id,
+                "revision": 1,
+                "format": "mp4",
+                "captions": "vtt",
+                "state": "ready",
+                "storage_key": f"m/{uuid.uuid4()}",
+                "captions_key": f"c/{uuid.uuid4()}",
+                "vtt_key": f"v/{uuid.uuid4()}",
+                "duration_ms": 1000,
+                "size_bytes": 10,
+                "width": 1280,
+                "height": 720,
+            }
+            base.update(cols)
+            names = ", ".join(base)
+            params = ", ".join(f"${i}" for i in range(1, len(base) + 1))
+            await conn.execute(f"INSERT INTO exports ({names}) VALUES ({params})", *base.values())
+
+        await ready()
+        await ready(format="m4a", captions="none", captions_key=None, width=None, height=None)
+        await ready(captions="burn_in", captions_key=None)
+        for bad in (
+            {"vtt_key": None},
+            {"size_bytes": None},
+            {"storage_key": None},
+            {"duration_ms": None},
+            {"captions_key": None},  # asked for a vtt sidecar
+            {"captions": "none"},  # a sidecar nobody asked for
+            {"width": None},  # an mp4 has a picture
+        ):
+            with pytest.raises(asyncpg.CheckViolationError):
+                await ready(**bad)
+        with pytest.raises(asyncpg.CheckViolationError):
+            await ready(size_bytes=0)
+
+        # share_links.export_id: required, same project and revision, cascades.
+        export_id = await conn.fetchval(
+            "SELECT id FROM exports WHERE state = 'ready' AND format = 'mp4' AND captions = 'vtt'"
+        )
+        with pytest.raises(asyncpg.NotNullViolationError):
+            await conn.execute(
+                "INSERT INTO share_links (project_id, revision, token) VALUES ($1, 1, $2)",
+                project_id,
+                "c" * 20,
+            )
+        with pytest.raises(asyncpg.ForeignKeyViolationError):  # the export is revision 1
+            await conn.execute(
+                "INSERT INTO share_links (project_id, revision, export_id, token) VALUES ($1, 2, $2, $3)",
+                project_id,
+                export_id,
+                "d" * 20,
+            )
+        other = await conn.fetchval(
+            "INSERT INTO projects (owner_id, title) VALUES ($1, 'Q') RETURNING id", user_id
+        )
+        await conn.execute(
+            "INSERT INTO edits (project_id, revision, base_transcript_version) VALUES ($1, 1, 1)", other
+        )
+        with pytest.raises(asyncpg.ForeignKeyViolationError):  # the export is another project's
+            await conn.execute(
+                "INSERT INTO share_links (project_id, revision, export_id, token) VALUES ($1, 1, $2, $3)",
+                other,
+                export_id,
+                "e" * 20,
+            )
+        await conn.execute(
+            """INSERT INTO share_links (project_id, revision, export_id, token, revoked_at)
+               VALUES ($1, 1, $2, $3, now())""",
+            project_id,
+            export_id,
+            "f" * 20,
+        )
+        await conn.execute("DELETE FROM exports WHERE id = $1", export_id)
+        assert await conn.fetchval("SELECT count(*) FROM share_links") == 0
+    finally:
+        await conn.close()
+
+    _alembic(scratch_dsn, "downgrade", "0002")
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        cols = {
+            r["column_name"]
+            for r in await conn.fetch(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_name IN ('exports', 'share_links')"
+            )
+        }
+        assert not cols & {"export_id", "vtt_key", "width", "height", "size_bytes"}
         await conn.execute("DELETE FROM users WHERE id = $1", user_id)
     finally:
         await conn.close()

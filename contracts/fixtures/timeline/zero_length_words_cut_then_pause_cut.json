@@ -1,0 +1,91 @@
+{
+  "description": "Words 0=[0,100) 1=[100,100) 2=[100,100) 3=[100,200), duration 300, padding 40 (default). Word cuts [1,2) and [2,3) touch and merge to [1,3): L=mid(words[0].end=100, words[1].start=100)=100, R=mid(words[2].end=100, words[3].start=100)=100, the empty span [100,100). Pause cut gap 4 (the trailing gap [200,300), no padding at the media end) [250,300): lo=200+40=240, hi=300, kept as [250,300). Complement [0,100) [100,250) touches at 100 and merges: kept [0,250), total 250.",
+  "input": {
+    "words": [
+      {
+        "index": 0,
+        "start_ms": 0,
+        "end_ms": 100
+      },
+      {
+        "index": 1,
+        "start_ms": 100,
+        "end_ms": 100
+      },
+      {
+        "index": 2,
+        "start_ms": 100,
+        "end_ms": 100
+      },
+      {
+        "index": 3,
+        "start_ms": 100,
+        "end_ms": 200
+      }
+    ],
+    "duration_ms": 300,
+    "cuts": [
+      {
+        "kind": "words",
+        "start_word": 2,
+        "end_word": 3
+      },
+      {
+        "kind": "pause",
+        "gap": 4,
+        "start_ms": 250,
+        "end_ms": 300
+      },
+      {
+        "kind": "words",
+        "start_word": 1,
+        "end_word": 2
+      }
+    ]
+  },
+  "expected": {
+    "kept": [
+      [
+        0,
+        250
+      ]
+    ],
+    "total_ms": 250
+  },
+  "source_to_edited": [
+    [
+      100,
+      100
+    ],
+    [
+      249,
+      249
+    ],
+    [
+      250,
+      250
+    ],
+    [
+      299,
+      250
+    ]
+  ],
+  "edited_to_source": [
+    [
+      0,
+      0
+    ],
+    [
+      100,
+      100
+    ],
+    [
+      249,
+      249
+    ],
+    [
+      250,
+      250
+    ]
+  ]
+}

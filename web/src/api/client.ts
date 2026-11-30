@@ -16,10 +16,14 @@ import type {
   components,
   Edit,
   EditSaveRequest,
+  Export,
+  ExportCreate,
+  ExportDownload,
   Job,
   Media,
   Project,
   paths,
+  ShareLink,
   Transcript,
   User,
 } from "./types";
@@ -36,6 +40,10 @@ export type CompletedPart = Schemas["CompletedPart"];
 export type UploadCompleteResponse = Schemas["UploadCompleteResponse"];
 export type MediaState = Media["state"];
 export type EditConflictResponse = Schemas["EditConflictResponse"];
+export type ExportList = Schemas["ExportList"];
+export type ShareLinkList = Schemas["ShareLinkList"];
+export type PublicShare = Schemas["PublicShare"];
+export type PublicWord = Schemas["PublicWord"];
 
 /** PUT /edit either saves (the new revision) or loses to a newer revision (409, C6). */
 export type SaveEditResult = { status: "saved"; edit: Edit } | { status: "conflict"; current: Edit };
@@ -217,6 +225,65 @@ export function createApi(options: ApiOptions = {}) {
         client.DELETE("/v1/media/{media_id}/upload", { ...init(opts), params: { path: { media_id: mediaId } } }),
       );
     },
+
+    // Exports and share links (Track I)
+    listExports: (projectId: string, opts?: CallOptions): Promise<ExportList> =>
+      call(() =>
+        client.GET("/v1/projects/{project_id}/exports", {
+          ...init(opts),
+          params: { path: { project_id: projectId } },
+        }),
+      ),
+    /** Queue an export of a saved revision; an identical queued/rendering/ready one is returned instead. */
+    createExport: (projectId: string, body: ExportCreate, opts?: CallOptions): Promise<Export> =>
+      call(() =>
+        client.POST("/v1/projects/{project_id}/exports", {
+          ...init(opts),
+          params: { path: { project_id: projectId } },
+          body,
+        }),
+      ),
+    getExport: (exportId: string, opts?: CallOptions): Promise<Export> =>
+      call(() =>
+        client.GET("/v1/exports/{export_id}", { ...init(opts), params: { path: { export_id: exportId } } }),
+      ),
+    downloadExport: (exportId: string, opts?: CallOptions): Promise<ExportDownload> =>
+      call(() =>
+        client.GET("/v1/exports/{export_id}/download", { ...init(opts), params: { path: { export_id: exportId } } }),
+      ),
+    listShareLinks: (projectId: string, opts?: CallOptions): Promise<ShareLinkList> =>
+      call(() =>
+        client.GET("/v1/projects/{project_id}/share-links", {
+          ...init(opts),
+          params: { path: { project_id: projectId } },
+        }),
+      ),
+    createShareLink: (projectId: string, exportId: string, opts?: CallOptions): Promise<ShareLink> =>
+      call(() =>
+        client.POST("/v1/projects/{project_id}/share-links", {
+          ...init(opts),
+          params: { path: { project_id: projectId } },
+          body: { export_id: exportId },
+        }),
+      ),
+    revokeShareLink: (shareLinkId: string, opts?: CallOptions): Promise<ShareLink> =>
+      call(() =>
+        client.POST("/v1/share-links/{share_link_id}/revoke", {
+          ...init(opts),
+          params: { path: { share_link_id: shareLinkId } },
+        }),
+      ),
+    /** The public share page's data. Sent without cookies: the viewer's session is none of its business. */
+    getPublicShare: (token: string, opts?: CallOptions): Promise<PublicShare> =>
+      call(
+        () =>
+          client.GET("/v1/public/share/{token}", {
+            ...init(opts),
+            credentials: "omit",
+            params: { path: { token } },
+          }),
+        false,
+      ),
   };
 }
 

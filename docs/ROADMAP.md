@@ -27,10 +27,16 @@ Built by coding agents in phases, following the agent-workflow rules ([agent-wor
 | G. Waveform | `web/src/editor/waveform` | Canvas peaks with zoom and scroll, cut regions shaded, click to seek, drag to select |
 
 ## Phase 3: Export and share
+The foundation (alone, first) fixed the contract: migration 0003, the export and share
+models, the export job payload, the storage key layout (`core/cutline_core/storage_keys.py`)
+and the caption helpers (`core/cutline_core/captions.py`). See
+[export-and-share.md](export-and-share.md). Product decision: a share link plays only a
+rendered export, never the source, and never shows a cut word.
+
 | Track | Owns | Delivers |
 |---|---|---|
-| H. Export worker | `worker/cutline_worker/export.py`, `core/cutline_core/captions.py` | ffmpeg render of the kept ranges, re-timed VTT/SRT, burn-in, 9:16 crop (C4, C5) |
-| I. Export and share UI and API | `api/cutline_api/routes/{exports,share}.py`, `core/cutline_core/queries/{exports,share}.py`, `web/src/{export,share}` | Export dialog, download, share page that only plays the edit |
+| H. Export worker | `worker/cutline_worker/export.py`, `core/cutline_core/captions.py`, `core/cutline_core/queries/exports_worker.py` | The `export` job handler (heavy lane): ffmpeg render of the kept ranges, `edit.vtt` always, the VTT/SRT sidecar, burn-in, 16:9 / 9:16 crop, ready only when every file is written (C4, C5, C10) |
+| I. Export and share UI and API | `api/cutline_api/routes/{exports,share}.py`, `core/cutline_core/queries/{exports,share}.py`, `web/src/{export,share}` | Export routes and dialog, download, share links for ready exports, the public share page that plays the export with a synced transcript (C8) |
 | J. E2E | `e2e/` | Playwright: upload → transcribe → cut → preview → export → share, on a 20 s fixture clip |
 
 ## Phase 4: Agents (core project 2)
@@ -39,4 +45,6 @@ Built by coding agents in phases, following the agent-workflow rules ([agent-wor
 
 ## Phase 5: Deploy
 - Fly apps, Tigris bucket, secrets, the demo-account limits, and a README with a live link and a design write-up.
-- Bucket CORS: allow `GET` with the `Range` header from the app's origin (and expose `Content-Range`, `Content-Length`, `Accept-Ranges`). The editor's player loads media with `crossOrigin="anonymous"` to route it through Web Audio; without CORS it plays silence. See web/src/editor/README.md, "Storage CORS".
+- Bucket CORS: allow `GET` with the `Range` header from the app's origin (and expose `Content-Range`, `Content-Length`, `Accept-Ranges`). The editor's player loads media with `crossOrigin="anonymous"` to route it through Web Audio; without CORS it plays silence. The share page plays exports and their `edit.vtt` from the bucket too, so the same rule covers them. See web/src/editor/README.md, "Storage CORS".
+- `CUTLINE_TRUST_PROXY=true` on the Fly api app: the api is behind Fly's proxy, so the per-IP rate limits (sign-in and the public share page) read the client address from `Fly-Client-IP`, not the socket (which would put every visitor in one bucket).
+- The worker image's ffmpeg must be built with libass (burned-in captions) and zscale, and the image needs at least one font (e.g. DejaVu, `fonts-dejavu-core`), or burn-in exports fail.

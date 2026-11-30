@@ -152,7 +152,7 @@ async def test_python_m_cutline_worker_starts_with_an_unreachable_bucket(dsn: st
             if proc.returncode is not None:
                 raise AssertionError(f"worker exited early:\n{log_path.read_text()}")
             # The default lanes: probe and peaks never wait behind a transcription.
-            return "light lane peaks,probe x2; heavy lane transcribe x1" in log_path.read_text()
+            return "light lane peaks,probe x2; heavy lane export,transcribe x1" in log_path.read_text()
 
         await eventually(running, 30, "the worker to start")
         proc.send_signal(signal.SIGTERM)

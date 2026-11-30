@@ -22,6 +22,7 @@ from cutline_core import queue
 from cutline_core.media import (
     FFMPEG,
     MediaCheckError,
+    audio_decode_args,
     check_decoded_length,
     decode_limit_args,
     ffmpeg_input_args,
@@ -116,6 +117,9 @@ async def compute_peaks(
 ) -> bytes:
     """Decode the first audio stream of `path` to mono 16 kHz PCM and return the peaks file.
 
+    Bucket 0 starts at container time 0 (`audio_decode_args`; docs/timeline.md, "Clock"):
+    audio that starts late is preceded by silent buckets.
+
     With `duration_ms` (the probed duration) the decode stops just after it, and a
     file whose audio runs well past it raises MediaCheckError("duration_mismatch").
     """
@@ -125,16 +129,7 @@ async def compute_peaks(
         "-v",
         "error",
         *ffmpeg_input_args(path),
-        "-map",
-        "0:a:0",
-        "-ac",
-        "1",
-        "-ar",
-        str(DECODE_RATE),
-        "-f",
-        "s16le",
-        "-acodec",
-        "pcm_s16le",
+        *audio_decode_args(DECODE_RATE),
         *(decode_limit_args(duration_ms) if duration_ms is not None else []),
         "pipe:1",
     ]

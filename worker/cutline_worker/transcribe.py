@@ -6,7 +6,8 @@ the api never load the model.
 Pipeline for one media file:
 
 1. Decode the source once to raw 16 kHz mono s16le PCM in the job's temp dir (about
-   115 MB per hour on disk; never all in memory).
+   115 MB per hour on disk; never all in memory), on the container clock: sample 0 is
+   container time 0, whenever the audio itself starts (docs/timeline.md, "Clock").
 2. Find silences with ffmpeg's silencedetect and plan chunks of 30-120 s that end in
    the middle of a silence (`plan_chunks`).
 3. Read one chunk at a time, transcribe it in a thread (so the event loop, and the
@@ -42,6 +43,7 @@ from cutline_core.media import (
     FFMPEG,
     PROTOCOL_ARGS,
     MediaCheckError,
+    audio_decode_args,
     check_decoded_length,
     decode_limit_args,
     ffmpeg_input_args,
@@ -163,6 +165,10 @@ def default_transcriber(settings: Settings) -> Transcriber:
 async def decode_pcm(src: Path, dest: Path, *, duration_ms: int, timeout_s: float = FFMPEG_TIMEOUT_S) -> int:
     """Decode the first audio stream to raw 16 kHz mono s16le. Returns its length in ms.
 
+    Sample 0 is container time 0 (`audio_decode_args` pads a late audio start with
+    silence; docs/timeline.md, "Clock"), so a time read off this file, or off a chunk
+    of it plus the chunk's offset, is already a container time.
+
     The decode stops just after the probed `duration_ms`, so a container that lies
     about its length can't fill the disk (C7); the caller checks the result.
     """
@@ -173,16 +179,7 @@ async def decode_pcm(src: Path, dest: Path, *, duration_ms: int, timeout_s: floa
         "error",
         "-y",
         *ffmpeg_input_args(src),
-        "-map",
-        "0:a:0",
-        "-ac",
-        "1",
-        "-ar",
-        str(SAMPLE_RATE),
-        "-f",
-        "s16le",
-        "-acodec",
-        "pcm_s16le",
+        *audio_decode_args(SAMPLE_RATE),
         *decode_limit_args(duration_ms),
         f"file:{dest}",
     ]

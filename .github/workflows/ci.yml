@@ -41,6 +41,9 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      - name: Install ffmpeg (probe, peaks and transcribe tests run the real binaries)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Install
         run: make install
 

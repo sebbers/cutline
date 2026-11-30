@@ -24,6 +24,8 @@ function tick(posMs: number, standby: StandbyView, extra: Partial<TickInput> = {
 }
 
 const target = { startMs: 6000, seekMs: 6000 - C.prerollMs };
+/** The same scheduler with rate nudging on (off by default; see SchedulerConfig.maxNudge). */
+const NUDGE = { ...C, maxNudge: 0.5 };
 const prerolling = (posMs: number, rate = 1, advancing = true): StandbyView => ({
   phase: "prerolling",
   target,
@@ -45,8 +47,9 @@ describe("standbyTarget", () => {
   });
 
   it("scales the preroll that fits with the rate", () => {
-    const fits = (200 - C.seekBudgetMs - C.startLeadMs) * 2;
-    expect(standbyTarget(6000, 200, 2).seekMs).toBe(6000 - fits);
+    const fits = (120 - C.seekBudgetMs - C.startLeadMs) * 2;
+    expect(fits).toBeLessThan(C.prerollMs);
+    expect(standbyTarget(6000, 120, 2).seekMs).toBe(6000 - fits);
   });
 });
 
@@ -58,10 +61,10 @@ describe("decide: preparing the standby", () => {
   it("re-points a standby aimed at a stale range (an edit during playback)", () => {
     const stale = { startMs: 7000, seekMs: 6750 };
     expect(tick(2000, { phase: "ready", target: stale })).toEqual([{ type: "prepare", target }]);
-    // The same start but far too early to slow down (the range grew): prepared again.
+    // The same start but far too early (the range grew with an edit): prepared again.
     expect(tick(2000, prerolling(5800))).toEqual([{ type: "prepare", target }]);
-    // Only a little early: slowed down instead.
-    expect(tick(4700, prerolling(5800))[0]).toMatchObject({ type: "nudge" });
+    // A little early, within what the commit absorbs: kept.
+    expect(tick(4790, prerolling(5800))).toEqual([]);
     expect(tick(2000, { phase: "prerolling", target: stale, posMs: 6800, advancing: true, rate: 1 })).toEqual([
       { type: "prepare", target },
     ]);
@@ -87,13 +90,23 @@ describe("decide: preparing the standby", () => {
 describe("decide: preroll", () => {
   const lead = C.prerollMs + C.startLeadMs;
 
-  it("starts the standby when the preroll plus start latency would end at the boundary", () => {
-    expect(tick(5000 - lead - 1, { phase: "ready", target })).toEqual([]);
-    expect(tick(5000 - lead, { phase: "ready", target })).toEqual([{ type: "preroll" }]);
+  it("asks for the preroll up to one lookahead early, with the exact delay", () => {
+    expect(tick(5000 - lead - C.prerollLookaheadMs - 1, { phase: "ready", target })).toEqual([]);
+    expect(tick(5000 - lead - C.prerollLookaheadMs, { phase: "ready", target })).toEqual([
+      { type: "preroll", inMs: C.prerollLookaheadMs },
+    ]);
+    expect(tick(5000 - lead, { phase: "ready", target })).toEqual([{ type: "preroll", inMs: 0 }]);
+  });
+
+  it("uses the start latency it is given (the engine learns it)", () => {
+    const config = { ...C, startLeadMs: 40 };
+    expect(decide({ kept, rate: 1, active: { range: 0, posMs: 5000 - C.prerollMs - 40 - 3 }, standby: { phase: "ready", target }, config })).toEqual([
+      { type: "preroll", inMs: 3 },
+    ]);
   });
 
   it("starts at once when the range is already shorter than the lead", () => {
-    expect(tick(5000 - 100, { phase: "ready", target })).toEqual([{ type: "preroll" }]);
+    expect(tick(5000 - 100, { phase: "ready", target })).toEqual([{ type: "preroll", inMs: 0 }]);
   });
 
   it("never prerolls once the commit is due: jump", () => {
@@ -104,8 +117,9 @@ describe("decide: preroll", () => {
 
   it("at double speed, starts half as early", () => {
     const wallLead = C.prerollMs / 2 + C.startLeadMs;
-    expect(tick(5000 - 2 * wallLead - 2, { phase: "ready", target }, { rate: 2 })).toEqual([]);
-    expect(tick(5000 - 2 * wallLead, { phase: "ready", target }, { rate: 2 })).toEqual([{ type: "preroll" }]);
+    const at = 5000 - 2 * wallLead;
+    expect(tick(at - 2 * C.prerollLookaheadMs - 2, { phase: "ready", target }, { rate: 2 })).toEqual([]);
+    expect(tick(at, { phase: "ready", target }, { rate: 2 })).toEqual([{ type: "preroll", inMs: 0 }]);
   });
 
   it("waits for a started standby to move, and jumps if it never did", () => {
@@ -116,36 +130,37 @@ describe("decide: preroll", () => {
   });
 });
 
-describe("decide: nudging the prerolling standby", () => {
-  it("leaves an on-time standby alone", () => {
-    // 200 ms to the boundary; the standby is 200 ms before its start.
-    expect(tick(4800, prerolling(5800))).toEqual([]);
+describe("decide: nudging the prerolling standby (when enabled)", () => {
+  const nudge = (posMs: number, standby: StandbyView, rate = 1) =>
+    decide({ kept, rate, active: { range: 0, posMs }, standby, config: NUDGE });
+
+  it("never nudges by default", () => {
+    expect(tick(4700, prerolling(5770))).toEqual([]);
   });
 
-  it("speeds up a late standby and slows down an early one, within the limit", () => {
-    // 200 wall ms left, 160 before the commit. Standby 230 ms of content away: late by 30.
-    const [late] = tick(4800, prerolling(5770));
-    expect(late?.type).toBe("nudge");
-    const lateRate = late?.type === "nudge" ? late.rate : 0;
-    expect(lateRate).toBeCloseTo((230 - C.commitMs) / (200 - C.commitMs), 6);
-    const [early] = tick(4800, prerolling(5830));
-    expect(early?.type === "nudge" ? early.rate : 0).toBeCloseTo((170 - C.commitMs) / (200 - C.commitMs), 6);
-    const [far] = tick(4800, prerolling(5000));
-    expect(far).toEqual({ type: "nudge", rate: 1 + C.maxNudge });
+  it("leaves an on-time standby alone", () => {
+    expect(nudge(4800, prerolling(5800))).toEqual([]);
+  });
+
+  it("speeds up a late standby and slows down an early one, over the horizon, within the limit", () => {
+    // 300 wall ms left; the standby is 30 ms late / 30 ms early. Horizon: 120 ms.
+    expect(nudge(4700, prerolling(5670))).toEqual([{ type: "nudge", rate: 1 + 30 / NUDGE.nudgeHorizonMs }]);
+    expect(nudge(4700, prerolling(5730))).toEqual([{ type: "nudge", rate: 1 - 30 / NUDGE.nudgeHorizonMs }]);
+    expect(nudge(4700, prerolling(5500))).toEqual([{ type: "nudge", rate: 1 + NUDGE.maxNudge }]);
   });
 
   it("doesn't nudge again when the rate is already right", () => {
-    const rate = (230 - C.commitMs) / (200 - C.commitMs);
-    expect(tick(4800, prerolling(5770, rate))).toEqual([]);
+    expect(nudge(4700, prerolling(5670, 1 + 30 / NUDGE.nudgeHorizonMs))).toEqual([]);
   });
 
-  it("stops nudging in the settle window before the commit", () => {
-    expect(tick(5000 - C.commitMs - C.settleMs, prerolling(5000 - C.commitMs - C.settleMs + 1000 - 10))).toEqual([]);
+  it("hands back the nominal rate in the settle window before the commit", () => {
+    const at = 5000 - NUDGE.commitMs - NUDGE.settleMs;
+    expect(nudge(at, prerolling(at + 1000 - 10, 1.2))).toEqual([{ type: "nudge", rate: 1 }]);
+    expect(nudge(at, prerolling(at + 1000 - 10, 1))).toEqual([]);
   });
 
   it("scales the nudge limits with the rate", () => {
-    const [far] = tick(4800, prerolling(5000, 2), { rate: 2 });
-    expect(far).toEqual({ type: "nudge", rate: 2 * (1 + C.maxNudge) });
+    expect(nudge(4400, prerolling(5000, 2), 2)).toEqual([{ type: "nudge", rate: 2 * (1 + NUDGE.maxNudge) }]);
   });
 });
 
@@ -225,13 +240,17 @@ describe("decide: ends and odd timelines", () => {
     expect(decide({ kept: tiny, rate: 1, active: { range: 2, posMs: 1600 }, standby: { phase: "idle" } })).toEqual([
       { type: "jump", range: 3, inMs: 40, toMs: 2000, reason: "not-ready" },
     ]);
-    // A 150 ms range: prepares with the minimum preroll.
+    // A 150 ms range: prepares with a shorter preroll; an 80 ms one with the minimum.
     const short: Range[] = [
       [0, 150],
-      [400, 1000],
+      [400, 480],
+      [900, 1000],
     ];
     expect(decide({ kept: short, rate: 1, active: { range: 0, posMs: 0 }, standby: { phase: "idle" } })).toEqual([
-      { type: "prepare", target: { startMs: 400, seekMs: 400 - C.minPrerollMs } },
+      { type: "prepare", target: { startMs: 400, seekMs: 400 - (150 - C.seekBudgetMs - C.startLeadMs) } },
+    ]);
+    expect(decide({ kept: short, rate: 1, active: { range: 1, posMs: 400 }, standby: { phase: "idle" } })).toEqual([
+      { type: "prepare", target: { startMs: 900, seekMs: 900 - C.minPrerollMs } },
     ]);
   });
 });

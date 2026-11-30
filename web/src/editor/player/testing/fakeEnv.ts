@@ -271,13 +271,14 @@ export class FakeEnv implements PlayerEnv {
   private pending: Pending[] = [];
   private intervals = new Map<number, { every: number; next: number; run: () => void }>();
   private frameQueue = new Map<number, () => void>();
+  private timeouts = new Map<number, Pending>();
   private nextHandle = 1;
   private nextFrameAt = 16;
 
   constructor(options: FakeEnvOptions = {}) {
     this.options = {
       durationMs: 60_000,
-      startLatencyMs: 30,
+      startLatencyMs: 5,
       seekLatencyMs: 20,
       loadLatencyMs: 5,
       webAudio: true,
@@ -307,6 +308,14 @@ export class FakeEnv implements PlayerEnv {
   clearInterval(handle: number): void {
     this.intervals.delete(handle);
   }
+  setTimeout(callback: () => void, ms: number): number {
+    const handle = this.nextHandle++;
+    this.timeouts.set(handle, { at: this.time + Math.max(1, Math.round(ms)), run: callback });
+    return handle;
+  }
+  clearTimeout(handle: number): void {
+    this.timeouts.delete(handle);
+  }
   requestFrame(callback: () => void): number {
     const handle = this.nextHandle++;
     this.frameQueue.set(handle, callback);
@@ -327,6 +336,12 @@ export class FakeEnv implements PlayerEnv {
       this.time += 1;
       for (const m of this.media) m.step();
       this.runPending();
+      for (const [handle, timeout] of [...this.timeouts]) {
+        if (this.time >= timeout.at) {
+          this.timeouts.delete(handle);
+          timeout.run();
+        }
+      }
       for (const [handle, interval] of [...this.intervals]) {
         if (this.time >= interval.next && this.intervals.has(handle)) {
           interval.next += interval.every;
@@ -349,7 +364,7 @@ export class FakeEnv implements PlayerEnv {
 
   /** Live timers and frames: zero after dispose. */
   liveHandles(): number {
-    return this.intervals.size + this.frameQueue.size;
+    return this.intervals.size + this.frameQueue.size + this.timeouts.size;
   }
 
   private runPending(): void {

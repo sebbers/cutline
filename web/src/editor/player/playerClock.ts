@@ -29,7 +29,7 @@ export const COARSE_INTERVAL_MS = 250;
 /** The lookahead loop period (wall ms). */
 export const TICK_MS = 10;
 /** A deck whose fade-out ended is released (paused, rewound for reuse) this long after. */
-const RELEASE_MARGIN_S = 0.03;
+const RELEASE_MARGIN_S = 0.015;
 /** More errors than this within ERROR_WINDOW_MS is unrecoverable. */
 const MAX_ERRORS = 3;
 const ERROR_WINDOW_MS = 60_000;
@@ -49,10 +49,10 @@ export interface BoundaryEvent {
   readonly plannedEndMs: number;
   readonly plannedStartMs: number;
   /**
-   * Measured at the join on the element clocks: where the old deck was at the fade-out
-   * centre minus the planned end, and where the new deck was at the fade-in centre minus the
-   * planned start (positive: that much kept audio skipped; negative: that much cut audio
-   * heard). Null for a jump or the end.
+   * Measured at the join on the element clocks. Out: the old deck's position at the fade-out
+   * centre minus the planned end (positive: cut audio heard; negative: kept tail dropped).
+   * In: the new deck's position at the fade-in centre minus the planned start (positive: kept
+   * audio skipped; negative: cut audio heard). Null for a jump or the end.
    */
   readonly outErrorMs: number | null;
   readonly inErrorMs: number | null;
@@ -60,6 +60,13 @@ export interface BoundaryEvent {
   readonly gapMs: number;
   /** What the scheduler predicted for the new deck at the commit (content ms). */
   readonly predictedErrorMs: number | null;
+  /** The start latency estimate in use (wall ms). */
+  readonly startLeadMs: number;
+  /** The decks left and joined, and the fade centres on the audio clock (s), for crossfades. */
+  readonly fromDeck: 0 | 1;
+  readonly toDeck: 0 | 1;
+  readonly outAt: number | null;
+  readonly inAt: number | null;
 }
 
 export interface PlayerConfig extends SchedulerConfig {
@@ -130,6 +137,10 @@ interface Deck {
   pendingSeekMs: number | null;
   readyAt: number;
   videoFrameHandle: number | null;
+  /** A preroll waiting for its precise start. */
+  prerollTimer: number | null;
+  /** When play() was called for the preroll (wall ms), until it is seen moving. */
+  prerollPlayedAt: number | null;
   readonly off: (() => void)[];
 }
 
@@ -188,6 +199,9 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   private interval: number | null = null;
   private frameHandle: number | null = null;
   private errors: number[] = [];
+  /** The learned start latency of a standby's play() (wall ms). */
+  private startLeadMs: number;
+  private startLeadSamples = 0;
   private disposed = false;
   private readonly listeners = new Set<() => void>();
   private readonly controlListeners = new Set<() => void>();
@@ -199,6 +213,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   constructor(init: PlayerClockInit) {
     this.env = init.env;
     this.config = { ...DEFAULT_PLAYER_CONFIG, ...init.config };
+    this.startLeadMs = this.config.startLeadMs;
     this.editTimeline = init.timeline;
     this.playTimeline = init.timeline;
     this.getPlaybackUrl = init.getPlaybackUrl;
@@ -324,6 +339,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     this.disposed = true;
     this.stopLoops();
     for (const deck of this.decks) {
+      this.cancelPreroll(deck);
       if (deck.videoFrameHandle !== null) deck.media.cancelVideoFrameCallback?.(deck.videoFrameHandle);
       for (const off of deck.off) off();
       if (!deck.media.paused) deck.media.pause();
@@ -407,6 +423,8 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       pendingSeekMs: null,
       readyAt: 0,
       videoFrameHandle: null,
+      prerollTimer: null,
+      prerollPlayedAt: null,
       off: [],
     };
     soft.value = index === 0 ? 1 : 0;
@@ -578,6 +596,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   /** Pause the standby and point it nowhere (the scheduler prepares it again). */
   private releaseStandby(): void {
     const standby = this.standby();
+    this.cancelPreroll(standby);
     if (standby.videoFrameHandle !== null) {
       standby.media.cancelVideoFrameCallback?.(standby.videoFrameHandle);
       standby.videoFrameHandle = null;
@@ -589,6 +608,29 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       standby.phase = "idle";
       standby.target = null;
     }
+  }
+
+  private cancelPreroll(deck: Deck): void {
+    if (deck.prerollTimer !== null) this.env.clearTimeout(deck.prerollTimer);
+    deck.prerollTimer = null;
+    deck.prerollPlayedAt = null;
+  }
+
+  /**
+   * A prerolling standby was just seen moving: work out when it really started (from how far
+   * it got) and fold that start latency into the estimate the scheduler uses.
+   */
+  private learnStartLead(deck: Deck, posMs: number): void {
+    const playedAt = deck.prerollPlayedAt;
+    deck.prerollPlayedAt = null;
+    if (playedAt === null || deck.target === null) return;
+    const started = this.env.now() - (posMs - deck.target.seekMs) / deck.rate;
+    const latency = started - playedAt;
+    if (latency < -5 || latency > 300) return; // a stall or a misread: ignore
+    // The first measurement replaces the default guess; later ones are averaged in.
+    const estimate = this.startLeadSamples === 0 ? latency : 0.6 * this.startLeadMs + 0.4 * latency;
+    this.startLeadSamples += 1;
+    this.startLeadMs = Math.min(150, Math.max(0, estimate));
   }
 
   private standby(): Deck {
@@ -648,7 +690,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         rate: this.controlsState.rate,
         active: { range: this.activeRange, posMs: this.posMs(this.active) },
         standby: this.standbyView(),
-        config: this.config,
+        config: { ...this.config, startLeadMs: this.startLeadMs },
       })) {
         this.apply(action);
       }
@@ -659,7 +701,12 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
 
   private observe(deck: Deck): void {
     const pos = this.posMs(deck);
-    if (!deck.media.paused && !deck.seekPending && pos > deck.lastPosMs + 0.05) deck.advancing = true;
+    if (!deck.media.paused && !deck.seekPending && pos > deck.lastPosMs + 0.05) {
+      if (!deck.advancing && deck.phase === "prerolling" && deck.prerollPlayedAt !== null && deck.target !== null) {
+        this.learnStartLead(deck, pos);
+      }
+      deck.advancing = true;
+    }
     deck.lastPosMs = pos;
     if (deck.phase === "seeking" && deck.loaded && !deck.seekPending && deck.pendingSeekMs === null) {
       const enough = deck.media.readyState >= HAVE_FUTURE_DATA;
@@ -685,6 +732,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     const lat = this.config.pipelineLatencyS;
     switch (action.type) {
       case "prepare": {
+        this.cancelPreroll(standby);
         if (standby.videoFrameHandle !== null) {
           standby.media.cancelVideoFrameCallback?.(standby.videoFrameHandle);
           standby.videoFrameHandle = null;
@@ -697,12 +745,19 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         this.seekDeck(standby, action.target.seekMs);
         return;
       }
-      case "preroll":
+      case "preroll": {
         this.setGain(standby, 0);
         standby.phase = "prerolling";
         standby.advancing = false;
-        this.playMedia(standby);
+        const go = () => {
+          standby.prerollTimer = null;
+          standby.prerollPlayedAt = this.env.now();
+          this.playMedia(standby);
+        };
+        if (action.inMs < 1) go();
+        else standby.prerollTimer = this.env.setTimeout(go, action.inMs);
         return;
+      }
       case "nudge":
         this.setDeckRate(standby, action.rate);
         return;
@@ -780,6 +835,11 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           inErrorMs,
           gapMs: Math.max(0, (t.inAt - t.outAt) * 1000),
           predictedErrorMs: t.predictedErrorMs,
+          startLeadMs: this.startLeadMs,
+          fromDeck: from.index,
+          toDeck: t.to.index,
+          outAt: t.outAt,
+          inAt: t.inAt,
         });
         this.afterTransition();
         return;
@@ -808,6 +868,11 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           inErrorMs: null,
           gapMs: 0,
           predictedErrorMs: null,
+          startLeadMs: this.startLeadMs,
+          fromDeck: this.active.index,
+          toDeck: this.active.index,
+          outAt: null,
+          inAt: null,
         });
         this.afterTransition();
         return;
@@ -826,6 +891,11 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           inErrorMs: null,
           gapMs: 0,
           predictedErrorMs: null,
+          startLeadMs: this.startLeadMs,
+          fromDeck: this.active.index,
+          toDeck: this.active.index,
+          outAt: null,
+          inAt: null,
         });
         return;
       }
@@ -1002,6 +1072,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     this.resumeAfterLoad = wasPlaying;
     this.update(position);
     for (const deck of this.decks) {
+      this.cancelPreroll(deck);
       deck.media.pause();
       this.setGain(deck, 0);
       deck.loaded = false;

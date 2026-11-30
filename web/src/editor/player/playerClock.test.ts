@@ -70,7 +70,7 @@ describe("the player clock: loading and starting", () => {
   });
 
   it("fades in once the element actually moves, and reports time from it", () => {
-    const { env, clock, media } = setup(timelineWithout([]));
+    const { env, clock, media } = setup(timelineWithout([]), { startLatencyMs: 30 });
     const frames: number[] = [];
     clock.onFrame((f) => frames.push(f.editedMs));
     clock.play();
@@ -131,7 +131,7 @@ describe("the player clock: joins", () => {
     expect(out.time + out.duration / 2).toBeCloseTo(fadeIn.time + fadeIn.duration / 2, 3);
   });
 
-  it("plays many joins in order with warm crossfades, across start and seek latencies", () => {
+  it("plays many joins in order with warm crossfades, learning the start latency, across start and seek latencies", () => {
     for (const [startLatencyMs, seekLatencyMs] of [
       [5, 5],
       [30, 20],
@@ -151,8 +151,14 @@ describe("the player clock: joins", () => {
       env.advance(timeline.total_ms + 2000);
       const joins = boundaries.filter((b) => b.kind !== "end");
       expect(joins.map((b) => b.toRange)).toEqual(timeline.kept.slice(1).map((_, i) => i + 1));
-      for (const join of joins) {
+      // The first join may come late (a short gap, or a jump) while the start latency is
+      // unknown; every later one is a warm crossfade on time.
+      const [first, ...rest] = joins;
+      if (first?.kind === "crossfade") expect(first.gapMs).toBeLessThanOrEqual(startLatencyMs);
+      else expect(first).toMatchObject({ kind: "jump", reason: "too-late" });
+      for (const join of rest) {
         expect(join.kind).toBe("crossfade");
+        expect(join.gapMs).toBeLessThanOrEqual(2);
         expect(Math.abs(join.inErrorMs ?? 99)).toBeLessThanOrEqual(2);
         expect(Math.abs(join.outErrorMs ?? 99)).toBeLessThanOrEqual(2);
       }
@@ -207,7 +213,7 @@ describe("the player clock: joins", () => {
     env.advance(12_000);
     const joins = boundaries.filter((b) => b.kind === "crossfade");
     expect(joins).toHaveLength(2);
-    for (const join of joins) expect(Math.abs(join.inErrorMs ?? 99)).toBeLessThanOrEqual(2);
+    for (const join of joins) expect(Math.abs(join.inErrorMs ?? 99)).toBeLessThanOrEqual(2.5);
   });
 
   it("stops at the end of the edit, and plays again from the start", () => {

@@ -60,6 +60,9 @@ export interface PlayerEnv {
   /** The lookahead loop's timer. */
   setInterval(callback: () => void, ms: number): number;
   clearInterval(handle: number): void;
+  /** One-off timer (the precise preroll start). */
+  setTimeout(callback: () => void, ms: number): number;
+  clearTimeout(handle: number): void;
   /** Animation frames (for onFrame). */
   requestFrame(callback: () => void): number;
   cancelFrame(handle: number): void;
@@ -142,6 +145,10 @@ export function browserEnv(hooks: GraphHooks = {}): PlayerEnv {
     setInterval: (callback, ms) => window.setInterval(callback, ms),
     clearInterval: (handle) => {
       window.clearInterval(handle);
+    },
+    setTimeout: (callback, ms) => window.setTimeout(callback, ms),
+    clearTimeout: (handle) => {
+      window.clearTimeout(handle);
     },
     requestFrame: (callback) =>
       typeof requestAnimationFrame === "function" ? requestAnimationFrame(callback) : window.setTimeout(callback, 16),

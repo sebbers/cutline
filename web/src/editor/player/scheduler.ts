@@ -23,12 +23,19 @@ export interface SchedulerConfig {
   minPrerollMs: number;
   /** Wall ms a pre-seek of the standby is expected to take. */
   seekBudgetMs: number;
-  /** Extra wall ms allowed for play() to actually start the standby. */
+  /**
+   * Wall ms between play() and the standby actually moving. The engine learns it as it goes
+   * and passes its estimate here.
+   */
   startLeadMs: number;
+  /** Ask for the preroll up to this many wall ms early (about one tick), with its exact delay. */
+  prerollLookaheadMs: number;
   /** Wall ms before a boundary at which the switch is committed to the audio clock. */
   commitMs: number;
-  /** No rate nudges in the last `settleMs` wall ms before the commit. */
+  /** The standby is back at the nominal rate this many wall ms before the commit. */
   settleMs: number;
+  /** A nudge aims to absorb the standby's lateness over this many wall ms. */
+  nudgeHorizonMs: number;
   /** Equal-power crossfade length, wall ms. */
   fadeMs: number;
   /** Fade out / fade in length around a jump, a seek, a pause, the end. */
@@ -39,7 +46,11 @@ export interface SchedulerConfig {
   maxLateMs: number;
   /** A standby earlier than this at the commit (it would skip kept audio) is abandoned for a jump. */
   maxEarlyMs: number;
-  /** The standby's rate may be nudged by at most this fraction of the nominal rate. */
+  /**
+   * The standby's rate may be nudged by at most this fraction of the nominal rate. Off (0) by
+   * default: Chrome's currentTime drifts at non-1 rates and jumps when the rate changes back,
+   * so a position-based nudge there adds error instead of removing it.
+   */
   maxNudge: number;
   /** A position this close before a range start still counts as inside the range. */
   edgeToleranceMs: number;
@@ -49,15 +60,17 @@ export const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
   prerollMs: 250,
   minPrerollMs: 30,
   seekBudgetMs: 60,
-  startLeadMs: 80,
+  startLeadMs: 5,
+  prerollLookaheadMs: 15,
   commitMs: 40,
-  settleMs: 25,
+  settleMs: 60,
+  nudgeHorizonMs: 120,
   fadeMs: 10,
   dipMs: 8,
   toleranceMs: 2,
   maxLateMs: 60,
   maxEarlyMs: 25,
-  maxNudge: 0.5,
+  maxNudge: 0,
   edgeToleranceMs: 60,
 };
 
@@ -100,8 +113,8 @@ export interface TickInput {
 export type Action =
   /** Point the standby at `target`: pause it, mute it, seek it to `target.seekMs`. */
   | { readonly type: "prepare"; readonly target: StandbyTarget }
-  /** Start the (ready) standby playing, muted. */
-  | { readonly type: "preroll" }
+  /** Start the (ready) standby playing, muted, `inMs` wall ms from now. */
+  | { readonly type: "preroll"; readonly inMs: number }
   /** Set the prerolling standby's rate (it is muted, so this is inaudible). */
   | { readonly type: "nudge"; readonly rate: number }
   /**
@@ -168,9 +181,10 @@ export function decide(input: TickInput): Action[] {
       return due ? [jump("not-ready")] : [];
     case "ready": {
       if (due) return [jump("not-started")];
-      // Start it when the preroll (plus start latency) would end at the boundary.
+      // Start it when the preroll (plus start latency) would end at the boundary: up to one
+      // tick early, with the exact delay, so the engine can start it on a precise timer.
       const lead = (target.startMs - target.seekMs) / rate + config.startLeadMs;
-      return remaining <= lead ? [{ type: "preroll" }] : [];
+      return remaining <= lead + config.prerollLookaheadMs ? [{ type: "preroll", inMs: Math.max(0, remaining - lead) }] : [];
     }
     case "prerolling": {
       if (!standby.advancing) return due ? [jump("not-started")] : [];
@@ -192,16 +206,21 @@ export function decide(input: TickInput): Action[] {
         }
         return [{ type: "crossfade", range, outInMs: remaining, inInMs: remaining, errorMs: late * rate }];
       }
-      if (remaining - config.commitMs <= config.settleMs) return [];
-      // The standby plays at `nudged` until the commit, then at `rate`. Pick `nudged` so it
-      // arrives exactly at the boundary.
-      const left = target.startMs - standby.posMs - rate * config.commitMs;
-      const ideal = left / (remaining - config.commitMs);
-      // Far too early to slow down enough (the range grew with an edit): start over.
-      if (ideal < rate * (1 - config.maxNudge) && remaining > (target.startMs - target.seekMs) / rate + config.startLeadMs + config.seekBudgetMs) {
+      // Nudge until the settle window, then hand back the nominal rate, so the prediction made
+      // at the commit is made at the nominal rate (a rate change takes effect a little late).
+      const window = remaining - config.commitMs - config.settleMs;
+      if (window <= 0) return standby.rate !== rate ? [{ type: "nudge", rate }] : [];
+      // Too early to fix by slowing down (e.g. the range grew with an edit): start over if
+      // there is time.
+      const prerollWall = (target.startMs - target.seekMs) / rate;
+      const fixable = config.maxNudge * window + config.maxEarlyMs;
+      if (-late > fixable && remaining > prerollWall + config.startLeadMs + config.seekBudgetMs) {
         return [{ type: "prepare", target: standbyTarget(next[0], remaining, rate, config) }];
       }
-      const nudged = clamp(ideal, rate * (1 - config.maxNudge), rate * (1 + config.maxNudge));
+      if (config.maxNudge === 0) return [];
+      // Proportional: absorb the lateness over the next `nudgeHorizonMs` (or what is left).
+      const horizon = Math.min(config.nudgeHorizonMs, window);
+      const nudged = rate * (1 + clamp(late / horizon, -config.maxNudge, config.maxNudge));
       return Math.abs(nudged - standby.rate) > rate * 0.002 ? [{ type: "nudge", rate: nudged }] : [];
     }
   }

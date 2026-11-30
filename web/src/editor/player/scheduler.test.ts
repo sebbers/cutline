@@ -5,8 +5,9 @@ import {
   decide,
   DEFAULT_SCHEDULER_CONFIG as C,
   editedAt,
-  equalPowerCurve,
   locate,
+  minPreroll,
+  prerollThatFits,
   standbyTarget,
   type StandbyView,
   type TickInput,
@@ -25,7 +26,7 @@ function tick(posMs: number, standby: StandbyView, extra: Partial<TickInput> = {
 
 const target = { startMs: 6000, seekMs: 6000 - C.prerollMs };
 /** The same scheduler with rate nudging on (off by default; see SchedulerConfig.maxNudge). */
-const NUDGE = { ...C, maxNudge: 0.5 };
+const NUDGE = { ...C, maxNudge: 0.5, reprepareMs: Infinity };
 const prerolling = (posMs: number, rate = 1, advancing = true): StandbyView => ({
   phase: "prerolling",
   target,
@@ -34,22 +35,29 @@ const prerolling = (posMs: number, rate = 1, advancing = true): StandbyView => (
   rate,
 });
 
-describe("standbyTarget", () => {
+describe("standbyTarget and the preroll that fits", () => {
   it("uses the full preroll when there is time, less for a short range, never below the minimum", () => {
     expect(standbyTarget(6000, 3000, 1)).toEqual({ startMs: 6000, seekMs: 6000 - C.prerollMs });
-    const fits = 200 - C.seekBudgetMs - C.startLeadMs; // 60 ms
+    const fits = 200 - C.seekBudgetMs - C.startLeadMs;
     expect(standbyTarget(6000, 200, 1)).toEqual({ startMs: 6000, seekMs: 6000 - fits });
-    expect(standbyTarget(6000, 50, 1)).toEqual({ startMs: 6000, seekMs: 6000 - C.minPrerollMs });
+    expect(standbyTarget(6000, 50, 1)).toEqual({ startMs: 6000, seekMs: 6000 - minPreroll(1) });
   });
 
   it("never seeks before the media start", () => {
     expect(standbyTarget(100, 3000, 1).seekMs).toBe(0);
   });
 
-  it("scales the preroll that fits with the rate", () => {
-    const fits = (120 - C.seekBudgetMs - C.startLeadMs) * 2;
-    expect(fits).toBeLessThan(C.prerollMs);
-    expect(standbyTarget(6000, 120, 2).seekMs).toBe(6000 - fits);
+  it("needs a longer minimum preroll at higher rates (it must outlast the commit window)", () => {
+    expect(minPreroll(1)).toBe(Math.max(C.minPrerollMs, C.commitMs + C.prerollLookaheadMs));
+    expect(minPreroll(2)).toBe(2 * (C.commitMs + C.prerollLookaheadMs));
+    const fits = (150 - C.seekBudgetMs - C.startLeadMs) * 2;
+    expect(standbyTarget(6000, 150, 2).seekMs).toBe(6000 - fits);
+  });
+
+  it("says when no preroll fits at all", () => {
+    expect(prerollThatFits(3000, 1)).toBe(C.prerollMs);
+    expect(prerollThatFits(C.seekBudgetMs + C.startLeadMs + minPreroll(1), 1)).toBe(minPreroll(1));
+    expect(prerollThatFits(C.seekBudgetMs + C.startLeadMs + minPreroll(1) - 1, 1)).toBeNull();
   });
 });
 
@@ -61,10 +69,6 @@ describe("decide: preparing the standby", () => {
   it("re-points a standby aimed at a stale range (an edit during playback)", () => {
     const stale = { startMs: 7000, seekMs: 6750 };
     expect(tick(2000, { phase: "ready", target: stale })).toEqual([{ type: "prepare", target }]);
-    // The same start but far too early (the range grew with an edit): prepared again.
-    expect(tick(2000, prerolling(5800))).toEqual([{ type: "prepare", target }]);
-    // A little early, within what the commit absorbs: kept.
-    expect(tick(4790, prerolling(5800))).toEqual([]);
     expect(tick(2000, { phase: "prerolling", target: stale, posMs: 6800, advancing: true, rate: 1 })).toEqual([
       { type: "prepare", target },
     ]);
@@ -73,17 +77,17 @@ describe("decide: preparing the standby", () => {
   it("waits for a seeking standby, and jumps if it isn't ready at the commit", () => {
     expect(tick(3000, { phase: "seeking", target })).toEqual([]);
     expect(tick(5000 - C.commitMs, { phase: "seeking", target })).toEqual([
-      { type: "jump", range: 1, inMs: C.commitMs, toMs: 6000, reason: "not-ready" },
+      { type: "jump", range: 1, inMs: C.commitMs - C.guardMs, toMs: 6000, reason: "not-ready" },
     ]);
   });
 
   it("jumps when there is no time left to prepare at all", () => {
-    expect(tick(4990, { phase: "idle" })).toEqual([{ type: "jump", range: 1, inMs: 10, toMs: 6000, reason: "not-ready" }]);
+    expect(tick(4990, { phase: "idle" })).toEqual([{ type: "jump", range: 1, inMs: 10 - C.guardMs, toMs: 6000, reason: "not-ready" }]);
   });
 
   it("waits for a busy standby, and jumps if it is still busy at the commit", () => {
     expect(tick(3000, { phase: "busy" })).toEqual([]);
-    expect(tick(4980, { phase: "busy" })).toEqual([{ type: "jump", range: 1, inMs: 20, toMs: 6000, reason: "busy" }]);
+    expect(tick(4980, { phase: "busy" })).toEqual([{ type: "jump", range: 1, inMs: 20 - C.guardMs, toMs: 6000, reason: "busy" }]);
   });
 });
 
@@ -100,9 +104,9 @@ describe("decide: preroll", () => {
 
   it("uses the start latency it is given (the engine learns it)", () => {
     const config = { ...C, startLeadMs: 40 };
-    expect(decide({ kept, rate: 1, active: { range: 0, posMs: 5000 - C.prerollMs - 40 - 3 }, standby: { phase: "ready", target }, config })).toEqual([
-      { type: "preroll", inMs: 3 },
-    ]);
+    expect(
+      decide({ kept, rate: 1, active: { range: 0, posMs: 5000 - C.prerollMs - 40 - 3 }, standby: { phase: "ready", target }, config }),
+    ).toEqual([{ type: "preroll", inMs: 3 }]);
   });
 
   it("starts at once when the range is already shorter than the lead", () => {
@@ -111,7 +115,7 @@ describe("decide: preroll", () => {
 
   it("never prerolls once the commit is due: jump", () => {
     expect(tick(5000 - C.commitMs, { phase: "ready", target })).toEqual([
-      { type: "jump", range: 1, inMs: C.commitMs, toMs: 6000, reason: "not-started" },
+      { type: "jump", range: 1, inMs: C.commitMs - C.guardMs, toMs: 6000, reason: "not-started" },
     ]);
   });
 
@@ -124,19 +128,35 @@ describe("decide: preroll", () => {
 
   it("waits for a started standby to move, and jumps if it never did", () => {
     expect(tick(4800, prerolling(5750, 1, false))).toEqual([]);
-    expect(tick(4970, prerolling(5750, 1, false))).toEqual([
-      { type: "jump", range: 1, inMs: 30, toMs: 6000, reason: "not-started" },
+    expect(tick(4980, prerolling(5750, 1, false))).toEqual([
+      { type: "jump", range: 1, inMs: 20 - C.guardMs, toMs: 6000, reason: "not-started" },
     ]);
+  });
+});
+
+describe("decide: a standby that is off", () => {
+  it("leaves a standby within the re-prepare margin alone", () => {
+    expect(tick(4800, prerolling(5800 + C.reprepareMs - 1))).toEqual([]);
+    expect(tick(4800, prerolling(5800 - C.reprepareMs + 1))).toEqual([]);
+  });
+
+  it("re-prepares a standby that is well early or late, when a preroll still fits", () => {
+    // 200 wall ms left: early by 30, late by 30.
+    const fresh = { type: "prepare", target: standbyTarget(6000, 200, 1) };
+    expect(tick(4800, prerolling(5830))).toEqual([fresh]);
+    expect(tick(4800, prerolling(5770))).toEqual([fresh]);
+    // Too close to the boundary for a fresh preroll: left to the commit.
+    expect(tick(4900, prerolling(5930))).toEqual([]);
+  });
+
+  it("re-prepares a standby far too early after the range grew with an edit", () => {
+    expect(tick(2000, prerolling(5800))).toEqual([{ type: "prepare", target }]);
   });
 });
 
 describe("decide: nudging the prerolling standby (when enabled)", () => {
   const nudge = (posMs: number, standby: StandbyView, rate = 1) =>
     decide({ kept, rate, active: { range: 0, posMs }, standby, config: NUDGE });
-
-  it("never nudges by default", () => {
-    expect(tick(4700, prerolling(5770))).toEqual([]);
-  });
 
   it("leaves an on-time standby alone", () => {
     expect(nudge(4800, prerolling(5800))).toEqual([]);
@@ -164,26 +184,25 @@ describe("decide: nudging the prerolling standby (when enabled)", () => {
   });
 });
 
-describe("decide: committing the switch", () => {
+describe("decide: committing the join (every fade inside kept audio)", () => {
   const due = 5000 - C.commitMs;
 
-  it("crossfades centred on the boundary when the standby is on time", () => {
+  it("ends the fade-out a guard before the range end and starts the fade-in a guard after the next start", () => {
+    // On time: the standby reaches 6000 exactly when the active deck reaches 5000.
     expect(tick(due, prerolling(6000 - C.commitMs))).toEqual([
-      { type: "crossfade", range: 1, outInMs: C.commitMs, inInMs: C.commitMs, errorMs: 0 },
+      { type: "crossfade", range: 1, outEndInMs: C.commitMs - C.guardMs, inStartInMs: C.commitMs + C.guardMs, errorMs: 0 },
     ]);
   });
 
-  it("delays the fade-in for a slightly late standby (a short gap, never cut audio)", () => {
+  it("a late standby: the fade-in waits for it (a short silence, never cut audio)", () => {
     expect(tick(due, prerolling(6000 - C.commitMs - 10))).toEqual([
-      { type: "crossfade", range: 1, outInMs: C.commitMs, inInMs: C.commitMs + 10, errorMs: 10 },
+      { type: "crossfade", range: 1, outEndInMs: C.commitMs - C.guardMs, inStartInMs: C.commitMs + 10 + C.guardMs, errorMs: 10 },
     ]);
-    // Within the tolerance: centred.
-    expect(tick(due, prerolling(6000 - C.commitMs - 1))[0]).toMatchObject({ inInMs: C.commitMs, errorMs: 1 });
   });
 
-  it("crossfades a slightly early standby halfway, splitting the error between the two sides", () => {
+  it("an early standby: the fade-in starts when it reaches its range (briefly overlapping kept audio), nothing skipped", () => {
     expect(tick(due, prerolling(6000 - C.commitMs + 8))).toEqual([
-      { type: "crossfade", range: 1, outInMs: C.commitMs - 4, inInMs: C.commitMs - 4, errorMs: -4 },
+      { type: "crossfade", range: 1, outEndInMs: C.commitMs - C.guardMs, inStartInMs: C.commitMs - 8 + C.guardMs, errorMs: -8 },
     ]);
   });
 
@@ -192,23 +211,22 @@ describe("decide: committing the switch", () => {
     expect(tick(due, prerolling(6000 - C.commitMs + C.maxEarlyMs + 1))[0]).toMatchObject({ type: "jump", reason: "too-early" });
   });
 
-  it("commits at once when the tick came late (the boundary already passed)", () => {
-    expect(tick(5003, prerolling(6000))).toEqual([{ type: "crossfade", range: 1, outInMs: 0, inInMs: 0, errorMs: 0 }]);
+  it("commits at once when the tick came late (the boundary already passed): the fade-out ends now", () => {
+    expect(tick(5003, prerolling(6003))).toEqual([{ type: "crossfade", range: 1, outEndInMs: 0, inStartInMs: 0, errorMs: -3 }]);
   });
 
-  it("reports the error in content ms at other rates", () => {
+  it("works in content ms at other rates", () => {
     // Rate 2: 20 wall ms to the boundary; the standby 60 content ms away = 30 wall ms: 10 wall late.
     const [action] = tick(4960, prerolling(5940, 2), { rate: 2 });
-    expect(action).toEqual({ type: "crossfade", range: 1, outInMs: 20, inInMs: 30, errorMs: 20 });
+    expect(action).toEqual({ type: "crossfade", range: 1, outEndInMs: 20 - C.guardMs, inStartInMs: 30 + C.guardMs, errorMs: 20 });
   });
 });
 
 describe("decide: ends and odd timelines", () => {
-  it("ends at the end of the last range, and not before the commit window", () => {
-    const last = { range: 2, posMs: 11000 };
-    expect(decide({ kept, rate: 1, active: last, standby: { phase: "idle" } })).toEqual([]);
+  it("ends at the end of the last range, the fade-out a guard before it, and not before the commit window", () => {
+    expect(decide({ kept, rate: 1, active: { range: 2, posMs: 11000 }, standby: { phase: "idle" } })).toEqual([]);
     expect(decide({ kept, rate: 1, active: { range: 2, posMs: 11990 }, standby: { phase: "idle" } })).toEqual([
-      { type: "end", inMs: 10 },
+      { type: "end", inMs: 10 - C.guardMs },
     ]);
   });
 
@@ -220,27 +238,27 @@ describe("decide: ends and odd timelines", () => {
   it("handles a cut at the very start (first range starts late) and at the very end", () => {
     const k: Range[] = [[1250, 3000]];
     expect(decide({ kept: k, rate: 1, active: { range: 0, posMs: 1250 }, standby: { phase: "idle" } })).toEqual([]);
-    expect(decide({ kept: k, rate: 1, active: { range: 0, posMs: 2970 }, standby: { phase: "idle" } })).toEqual([
-      { type: "end", inMs: 30 },
+    expect(decide({ kept: k, rate: 1, active: { range: 0, posMs: 2980 }, standby: { phase: "idle" } })).toEqual([
+      { type: "end", inMs: 20 - C.guardMs },
     ]);
   });
 
-  it("handles adjacent tiny ranges: a 20 ms range right after a join gets a short preroll or a jump", () => {
+  it("handles adjacent tiny ranges: a busy standby or no time to prepare means a jump", () => {
     const tiny: Range[] = [
       [0, 1000],
       [1500, 1520],
       [1600, 1640],
       [2000, 3000],
     ];
-    // Just joined range 1 (20 ms long); the old deck is still busy: wait, then jump.
     expect(decide({ kept: tiny, rate: 1, active: { range: 1, posMs: 1500 }, standby: { phase: "busy" } })).toEqual([
-      { type: "jump", range: 2, inMs: 20, toMs: 1600, reason: "busy" },
+      { type: "jump", range: 2, inMs: 20 - C.guardMs, toMs: 1600, reason: "busy" },
     ]);
-    // Range 2 (40 ms) with a free standby: too short to prepare, so jump.
-    expect(decide({ kept: tiny, rate: 1, active: { range: 2, posMs: 1600 }, standby: { phase: "idle" } })).toEqual([
-      { type: "jump", range: 3, inMs: 40, toMs: 2000, reason: "not-ready" },
+    expect(decide({ kept: tiny, rate: 1, active: { range: 2, posMs: 1630 }, standby: { phase: "idle" } })).toEqual([
+      { type: "jump", range: 3, inMs: 10 - C.guardMs, toMs: 2000, reason: "not-ready" },
     ]);
-    // A 150 ms range: prepares with a shorter preroll; an 80 ms one with the minimum.
+  });
+
+  it("prepares a shorter preroll ahead of a short range", () => {
     const short: Range[] = [
       [0, 150],
       [400, 480],
@@ -250,7 +268,7 @@ describe("decide: ends and odd timelines", () => {
       { type: "prepare", target: { startMs: 400, seekMs: 400 - (150 - C.seekBudgetMs - C.startLeadMs) } },
     ]);
     expect(decide({ kept: short, rate: 1, active: { range: 1, posMs: 400 }, standby: { phase: "idle" } })).toEqual([
-      { type: "prepare", target: { startMs: 900, seekMs: 900 - C.minPrerollMs } },
+      { type: "prepare", target: { startMs: 900, seekMs: 900 - minPreroll(1) } },
     ]);
   });
 });
@@ -266,7 +284,7 @@ describe("locate", () => {
     expect(locate([], 0)).toEqual({ kind: "end" });
   });
 
-  it("tolerates a deck reporting a few ms before its range start", () => {
+  it("tolerates a deck reporting a few ms before its range start, when asked to", () => {
     expect(locate(kept, 5990, 15)).toEqual({ kind: "inside", range: 1 });
     expect(locate(kept, 5980, 15)).toEqual({ kind: "cut", range: 1 });
   });
@@ -277,20 +295,8 @@ describe("editedAt", () => {
   it("maps a range position to edited time, continuously across a join", () => {
     expect(editedAt(kept, offsets, 0, 1000)).toBe(0);
     expect(editedAt(kept, offsets, 1, 6000)).toBe(4000);
-    expect(editedAt(kept, offsets, 1, 5995)).toBe(3995); // just before the join: just before its offset
-    expect(editedAt(kept, offsets, 0, 5200)).toBe(4000); // past the range end: clamped to it
+    expect(editedAt(kept, offsets, 1, 5995)).toBe(3995);
+    expect(editedAt(kept, offsets, 0, 5200)).toBe(4000);
     expect(editedAt(kept, offsets, 9, 0)).toBe(0);
-  });
-});
-
-describe("equalPowerCurve", () => {
-  it("keeps the summed power constant across a crossfade", () => {
-    const fadeIn = equalPowerCurve("in");
-    const fadeOut = equalPowerCurve("out");
-    expect(fadeIn[0]).toBe(0);
-    expect(fadeOut[0]).toBe(1);
-    for (let i = 0; i < fadeIn.length; i += 1) {
-      expect((fadeIn[i] ?? 0) ** 2 + (fadeOut[i] ?? 0) ** 2).toBeCloseTo(1, 5);
-    }
   });
 });

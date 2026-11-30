@@ -2,13 +2,18 @@
  * The boundary scheduler: pure decisions for seamless cut playback (C9).
  *
  * The player has two media elements ("decks"). The ACTIVE deck plays kept range i. The
- * STANDBY deck is pre-seeked a little before the start of range i+1 (the preroll point),
- * and is started early, muted, so that it is already running when the boundary arrives;
- * while it runs muted its playback rate is nudged so that it reaches the start of range
- * i+1 exactly when the active deck reaches the end of range i. A few tens of ms before the
- * boundary the switch is committed: an equal-power crossfade on the AudioContext clock.
- * When that can't work (the standby isn't ready, a range is too short, a deck is still busy)
- * the fallback is a "jump": a short fade out, a seek of the active deck, a fade back in.
+ * STANDBY deck is pre-seeked a little before the start of range i+1 (the preroll point) and
+ * started early, muted, so that it is already running when the boundary arrives.
+ *
+ * The rule above all others: no deck is ever heard inside a cut. So every fade lies inside
+ * kept audio: the active deck's fade-out ENDS a guard before the end of its range (the engine
+ * keeps that fade-out armed on the audio clock at all times, so even a main-thread stall
+ * can't let it play on into the cut), and the standby's fade-in STARTS a guard after it
+ * reaches the start of its range. A standby on time gives a short dip at the join; an early
+ * one overlaps two pieces of kept audio briefly; a late one leaves a short silence.
+ * When a join can't be prepared (the standby isn't ready, a range is very short, a deck is
+ * still busy) the fallback is a "jump": the same fade-out, a seek of the active deck, a fade
+ * back in.
  *
  * Nothing here touches media or timers. `decide` is called on every lookahead tick (about
  * every 10 ms) with what the engine observes and returns what to do now. Times are ms:
@@ -19,7 +24,7 @@ import type { Range } from "../../timeline/timeline";
 export interface SchedulerConfig {
   /** Content ms the standby plays, muted, before its range starts (at most). */
   prerollMs: number;
-  /** The least preroll, used when the active range is too short for the full one. */
+  /** The least preroll at rate 1 (more at higher rates: see `minPreroll`). */
   minPrerollMs: number;
   /** Wall ms a pre-seek of the standby is expected to take. */
   seekBudgetMs: number;
@@ -30,22 +35,28 @@ export interface SchedulerConfig {
   startLeadMs: number;
   /** Ask for the preroll up to this many wall ms early (about one tick), with its exact delay. */
   prerollLookaheadMs: number;
-  /** Wall ms before a boundary at which the switch is committed to the audio clock. */
+  /** Wall ms before a boundary at which the join is committed to the audio clock. */
   commitMs: number;
-  /** The standby is back at the nominal rate this many wall ms before the commit. */
-  settleMs: number;
-  /** A nudge aims to absorb the standby's lateness over this many wall ms. */
-  nudgeHorizonMs: number;
-  /** Equal-power crossfade length, wall ms. */
+  /**
+   * Wall ms of safety between a fade and a cut: a fade-out ends this long before the range
+   * end, a fade-in starts this long after the range start. Covers currentTime quantisation
+   * and clock drift.
+   */
+  guardMs: number;
+  /** Fade length at a join (each side), wall ms. */
   fadeMs: number;
   /** Fade out / fade in length around a jump, a seek, a pause, the end. */
   dipMs: number;
-  /** Below this many wall ms of standby lateness the crossfade is centred on the boundary. */
-  toleranceMs: number;
+  /** A standby this far off (wall ms) is re-prepared, if there is time. */
+  reprepareMs: number;
   /** A standby later than this at the commit is abandoned for a jump. */
   maxLateMs: number;
-  /** A standby earlier than this at the commit (it would skip kept audio) is abandoned for a jump. */
+  /** A standby earlier than this at the commit (two kept pieces would overlap) is abandoned for a jump. */
   maxEarlyMs: number;
+  /** The standby is back at the nominal rate this many wall ms before the commit (nudging only). */
+  settleMs: number;
+  /** A nudge aims to absorb the standby's lateness over this many wall ms (nudging only). */
+  nudgeHorizonMs: number;
   /**
    * The standby's rate may be nudged by at most this fraction of the nominal rate. Off (0) by
    * default: Chrome's currentTime drifts at non-1 rates and jumps when the rate changes back,
@@ -58,18 +69,19 @@ export interface SchedulerConfig {
 
 export const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
   prerollMs: 250,
-  minPrerollMs: 30,
+  minPrerollMs: 40,
   seekBudgetMs: 60,
   startLeadMs: 5,
   prerollLookaheadMs: 15,
-  commitMs: 40,
-  settleMs: 60,
-  nudgeHorizonMs: 120,
-  fadeMs: 10,
+  commitMs: 25,
+  guardMs: 2,
+  fadeMs: 6,
   dipMs: 8,
-  toleranceMs: 2,
+  reprepareMs: 8,
   maxLateMs: 60,
   maxEarlyMs: 25,
+  settleMs: 60,
+  nudgeHorizonMs: 120,
   maxNudge: 0,
   edgeToleranceMs: 60,
 };
@@ -118,30 +130,44 @@ export type Action =
   /** Set the prerolling standby's rate (it is muted, so this is inaudible). */
   | { readonly type: "nudge"; readonly rate: number }
   /**
-   * Commit the switch to range `range`: restore the standby's nominal rate; fade the active
-   * deck out centred `outInMs` wall ms from now and the standby in centred `inInMs` from now.
-   * `errorMs` is the standby's predicted lateness in content ms (positive: a gap of that
-   * length; negative: that much of the new range is skipped, and as much of the old range's
-   * tail is dropped).
+   * Commit the join to range `range`: restore the standby's nominal rate; the active deck's
+   * fade-out ends `outEndInMs` wall ms from now (a guard before its range end) and the
+   * standby's fade-in starts `inStartInMs` from now (a guard after it reaches its range
+   * start). `errorMs` is the standby's lateness in content ms (positive: a silence of that
+   * length; negative: two kept pieces overlap that long). No kept audio is skipped.
    */
   | {
       readonly type: "crossfade";
       readonly range: number;
-      readonly outInMs: number;
-      readonly inInMs: number;
+      readonly outEndInMs: number;
+      readonly inStartInMs: number;
       readonly errorMs: number;
     }
-  /** Fall back: fade the active deck out ending `inMs` from now, seek it to `toMs` (range `range`), fade in. */
+  /** Fall back: the active deck's fade-out ends `inMs` from now; seek it to `toMs` (range `range`), fade in. */
   | { readonly type: "jump"; readonly range: number; readonly inMs: number; readonly toMs: number; readonly reason: JumpReason }
-  /** The last range ends `inMs` from now: fade out ending then, and stop. */
+  /** The last range ends: the fade-out ends `inMs` from now, then stop. */
   | { readonly type: "end"; readonly inMs: number };
 
 export type JumpReason = "not-ready" | "busy" | "too-late" | "too-early" | "not-started";
 
 /**
+ * The least preroll (content ms) at `rate`: the standby must be seen moving (one tick)
+ * before the commit, so its preroll must outlast the commit window.
+ */
+export function minPreroll(rate: number, config: SchedulerConfig = DEFAULT_SCHEDULER_CONFIG): number {
+  return Math.max(config.minPrerollMs, (config.commitMs + config.prerollLookaheadMs) * rate);
+}
+
+/** The preroll (content ms) that fits before a boundary `remainingMs` wall ms away, or null if none does. */
+export function prerollThatFits(remainingMs: number, rate: number, config: SchedulerConfig = DEFAULT_SCHEDULER_CONFIG): number | null {
+  const fits = (remainingMs - config.seekBudgetMs - config.startLeadMs) * rate;
+  return fits >= minPreroll(rate, config) ? Math.min(fits, config.prerollMs) : null;
+}
+
+/**
  * The preroll point for a range starting at `startMs`, when the boundary is `remainingMs`
  * wall ms away: the full preroll when there is time, less when the active range is short
- * (a shorter preroll can be started later), never less than `minPrerollMs`.
+ * (a shorter preroll can be started later), never less than `minPreroll`.
  */
 export function standbyTarget(
   startMs: number,
@@ -149,8 +175,7 @@ export function standbyTarget(
   rate: number,
   config: SchedulerConfig = DEFAULT_SCHEDULER_CONFIG,
 ): StandbyTarget {
-  const fits = (remainingMs - config.seekBudgetMs - config.startLeadMs) * rate;
-  const preroll = clamp(fits, config.minPrerollMs, config.prerollMs);
+  const preroll = prerollThatFits(remainingMs, rate, config) ?? minPreroll(rate, config);
   return { startMs, seekMs: Math.max(0, Math.round(startMs - preroll)) };
 }
 
@@ -160,19 +185,22 @@ export function decide(input: TickInput): Action[] {
   const { kept, rate, active, standby } = input;
   const current = kept[active.range];
   if (current === undefined) return [{ type: "end", inMs: 0 }];
-  // Wall ms until the active deck reaches the end of its range (0 if it is already past).
+  // Wall ms until the active deck reaches the end of its range (0 if it is already past),
+  // and until its fade-out must be over.
   const remaining = Math.max(0, (current[1] - active.posMs) / rate);
+  const outEnd = Math.max(0, remaining - config.guardMs);
   const next = kept[active.range + 1];
-  if (next === undefined) return remaining <= config.commitMs ? [{ type: "end", inMs: remaining }] : [];
+  if (next === undefined) return remaining <= config.commitMs ? [{ type: "end", inMs: outEnd }] : [];
 
   const range = active.range + 1;
-  const jump = (reason: JumpReason): Action => ({ type: "jump", range, inMs: remaining, toMs: next[0], reason });
+  const jump = (reason: JumpReason): Action => ({ type: "jump", range, inMs: outEnd, toMs: next[0], reason });
   const due = remaining <= config.commitMs;
+  const prepare = (): Action => ({ type: "prepare", target: standbyTarget(next[0], remaining, rate, config) });
 
   if (standby.phase === "busy") return due ? [jump("busy")] : [];
   if (standby.phase === "idle" || standby.target.startMs !== next[0]) {
     // Too late to prepare: jump. Otherwise point the standby at the next range.
-    return due ? [jump("not-ready")] : [{ type: "prepare", target: standbyTarget(next[0], remaining, rate, config) }];
+    return due ? [jump("not-ready")] : [prepare()];
   }
   const { target } = standby;
 
@@ -194,30 +222,17 @@ export function decide(input: TickInput): Action[] {
       if (due) {
         if (late > config.maxLateMs) return [jump("too-late")];
         if (late < -config.maxEarlyMs) return [jump("too-early")];
-        if (late > config.toleranceMs) {
-          // Late: fade in when it arrives. A short gap (both sides are mid-gap silence by
-          // construction) is better than letting the old deck play cut audio.
-          return [{ type: "crossfade", range, outInMs: remaining, inInMs: remaining + late, errorMs: late * rate }];
-        }
-        if (late < -config.toleranceMs) {
-          // Early: centre the crossfade halfway, so each side loses half the error.
-          const at = Math.max(0, remaining + late / 2);
-          return [{ type: "crossfade", range, outInMs: at, inInMs: at, errorMs: (late / 2) * rate }];
-        }
-        return [{ type: "crossfade", range, outInMs: remaining, inInMs: remaining, errorMs: late * rate }];
+        const inStart = Math.max(0, standbyArrives + config.guardMs);
+        return [{ type: "crossfade", range, outEndInMs: outEnd, inStartInMs: inStart, errorMs: late * rate }];
       }
+      // Well off (a bad start-latency estimate, or the range changed with an edit): start the
+      // standby over from a fresh preroll point if one still fits.
+      if (Math.abs(late) > config.reprepareMs && prerollThatFits(remaining, rate, config) !== null) return [prepare()];
+      if (config.maxNudge === 0) return [];
       // Nudge until the settle window, then hand back the nominal rate, so the prediction made
       // at the commit is made at the nominal rate (a rate change takes effect a little late).
       const window = remaining - config.commitMs - config.settleMs;
       if (window <= 0) return standby.rate !== rate ? [{ type: "nudge", rate }] : [];
-      // Too early to fix by slowing down (e.g. the range grew with an edit): start over if
-      // there is time.
-      const prerollWall = (target.startMs - target.seekMs) / rate;
-      const fixable = config.maxNudge * window + config.maxEarlyMs;
-      if (-late > fixable && remaining > prerollWall + config.startLeadMs + config.seekBudgetMs) {
-        return [{ type: "prepare", target: standbyTarget(next[0], remaining, rate, config) }];
-      }
-      if (config.maxNudge === 0) return [];
       // Proportional: absorb the lateness over the next `nudgeHorizonMs` (or what is left).
       const horizon = Math.min(config.nudgeHorizonMs, window);
       const nudged = rate * (1 + clamp(late / horizon, -config.maxNudge, config.maxNudge));
@@ -262,14 +277,4 @@ export function editedAt(kept: readonly Range[], offsets: readonly number[], ran
   const off = offsets[range];
   if (r === undefined || off === undefined) return 0;
   return off + (Math.min(posMs, r[1]) - r[0]);
-}
-
-/** An equal-power fade curve (cos/sin quarter wave), `n` points, from `from` to `to` gain. */
-export function equalPowerCurve(direction: "in" | "out", n = 64): Float32Array {
-  const curve = new Float32Array(n);
-  for (let i = 0; i < n; i += 1) {
-    const x = (i / (n - 1)) * (Math.PI / 2);
-    curve[i] = direction === "in" ? Math.sin(x) : Math.cos(x);
-  }
-  return curve;
 }

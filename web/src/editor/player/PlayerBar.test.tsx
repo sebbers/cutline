@@ -59,11 +59,11 @@ describe("PlayerBar transport", () => {
 
   it("jumps back and forward 5 s in edited time", async () => {
     const { clock, user } = withFakeClock();
-    await user.click(screen.getByRole("button", { name: "Forward 5 seconds" }));
+    await user.click(screen.getByRole("button", { name: "Forward 5 s" }));
     expect(clock.callsOf("seekEdited")).toEqual([["seekEdited", 5000]]);
-    await user.click(screen.getByRole("button", { name: "Back 5 seconds" }));
+    await user.click(screen.getByRole("button", { name: "Back 5 s" }));
     expect(clock.state.editedMs).toBe(0);
-    expect(screen.getByRole("button", { name: "Back 5 seconds" }).getAttribute("aria-keyshortcuts")).toBe("J");
+    expect(screen.getByRole("button", { name: "Back 5 s" }).getAttribute("aria-keyshortcuts")).toBe("J");
   });
 
   it("shows the edited time and total, with an m:ss value text on the slider", () => {
@@ -154,6 +154,35 @@ describe("PlayerBar with the player clock", () => {
     expect(clock.state.sourceMs).toBe(500); // inside the cut: allowed in original mode
     await user.click(toggle);
     expect(clock.state.sourceMs).toBe(store.getState().timeline.kept[0]?.[0]); // snapped back into the edit
+  });
+});
+
+describe("PlayerBar accessibility and status", () => {
+  it("gives every control an accessible name that contains its visible text", () => {
+    withPlayerClock();
+    for (const button of screen.getAllByRole("button")) {
+      const text = button.textContent.trim();
+      const label = button.getAttribute("aria-label");
+      const name = label === null ? text : label;
+      expect(name).toContain(text);
+    }
+    expect(screen.getByRole("timer", { name: "Playback position" })).toBeTruthy();
+  });
+
+  it("shows buffering while the media waits for data", () => {
+    const { clock, env } = withPlayerClock();
+    act(() => {
+      clock.play();
+      env.advance(300);
+    });
+    act(() => {
+      env.media[0]?.starve(500);
+    });
+    expect(screen.getByRole("status").textContent).toBe("Buffering…");
+    act(() => {
+      env.advance(700);
+    });
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
 

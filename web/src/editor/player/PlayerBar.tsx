@@ -97,7 +97,6 @@ export function PlayerBar({ store, clock }: PlayerBarProps) {
         <button
           type="button"
           className="btn btn-ghost btn-sm"
-          aria-label="Back 5 seconds"
           aria-keyshortcuts="J"
           title="Back 5 seconds (J)"
           disabled={!state.ready}
@@ -105,7 +104,7 @@ export function PlayerBar({ store, clock }: PlayerBarProps) {
             jump(-JUMP_MS);
           }}
         >
-          −5s
+          Back 5 s
         </button>
         <button
           type="button"
@@ -122,7 +121,6 @@ export function PlayerBar({ store, clock }: PlayerBarProps) {
         <button
           type="button"
           className="btn btn-ghost btn-sm"
-          aria-label="Forward 5 seconds"
           aria-keyshortcuts="L"
           title="Forward 5 seconds (L)"
           disabled={!state.ready}
@@ -130,7 +128,7 @@ export function PlayerBar({ store, clock }: PlayerBarProps) {
             jump(JUMP_MS);
           }}
         >
-          +5s
+          Forward 5 s
         </button>
       </div>
 
@@ -160,7 +158,7 @@ export function PlayerBar({ store, clock }: PlayerBarProps) {
             else seek(ms);
           }}
         />
-        <span className={`mono ${styles.time}`} aria-label="Playback position">
+        <span className={`mono ${styles.time}`} role="timer" aria-label="Playback position">
           {formatTime(shown)} / {formatTime(total)}
         </span>
       </div>
@@ -185,13 +183,12 @@ export function PlayerBar({ store, clock }: PlayerBarProps) {
             type="button"
             className="btn btn-ghost btn-sm"
             aria-pressed={muted}
-            aria-label="Mute"
             title={muted ? "Unmute" : "Mute"}
             onClick={() => {
               controls.setMuted(!muted);
             }}
           >
-            {muted ? "Muted" : "Sound"}
+            Mute
           </button>
           <input
             className={styles.volume}
@@ -222,6 +219,11 @@ export function PlayerBar({ store, clock }: PlayerBarProps) {
         </div>
       )}
 
+      {extra?.buffering === true && state.playing && (
+        <span className={`muted ${styles.time}`} role="status">
+          Buffering…
+        </span>
+      )}
       {state.error !== null && (
         <span className={`notice notice-error ${styles.error}`} role="alert">
           {state.error}

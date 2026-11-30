@@ -3,14 +3,25 @@
  * player's state machine can be tested in Node. Time moves only through `env.advance(ms)`,
  * in 1 ms steps: playing elements advance by `rate` ms per ms (after a start latency), seeks
  * complete after a seek latency, intervals and animation frames fire when due.
+ *
+ * It is deliberately imperfect, like a real browser:
+ * - `play()` takes a (possibly variable) time to get an element moving, and can reject
+ *   (`rejectNextPlay("NotAllowedError" | "AbortError")`);
+ * - `currentTime` is quantised (`quantumMs`) and the element clock drifts against the audio
+ *   clock (`drift`); `truePositionMs` is what is really reaching the audio graph;
+ * - the main thread can stall (`stall(ms)`: media and audio go on, timers and frames don't);
+ * - an element can starve (`starve(ms)`: `waiting`, then `playing`), and fires `ended`.
+ *
+ * The AudioParam fake follows the Web Audio automation rules the player relies on (events,
+ * linear ramps, curves with the overlap check, `cancelScheduledValues`, `cancelAndHoldAtTime`).
  */
 import type { AudioGraph, MediaLike, ParamLike, PlayerEnv } from "../env";
 
 export interface FakeEnvOptions {
   /** Source duration (ms) the fake media reports. */
   durationMs?: number;
-  /** Wall ms between play() and the element's time moving. */
-  startLatencyMs?: number;
+  /** Wall ms between play() and the element's time moving (a function: drawn per call). */
+  startLatencyMs?: number | (() => number);
   /** Wall ms between setting currentTime and `seeked`. */
   seekLatencyMs?: number;
   /** Wall ms between setting src and `loadedmetadata`. */
@@ -19,6 +30,10 @@ export interface FakeEnvOptions {
   webAudio?: boolean;
   /** readyState after a seek completes (default 4). */
   readyStateAfterSeek?: number;
+  /** `currentTime` is reported rounded down to this many ms (0: exact). */
+  quantumMs?: number;
+  /** The element clock runs this much fast (+) or slow (-) against the audio clock. */
+  drift?: number;
 }
 
 interface Pending {
@@ -33,29 +48,41 @@ export type ParamEvent =
   | { type: "curve"; values: Float32Array; time: number; duration: number };
 
 export class FakeParam implements ParamLike {
+  /** The live automation timeline. */
   events: ParamEvent[] = [];
-  private base = 0;
+  /** Every call, for assertions. */
   readonly log: ParamEvent[] = [];
+  private defaultValue: number;
 
-  constructor(private readonly clock: () => number) {}
+  constructor(
+    private readonly clock: () => number,
+    initial = 1,
+  ) {
+    this.defaultValue = initial;
+  }
 
   get value(): number {
     return this.valueAt(this.clock());
   }
+  /** Like the spec: setting `value` is setValueAtTime(value, currentTime). */
   set value(v: number) {
-    this.base = v;
-    this.events = [];
+    if (this.events.length === 0) this.defaultValue = v;
+    else this.setValueAtTime(v, this.clock());
   }
   setValueAtTime(value: number, time: number): this {
+    this.checkNotInsideCurve(time);
     this.add({ type: "set", value, time });
     return this;
   }
   linearRampToValueAtTime(value: number, time: number): this {
+    this.checkNotInsideCurve(time);
     this.add({ type: "ramp", value, time });
     return this;
   }
   setValueCurveAtTime(values: Float32Array, time: number, duration: number): this {
-    if (this.events.some((e) => e.time > time && e.time < time + duration)) throw new Error("NotSupportedError: overlapping curve");
+    // The spec: a curve may not overlap any other event, nor start inside another curve.
+    if (this.events.some((e) => e.time >= time && e.time < time + duration)) throw new Error("NotSupportedError: curve overlaps an event");
+    this.checkNotInsideCurve(time);
     this.add({ type: "curve", values, time, duration });
     return this;
   }
@@ -63,43 +90,65 @@ export class FakeParam implements ParamLike {
     this.events = this.events.filter((e) => e.time < time);
     return this;
   }
+  cancelAndHoldAtTime(time: number): this {
+    const held = this.valueAt(time);
+    const next = this.events.find((e) => e.time >= time);
+    this.events = this.events.filter((e) => e.time < time);
+    // Inside a curve: truncate it to end at `time`, holding its value.
+    const last = this.events.at(-1);
+    if (last?.type === "curve" && last.time + last.duration > time) {
+      this.events[this.events.length - 1] = { ...last, duration: Math.max(1e-9, time - last.time) };
+      this.events.push({ type: "set", value: held, time });
+    } else {
+      this.events.push({ type: next?.type === "ramp" ? "ramp" : "set", value: held, time });
+    }
+    return this;
+  }
 
-  /** The automated value at `time` (seconds), like an AudioParam would compute it. */
+  /** The automated value at `time` (seconds), as an AudioParam computes it. */
   valueAt(time: number): number {
-    let v = this.base;
-    let lastTime = -Infinity;
+    let v = this.defaultValue;
+    let prevTime = 0;
     for (const e of this.events) {
       if (e.type === "curve") {
-        if (time < e.time) break;
-        const end = e.time + e.duration;
+        if (time < e.time) return v;
         const n = e.values.length;
-        if (time >= end) {
+        if (time >= e.time + e.duration) {
           v = e.values[n - 1] ?? v;
-        } else {
-          const x = ((time - e.time) / e.duration) * (n - 1);
-          const i = Math.floor(x);
-          const a = e.values[i] ?? v;
-          const b = e.values[Math.min(n - 1, i + 1)] ?? a;
-          return a + (b - a) * (x - i);
+          prevTime = e.time + e.duration;
+          continue;
         }
-        lastTime = end;
-      } else if (e.type === "set") {
-        if (time < e.time) break;
-        v = e.value;
-        lastTime = e.time;
-      } else {
-        if (time < e.time) {
-          const from = Number.isFinite(lastTime) ? lastTime : e.time;
-          return from >= e.time ? e.value : v + ((e.value - v) * (time - from)) / (e.time - from);
-        }
-        v = e.value;
-        lastTime = e.time;
+        const x = ((time - e.time) / e.duration) * (n - 1);
+        const i = Math.floor(x);
+        const a = e.values[i] ?? v;
+        const b = e.values[Math.min(n - 1, i + 1)] ?? a;
+        return a + (b - a) * (x - i);
       }
+      if (e.type === "set") {
+        if (time < e.time) return v;
+        v = e.value;
+        prevTime = e.time;
+        continue;
+      }
+      // A ramp from the previous event's (time, value) to this one.
+      if (time < e.time) {
+        if (e.time <= prevTime) return e.value;
+        return v + ((e.value - v) * (time - prevTime)) / (e.time - prevTime);
+      }
+      v = e.value;
+      prevTime = e.time;
     }
     return v;
   }
 
+  private checkNotInsideCurve(time: number): void {
+    if (this.events.some((e) => e.type === "curve" && time > e.time && time < e.time + e.duration)) {
+      throw new Error("NotSupportedError: event inside a curve");
+    }
+  }
+
   private add(e: ParamEvent): void {
+    // Events at the same time keep their insertion order (stable sort).
     this.events.push(e);
     this.events.sort((a, b) => a.time - b.time);
     this.log.push(e);
@@ -116,6 +165,8 @@ export class FakeMedia implements MediaLike {
   /** Env time (ms) from which a play()ed element moves. */
   private movesFrom = Infinity;
   private seekingUntil = -Infinity;
+  private starvedUntil = -Infinity;
+  private endedFired = false;
   volume = 1;
   muted = false;
   preload = "";
@@ -149,11 +200,14 @@ export class FakeMedia implements MediaLike {
       this.dispatch("canplay");
     });
   }
+  /** What the page sees: quantised. */
   get currentTime(): number {
-    return this.position / 1000;
+    const q = this.env.options.quantumMs;
+    return (q > 0 ? Math.floor(this.position / q) * q : this.position) / 1000;
   }
   set currentTime(s: number) {
     this.position = s * 1000;
+    this.endedFired = false;
     this.seeks.push(Math.round(s * 1000));
     const until = this.env.time + this.env.options.seekLatencyMs;
     this.seekingUntil = until;
@@ -163,6 +217,10 @@ export class FakeMedia implements MediaLike {
       this.ready = this.env.options.readyStateAfterSeek;
       this.dispatch("seeked");
     });
+  }
+  /** Where the element really is (what reaches the audio graph now), ms. */
+  get truePositionMs(): number {
+    return this.position;
   }
   get playbackRate(): number {
     return this.rateValue;
@@ -181,9 +239,15 @@ export class FakeMedia implements MediaLike {
   }
   play(): Promise<void> {
     this.playCalls += 1;
+    const rejection = this.env.playRejections.shift();
+    if (rejection !== undefined) {
+      const error = new Error(`play() failed: ${rejection}`);
+      error.name = rejection;
+      return Promise.reject(error);
+    }
     if (this.pausedValue) {
       this.pausedValue = false;
-      this.movesFrom = Math.max(this.env.time + this.env.options.startLatencyMs, this.seekingUntil);
+      this.movesFrom = Math.max(this.env.time + this.env.startLatency(), this.seekingUntil);
     }
     return Promise.resolve();
   }
@@ -220,10 +284,28 @@ export class FakeMedia implements MediaLike {
     this.dispatch("error");
   }
 
+  /** Run out of data for `ms`: `waiting` now, `playing` when it resumes. */
+  starve(ms: number): void {
+    this.starvedUntil = this.env.time + ms;
+    this.ready = 2;
+    this.dispatch("waiting");
+    this.env.after(ms, () => {
+      this.ready = 4;
+      if (!this.pausedValue) this.dispatch("playing");
+    });
+  }
+
   /** Move time by 1 ms of wall clock. */
   step(): void {
-    if (this.pausedValue || this.env.time < this.movesFrom) return;
-    this.position = Math.min(this.position + this.rateValue, this.env.options.durationMs);
+    if (this.pausedValue || this.env.time < this.movesFrom || this.env.time <= this.starvedUntil) return;
+    const end = this.env.options.durationMs;
+    this.position = Math.min(this.position + this.rateValue * (1 + this.env.options.drift), end);
+    if (this.position >= end && !this.endedFired) {
+      this.endedFired = true;
+      this.env.after(0, () => {
+        this.dispatch("ended");
+      });
+    }
   }
 
   private dispatch(type: string): void {
@@ -237,21 +319,36 @@ export class FakeGraph implements AudioGraph {
   closed = false;
   resumed = 0;
   latencyS = 0;
+  private stateValue = "running";
+  private stateListeners = new Set<() => void>();
 
   constructor(private readonly env: FakeEnv) {
-    this.master = new FakeParam(() => this.now());
-    this.master.value = 1;
+    this.master = new FakeParam(() => this.now(), 1);
   }
   now(): number {
     return this.env.time / 1000;
   }
   attach(): ParamLike {
-    const gain = new FakeParam(() => this.now());
+    const gain = new FakeParam(() => this.now(), 1);
     this.gains.push(gain);
     return gain;
   }
   outputLatency(): number {
     return this.latencyS;
+  }
+  state(): string {
+    return this.stateValue;
+  }
+  onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+  /** Simulate e.g. an iOS interruption ("interrupted") or its end ("running"). */
+  setState(state: string): void {
+    this.stateValue = state;
+    for (const l of [...this.stateListeners]) l();
   }
   resume(): void {
     this.resumed += 1;
@@ -263,17 +360,20 @@ export class FakeGraph implements AudioGraph {
 
 export class FakeEnv implements PlayerEnv {
   time = 0;
-  readonly options: Required<FakeEnvOptions>;
+  readonly options: Required<Omit<FakeEnvOptions, "startLatencyMs">> & { startLatencyMs: number | (() => number) };
   readonly media: FakeMedia[] = [];
   graph: FakeGraph | null = null;
   /** URLs that fail to load. */
   readonly failing = new Set<string>();
+  /** Error names the next play() calls reject with, in order. */
+  readonly playRejections: string[] = [];
   private pending: Pending[] = [];
   private intervals = new Map<number, { every: number; next: number; run: () => void }>();
   private frameQueue = new Map<number, () => void>();
   private timeouts = new Map<number, Pending>();
   private nextHandle = 1;
   private nextFrameAt = 16;
+  private stalledUntil = -Infinity;
 
   constructor(options: FakeEnvOptions = {}) {
     this.options = {
@@ -283,8 +383,20 @@ export class FakeEnv implements PlayerEnv {
       loadLatencyMs: 5,
       webAudio: true,
       readyStateAfterSeek: 4,
+      quantumMs: 0,
+      drift: 0,
       ...options,
     };
+  }
+
+  startLatency(): number {
+    const l = this.options.startLatencyMs;
+    return typeof l === "function" ? l() : l;
+  }
+
+  /** Reject the next play() call with this error name. */
+  rejectNextPlay(name: "NotAllowedError" | "AbortError"): void {
+    this.playRejections.push(name);
   }
 
   createMedia(kind: "audio" | "video"): MediaLike {
@@ -325,35 +437,43 @@ export class FakeEnv implements PlayerEnv {
     this.frameQueue.delete(handle);
   }
 
-  /** Run `run` after `ms` of fake time. */
+  /** Run `run` after `ms` of fake time (media events: not delayed by a main-thread stall). */
   after(ms: number, run: () => void): void {
     this.pending.push({ at: this.time + ms, run });
   }
 
-  /** Let fake time pass, 1 ms at a time. */
-  advance(ms: number): void {
+  /** The main thread is busy for `ms`: media and audio go on, no timer or frame runs. */
+  stall(ms: number): void {
+    this.stalledUntil = this.time + ms;
+  }
+
+  /** Let fake time pass, 1 ms at a time. `each` runs after every ms (for invariant checks). */
+  advance(ms: number, each?: () => void): void {
     for (let i = 0; i < ms; i += 1) {
       this.time += 1;
       for (const m of this.media) m.step();
-      this.runPending();
-      for (const [handle, timeout] of [...this.timeouts]) {
-        if (this.time >= timeout.at) {
-          this.timeouts.delete(handle);
-          timeout.run();
+      if (this.time > this.stalledUntil) {
+        this.runPending();
+        for (const [handle, timeout] of [...this.timeouts]) {
+          if (this.time >= timeout.at && this.timeouts.has(handle)) {
+            this.timeouts.delete(handle);
+            timeout.run();
+          }
+        }
+        for (const [handle, interval] of [...this.intervals]) {
+          if (this.time >= interval.next && this.intervals.has(handle)) {
+            interval.next = Math.max(interval.next + interval.every, this.time + 1);
+            interval.run();
+          }
+        }
+        if (this.time >= this.nextFrameAt) {
+          this.nextFrameAt = this.time + 16;
+          const due = [...this.frameQueue.values()];
+          this.frameQueue.clear();
+          for (const f of due) f();
         }
       }
-      for (const [handle, interval] of [...this.intervals]) {
-        if (this.time >= interval.next && this.intervals.has(handle)) {
-          interval.next += interval.every;
-          interval.run();
-        }
-      }
-      if (this.time >= this.nextFrameAt) {
-        this.nextFrameAt += 16;
-        const due = [...this.frameQueue.values()];
-        this.frameQueue.clear();
-        for (const f of due) f();
-      }
+      each?.();
     }
   }
 
@@ -375,4 +495,16 @@ export class FakeEnv implements PlayerEnv {
       for (const p of due) p.run();
     }
   }
+}
+
+/** A small seeded PRNG (mulberry32) for reproducible randomised tests. */
+export function seeded(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }

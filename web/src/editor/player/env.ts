@@ -35,6 +35,8 @@ export interface ParamLike {
   linearRampToValueAtTime(value: number, time: number): unknown;
   setValueCurveAtTime(values: Float32Array, time: number, duration: number): unknown;
   cancelScheduledValues(time: number): unknown;
+  /** Where supported (Chrome, Safari): cancel from `time` on, holding the value there. */
+  cancelAndHoldAtTime?: (time: number) => unknown;
 }
 
 /** The audio graph: one gain per deck into a master gain into the speakers. */
@@ -47,6 +49,9 @@ export interface AudioGraph {
   readonly master: ParamLike;
   /** Seconds between the graph's clock and the speakers (output + base latency). */
   outputLatency(): number;
+  /** The AudioContext state: "running", "suspended", "interrupted" (iOS), "closed". */
+  state(): string;
+  onStateChange(listener: () => void): () => void;
   resume(): void;
   close(): void;
 }
@@ -94,12 +99,22 @@ export function createBrowserAudioGraph(hooks: GraphHooks = {}): AudioGraph | nu
   master.connect(context.destination);
   let decks = 0;
   let lastContextTime = -1;
+  // Safari has no outputLatency.
+  const outputLatency = () => ("outputLatency" in context ? context.outputLatency : 0) + context.baseLatency;
   let lastWall = 0;
   return {
     now() {
-      // currentTime moves in steps (one audio callback, often ~10 ms); extrapolate within a
-      // step with the wall clock so scheduling isn't quantised to it.
+      // The audio clock between its steps. getOutputTimestamp pairs the time being heard with
+      // performance.now(), so it extrapolates smoothly; adding the output latency brings it
+      // to the rendering time the automation is scheduled against. Kept within one step of
+      // currentTime in case a browser misreports either.
       const t = context.currentTime;
+      const stamp = typeof context.getOutputTimestamp === "function" ? context.getOutputTimestamp() : null;
+      if (stamp?.contextTime !== undefined && stamp.performanceTime !== undefined && stamp.performanceTime > 0 && stamp.contextTime > 0) {
+        const heard = stamp.contextTime + (performance.now() - stamp.performanceTime) / 1000;
+        const rendering = heard + outputLatency();
+        return Math.min(t + 0.025, Math.max(t - 0.003, rendering));
+      }
       const wall = performance.now();
       if (t !== lastContextTime) {
         lastContextTime = t;
@@ -119,13 +134,17 @@ export function createBrowserAudioGraph(hooks: GraphHooks = {}): AudioGraph | nu
       return gain.gain;
     },
     master: master.gain,
-    outputLatency() {
-      // Safari has no outputLatency.
-      const output = "outputLatency" in context ? context.outputLatency : 0;
-      return output + context.baseLatency;
+    outputLatency,
+    state: () => context.state,
+    onStateChange(listener) {
+      context.addEventListener("statechange", listener);
+      return () => {
+        context.removeEventListener("statechange", listener);
+      };
     },
     resume() {
-      if (context.state === "suspended") void context.resume().catch(() => undefined);
+      // "interrupted" (iOS, a call or another app took the audio) also resumes on a gesture.
+      if (context.state !== "running" && context.state !== "closed") void context.resume().catch(() => undefined);
     },
     close() {
       void context.close().catch(() => undefined);

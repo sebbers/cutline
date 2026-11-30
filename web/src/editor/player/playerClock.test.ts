@@ -17,24 +17,66 @@ function timelineWithout(removed: readonly (readonly [number, number])[], durati
   });
 }
 
-function setup(timeline: Timeline, envOptions: FakeEnvOptions = {}, opts: { hasVideo?: boolean; url?: string | null } = {}) {
+function setup(
+  timeline: Timeline,
+  envOptions: FakeEnvOptions = {},
+  opts: { hasVideo?: boolean; url?: string | null; durationUnknown?: boolean; beforeLoad?: (clock: ReturnType<typeof createPlayerClock>) => void } = {},
+) {
   const env = new FakeEnv({ durationMs: D, ...envOptions });
   const boundaries: BoundaryEvent[] = [];
   const getPlaybackUrl = vi.fn(() => Promise.resolve("https://media.test/fresh"));
   const url = opts.url === undefined ? "https://media.test/first" : opts.url;
   const clock = createPlayerClock({
-    media: { ...fixtureMedia({ duration_ms: D, has_video: opts.hasVideo ?? false }), playback_url: url },
+    media: {
+      ...fixtureMedia({ duration_ms: opts.durationUnknown === true ? null : D, has_video: opts.hasVideo ?? false }),
+      playback_url: url,
+    },
     timeline,
     getPlaybackUrl,
     env,
     onBoundary: (e) => boundaries.push(e),
   });
+  opts.beforeLoad?.(clock);
   env.advance(30); // metadata
   const media = env.media as [FakeMedia, FakeMedia];
   return { env, clock, boundaries, getPlaybackUrl, media };
 }
 
 const flushPromises = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+/**
+ * Advance `ms`, checking every millisecond that no unpaused deck with gain > 0.01 is outside
+ * `kept()` (the invariant; see playerInvariant.test.ts). Returns the violations.
+ */
+function advanceChecked(env: FakeEnv, ms: number, kept: () => Timeline): string[] {
+  const bad: string[] = [];
+  env.advance(ms, () => {
+    const graph = env.graph;
+    if (graph === null) return;
+    env.media.forEach((m, i) => {
+      const gain = graph.gains[i]?.valueAt(env.time / 1000) ?? 0;
+      const pos = m.truePositionMs;
+      if (!m.paused && gain > 0.01 && !kept().kept.some(([a, b]) => pos >= a && pos < b)) {
+        bad.push(`t=${env.time} deck ${i} at ${pos.toFixed(2)} gain ${gain.toFixed(3)}`);
+      }
+    });
+  });
+  return bad;
+}
+
+/**
+ * A clean join: the old deck went silent a guard before its range end, the new one began a
+ * guard after its range start (both inside kept audio), with only the two guards between.
+ */
+function expectCleanJoin(join: BoundaryEvent | undefined, rate = 1, tolerance = 1) {
+  expect(join?.kind).toBe("crossfade");
+  const guard = C.guardMs * rate;
+  expect(join?.outErrorMs).toBeLessThanOrEqual(0);
+  expect(join?.outErrorMs).toBeGreaterThanOrEqual(-guard - tolerance);
+  expect(join?.inErrorMs).toBeGreaterThanOrEqual(0);
+  expect(join?.inErrorMs).toBeLessThanOrEqual(guard + tolerance);
+  expect(join?.gapMs).toBeLessThanOrEqual(2 * C.guardMs + tolerance);
+}
 
 /** The deck that is playing audibly now (unpaused with gain > 0.5), or null. */
 function audible(env: FakeEnv): number | null {
@@ -104,9 +146,8 @@ describe("the player clock: joins", () => {
     env.advance(1000);
     expect(boundaries).toHaveLength(1);
     const join = boundaries[0] as BoundaryEvent;
-    expect(join).toMatchObject({ kind: "crossfade", fromRange: 0, toRange: 1, plannedEndMs: 5000, plannedStartMs: 6000, gapMs: 0 });
-    expect(Math.abs(join.outErrorMs ?? 99)).toBeLessThanOrEqual(1);
-    expect(Math.abs(join.inErrorMs ?? 99)).toBeLessThanOrEqual(1);
+    expect(join).toMatchObject({ kind: "crossfade", fromRange: 0, toRange: 1, plannedEndMs: 5000, plannedStartMs: 6000 });
+    expectCleanJoin(join, 1, 0.5);
     // The element that was playing was never seeked to make the join.
     expect(media[0].seeks.length).toBe(seeksBefore);
     expect(media[1].seeks.length).toBeGreaterThan(0);
@@ -116,19 +157,33 @@ describe("the player clock: joins", () => {
     expect(clock.state.sourceMs).toBe(clock.state.editedMs + 1000);
   });
 
-  it("schedules an equal-power crossfade centred on the boundary on the audio clock", () => {
+  it("ends the fade-out before the cut and starts the fade-in after it, equal-power shaped, on the audio clock", () => {
     const { env, clock, boundaries } = setup(timelineWithout([[5000, 6000]]));
     clock.play();
-    env.advance(5500);
-    expect(boundaries).toHaveLength(1);
+    // Sample both gains every 0.25 ms of audio time, live (a released deck's automation is cleared).
+    const samples: { t: number; a: number; b: number }[] = [];
+    env.advance(5500, () => {
+      const graph = env.graph;
+      if (graph === null || env.time < 4900 || env.time > 5100) return;
+      for (let q = 0; q < 4; q += 1) {
+        const t = (env.time + q / 4) / 1000;
+        samples.push({ t, a: graph.gains[0]?.valueAt(t) ?? 0, b: graph.gains[1]?.valueAt(t) ?? 0 });
+      }
+    });
+    const join = boundaries[0];
+    if (join?.outAt == null || join.inAt == null) throw new Error("no join");
+    const { outAt, inAt } = join;
+    const fade = C.fadeMs / 1000;
+    const near = (t: number) => samples.reduce((best, s) => (Math.abs(s.t - t) < Math.abs(best.t - t) ? s : best));
+    expect(near(outAt - fade - 0.001).a).toBeCloseTo(1, 2);
+    expect(near(outAt - fade / 2).a).toBeCloseTo(Math.SQRT1_2, 1); // cos(π/4)
+    expect(samples.filter((s) => s.t >= outAt).every((s) => s.a === 0)).toBe(true);
+    expect(samples.filter((s) => s.t <= inAt).every((s) => s.b === 0)).toBe(true);
+    expect(near(inAt + fade / 2).b).toBeCloseTo(Math.SQRT1_2, 1); // sin(π/4)
+    expect(near(inAt + fade + 0.001).b).toBeCloseTo(1, 2);
+    // Only ramps: no curve that a later re-plan could collide with.
     const graph = env.graph;
-    if (graph === null) throw new Error("no graph");
-    // Find the curve events on each gain.
-    const out = graph.gains[0]?.log.find((e) => e.type === "curve" && (e.values[0] ?? 0) > 0.9 && (e.values.at(-1) ?? 1) < 0.1);
-    const fadeIn = graph.gains[1]?.log.find((e) => e.type === "curve" && (e.values[0] ?? 1) < 0.1);
-    if (out?.type !== "curve" || fadeIn?.type !== "curve") throw new Error("no crossfade curves");
-    expect(out.duration).toBeCloseTo(C.fadeMs / 1000, 6);
-    expect(out.time + out.duration / 2).toBeCloseTo(fadeIn.time + fadeIn.duration / 2, 3);
+    expect([...(graph?.gains[0]?.log ?? []), ...(graph?.gains[1]?.log ?? [])].some((e) => e.type === "curve")).toBe(false);
   });
 
   it("plays many joins in order with warm crossfades, learning the start latency, across start and seek latencies", () => {
@@ -151,17 +206,15 @@ describe("the player clock: joins", () => {
       env.advance(timeline.total_ms + 2000);
       const joins = boundaries.filter((b) => b.kind !== "end");
       expect(joins.map((b) => b.toRange)).toEqual(timeline.kept.slice(1).map((_, i) => i + 1));
-      // The first join may come late (a short gap, or a jump) while the start latency is
-      // unknown; every later one is a warm crossfade on time.
-      const [first, ...rest] = joins;
-      if (first?.kind === "crossfade") expect(first.gapMs).toBeLessThanOrEqual(startLatencyMs);
-      else expect(first).toMatchObject({ kind: "jump", reason: "too-late" });
-      for (const join of rest) {
-        expect(join.kind).toBe("crossfade");
-        expect(join.gapMs).toBeLessThanOrEqual(2);
-        expect(Math.abs(join.inErrorMs ?? 99)).toBeLessThanOrEqual(2);
-        expect(Math.abs(join.outErrorMs ?? 99)).toBeLessThanOrEqual(2);
+      // The first join may come late (a short silence, or a jump) while the start latency is
+      // unknown; a slow first sample (> 40 ms) is ignored until a second confirms it, so a
+      // consistently slow browser may take one more. Every later join is clean.
+      const learning = startLatencyMs > 40 ? 2 : 1;
+      for (const join of joins.slice(0, learning)) {
+        if (join.kind === "crossfade") expect(join.gapMs).toBeLessThanOrEqual(startLatencyMs + 2 * C.guardMs);
+        else expect(join).toMatchObject({ kind: "jump" });
       }
+      for (const join of joins.slice(learning)) expectCleanJoin(join);
       expect(boundaries.at(-1)?.kind).toBe("end");
       expect(clock.state).toMatchObject({ playing: false, editedMs: timeline.total_ms });
       clock.dispose();
@@ -213,7 +266,8 @@ describe("the player clock: joins", () => {
     env.advance(12_000);
     const joins = boundaries.filter((b) => b.kind === "crossfade");
     expect(joins).toHaveLength(2);
-    for (const join of joins) expect(Math.abs(join.inErrorMs ?? 99)).toBeLessThanOrEqual(2.5);
+    expectCleanJoin(joins[0], 2, 1.5);
+    expectCleanJoin(joins[1], 0.75, 1.5);
   });
 
   it("stops at the end of the edit, and plays again from the start", () => {
@@ -299,7 +353,7 @@ describe("the player clock: pause, seek and edits during playback", () => {
     env.advance(1500);
     const join = boundaries.at(-1);
     expect(join).toMatchObject({ kind: "crossfade", plannedEndMs: 5400, plannedStartMs: 7000 });
-    expect(Math.abs(join?.inErrorMs ?? 99)).toBeLessThanOrEqual(2);
+    expectCleanJoin(join);
   });
 
   it("still joins (within the early/late limits) when an edit moves the join to 100 ms away", () => {
@@ -311,8 +365,9 @@ describe("the player clock: pause, seek and edits during playback", () => {
     const join = boundaries.at(-1);
     expect(join).toMatchObject({ plannedEndMs: 4900, plannedStartMs: 7000 });
     if (join?.kind === "crossfade") {
-      expect(Math.abs(join.inErrorMs ?? 99)).toBeLessThanOrEqual(C.maxEarlyMs / 2 + 1);
-      expect(Math.abs(join.outErrorMs ?? 99)).toBeLessThanOrEqual(C.maxEarlyMs / 2 + 1);
+      // Never into a cut: the old deck stopped at or before 4900, the new one began at or after 7000.
+      expect(join.outErrorMs).toBeLessThanOrEqual(0);
+      expect(join.inErrorMs).toBeGreaterThanOrEqual(0);
     } else {
       expect(join?.kind).toBe("jump");
     }
@@ -403,13 +458,17 @@ describe("the player clock: errors and expired URLs", () => {
   it("gives up when the fresh URL keeps failing", async () => {
     const { env, clock } = setup(timelineWithout([]));
     env.failing.add("https://media.test/fresh");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     clock.play();
     (env.media[0] as FakeMedia).fail(2);
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < 12; i += 1) {
       await flushPromises();
-      env.advance(20);
+      env.advance(500); // past the back-off between attempts (0, 1 s, 3 s)
     }
     expect(clock.state.error).toMatch(/couldn't be played/);
+    // From the second failure on, a hint about bucket CORS goes to the console.
+    expect(warn.mock.calls.some(([m]) => String(m).includes("CORS"))).toBe(true);
+    warn.mockRestore();
     expect(clock.state.playing).toBe(false);
   });
 
@@ -488,5 +547,164 @@ describe("the player clock: listeners, controls and teardown", () => {
     clock.play();
     clock.seekEdited(100);
     expect(coarse).not.toHaveBeenCalled();
+  });
+});
+
+describe("the player clock: robustness", () => {
+  it("a main-thread stall before a join gives a short silence, never cut audio", () => {
+    const timeline = timelineWithout([[2000, 2003]]); // a 3 ms cut: word onsets either side
+    const { env, clock, boundaries } = setup(timeline);
+    clock.play();
+    expect(advanceChecked(env, 1960, () => timeline)).toEqual([]);
+    env.stall(90); // no tick from ~40 ms before the join until ~50 ms after it
+    expect(advanceChecked(env, 1000, () => timeline)).toEqual([]);
+    expect(boundaries.some((b) => b.toRange === 1)).toBe(true);
+    expect(clock.state.playing).toBe(true);
+    expect(clock.state.sourceMs).toBeGreaterThan(2800);
+  });
+
+  it("a rate change inside the commit window re-times every fade", () => {
+    for (const [from, to] of [
+      [1, 2],
+      [2, 0.75],
+      [0.75, 2],
+    ] as const) {
+      const timeline = timelineWithout([
+        [2000, 2002],
+        [4000, 4001],
+      ]);
+      const { env, clock } = setup(timeline);
+      clock.setRate(from);
+      clock.play();
+      // Run up to ~12 content ms before the first join (inside the commit window), then change.
+      const before = Math.round((2000 - 12) / from);
+      expect(advanceChecked(env, before, () => timeline)).toEqual([]);
+      clock.setRate(to);
+      expect(advanceChecked(env, Math.round(4500 / to), () => timeline)).toEqual([]);
+      clock.dispose();
+    }
+  });
+
+  it("learns the start latency robustly: one slow first play() doesn't cause a chain of fallbacks", () => {
+    let calls = 0;
+    // play() calls: the standby is primed (1), the active deck starts (2), then prerolls (3...).
+    const latency = () => (++calls === 3 ? 150 : 5);
+    const removed: [number, number][] = Array.from({ length: 10 }, (_, i) => [1000 + i * 1000, 1000 + i * 1000 + 300] as [number, number]);
+    const timeline = timelineWithout(removed);
+    const { env, clock, boundaries } = setup(timeline, { startLatencyMs: latency });
+    clock.play();
+    expect(advanceChecked(env, 9000, () => timeline)).toEqual([]);
+    const joins = boundaries.filter((b) => b.kind !== "end");
+    expect(joins.length).toBeGreaterThanOrEqual(6);
+    // At most the first join suffers; every later one is clean, with a sane estimate.
+    for (const join of joins.slice(1)) {
+      expectCleanJoin(join);
+      expect(join.startLeadMs).toBeLessThanOrEqual(10);
+    }
+  });
+
+  it("re-prepares a standby that started far too early instead of jumping", () => {
+    // The estimate says 60 ms, the browser takes 2: every preroll starts ~58 ms early at first.
+    const removed: [number, number][] = Array.from({ length: 6 }, (_, i) => [1000 + i * 1000, 1000 + i * 1000 + 300] as [number, number]);
+    const timeline = timelineWithout(removed);
+    const env = new FakeEnv({ durationMs: D, startLatencyMs: 2 });
+    const boundaries: BoundaryEvent[] = [];
+    const clock = createPlayerClock({
+      media: { ...fixtureMedia({ duration_ms: D }), playback_url: "https://media.test/a" },
+      timeline,
+      getPlaybackUrl: () => Promise.resolve("https://media.test/b"),
+      env,
+      config: { startLeadMs: 60 },
+      onBoundary: (e) => boundaries.push(e),
+    });
+    env.advance(30);
+    clock.play();
+    expect(advanceChecked(env, 6000, () => timeline)).toEqual([]);
+    expect(boundaries.filter((b) => b.kind === "jump")).toEqual([]);
+    for (const join of boundaries.filter((b) => b.kind === "crossfade")) expectCleanJoin(join);
+  });
+
+  it("a blocked play() (NotAllowedError) stops with a message, and the next play() resumes", async () => {
+    const { env, clock, media } = setup(timelineWithout([]));
+    env.rejectNextPlay("AbortError"); // the priming play() of the standby: ignored
+    env.rejectNextPlay("NotAllowedError"); // the active deck's play()
+    clock.play();
+    await flushPromises();
+    expect(clock.state.playing).toBe(false);
+    expect(clock.state.error).toMatch(/blocked playback/);
+    expect(media.every((m) => m.paused)).toBe(true);
+    clock.play();
+    expect(clock.state).toMatchObject({ playing: true, error: null });
+    env.advance(500);
+    expect(clock.state.sourceMs).toBeGreaterThan(300);
+    expect(env.graph?.gains[0]?.valueAt(env.time / 1000)).toBe(1);
+  });
+
+  it("a play() rejection after dispose is ignored, and dispose leaves the clock paused", async () => {
+    const { env, clock } = setup(timelineWithout([]));
+    env.rejectNextPlay("AbortError");
+    env.rejectNextPlay("NotAllowedError");
+    clock.play();
+    clock.dispose();
+    await flushPromises();
+    expect(clock.state.error).toBeNull();
+    clock.play();
+    env.advance(100);
+    expect(env.liveHandles()).toBe(0);
+  });
+
+  it("stops when the AudioContext is interrupted, and starts once it runs again", () => {
+    const { env, clock, media } = setup(timelineWithout([]));
+    clock.play();
+    env.advance(500);
+    env.graph?.setState("interrupted");
+    expect(clock.state.playing).toBe(false);
+    expect(media.every((m) => m.paused)).toBe(true);
+    const at = clock.state.sourceMs;
+    clock.play(); // still interrupted: waits
+    expect(clock.state.playing).toBe(true);
+    expect(media[0].paused).toBe(true);
+    env.graph?.setState("running");
+    env.advance(300);
+    expect(media[0].paused).toBe(false);
+    expect(clock.state.sourceMs).toBeGreaterThan(at + 200);
+  });
+
+  it("shows buffering while the active deck waits for data, and lets the standby go meanwhile", () => {
+    const timeline = timelineWithout([[2000, 2500]]);
+    const { env, clock, media } = setup(timeline);
+    clock.play();
+    expect(advanceChecked(env, 1850, () => timeline)).toEqual([]);
+    expect(media[1].paused).toBe(false); // prerolling for 2500
+    media[0].starve(400);
+    expect(clock.controls.buffering).toBe(true);
+    expect(advanceChecked(env, 300, () => timeline)).toEqual([]);
+    expect(media[1].paused).toBe(true);
+    expect(advanceChecked(env, 1000, () => timeline)).toEqual([]);
+    expect(clock.controls.buffering).toBe(false);
+    expect(clock.state.sourceMs).toBeGreaterThan(2500);
+  });
+
+  it("stops at the media end on `ended` when the last range runs to it", () => {
+    const { env, clock } = setup(timelineWithout([]), { durationMs: 1500 });
+    clock.seekSource(1000);
+    clock.play();
+    env.advance(800);
+    expect(clock.state.playing).toBe(false);
+  });
+
+  it("Play original before the duration is known waits for the metadata", () => {
+    const timeline = timelineWithout([[1000, 3000]]);
+    const { env, clock, boundaries } = setup(timeline, {}, { durationUnknown: true, beforeLoad: (c) => {
+        c.setOriginal(true);
+      },
+    });
+    expect(clock.controls).toMatchObject({ original: true, sourceDurationMs: D });
+    clock.seekSource(1500); // inside the cut: allowed in original mode
+    expect(clock.state.sourceMs).toBe(1500);
+    clock.play();
+    env.advance(1000);
+    expect(boundaries).toHaveLength(0);
+    expect(clock.state.sourceMs).toBeGreaterThan(2300);
   });
 });

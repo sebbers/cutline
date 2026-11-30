@@ -1,20 +1,26 @@
 /**
  * The real PlaybackClock (Track F): two media elements ("decks") routed through Web Audio,
- * playing the kept ranges back to back with an equal-power crossfade at each join (C9).
+ * playing the kept ranges back to back (C9).
  *
- * The decisions (when to pre-seek, preroll, nudge, commit a crossfade, or fall back to a
- * jump) come from the pure scheduler in ./scheduler.ts, called from a ~10 ms lookahead loop,
- * never from `timeupdate`. This file carries them out: it owns the elements, the audio graph,
- * the timers, the state snapshot and the listeners. See ./README.md for the design.
+ * The invariant above all: no deck is ever heard inside a cut. The active deck's fade-out is
+ * kept armed on the AudioContext clock, ending a guard before the end of its kept range,
+ * and re-armed on every ~10 ms tick; a join only adds the next deck's fade-in, starting a
+ * guard after that deck reaches its range start. A stalled main thread therefore gives a
+ * short silence, never cut audio.
+ *
+ * The decisions (when to pre-seek, preroll, commit a join, or fall back to a jump) come from
+ * the pure scheduler in ./scheduler.ts, called from the lookahead loop, never from
+ * `timeupdate`. This file carries them out: it owns the elements, the audio graph, the
+ * timers, the state snapshot and the listeners. See ./README.md for the design.
  */
 import { computeTimeline, type Range, type Timeline } from "../../timeline/timeline";
 import { placeEdited, placeSource, type PlaybackClock, type PlaybackFrame, type PlaybackState, type Unsubscribe } from "../core/clock";
-import type { AudioGraph, MediaLike, ParamLike, PlayerEnv } from "./env";
+import type { AudioGraph, MediaLike, PlayerEnv } from "./env";
+import { GainPlan } from "./gainPlan";
 import {
   decide,
   DEFAULT_SCHEDULER_CONFIG,
   editedAt,
-  equalPowerCurve,
   locate,
   type Action,
   type JumpReason,
@@ -33,8 +39,14 @@ const RELEASE_MARGIN_S = 0.015;
 /** More errors than this within ERROR_WINDOW_MS is unrecoverable. */
 const MAX_ERRORS = 3;
 const ERROR_WINDOW_MS = 60_000;
-/** A seek inside the edit tolerates this much of a just-joined deck reporting early. */
-const REPLAN_EDGE_MS = 15;
+/** Back-off before each URL refresh after a failure (ms), by attempt. */
+const REFRESH_BACKOFF_MS = [0, 1000, 3000];
+/** The fade when an edit cuts the audio that is playing right now (wall ms). */
+const EDIT_DIP_MS = 2;
+/** Start-latency samples kept; the estimate is their median. */
+const LEAD_SAMPLES = 5;
+/** A first start-latency sample above this is a cold start, not typical: ignored. */
+const PLAUSIBLE_FIRST_LEAD_MS = 40;
 
 export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
@@ -49,20 +61,20 @@ export interface BoundaryEvent {
   readonly plannedEndMs: number;
   readonly plannedStartMs: number;
   /**
-   * Measured at the join on the element clocks. Out: the old deck's position at the fade-out
-   * centre minus the planned end (positive: cut audio heard; negative: kept tail dropped).
-   * In: the new deck's position at the fade-in centre minus the planned start (positive: kept
-   * audio skipped; negative: cut audio heard). Null for a jump or the end.
+   * Measured at the join on the element clocks, for a crossfade. Out: the old deck's position
+   * when its fade-out ended minus the planned end (≤ 0: it stopped inside kept audio).
+   * In: the new deck's position when its fade-in began minus the planned start (≥ 0: it
+   * began inside kept audio). Null for a jump or the end.
    */
   readonly outErrorMs: number | null;
   readonly inErrorMs: number | null;
-  /** Silence between the fade-out and fade-in centres (wall ms); 0 for a clean crossfade. */
+  /** Wall ms from the fade-out's end to the fade-in's start (negative: the fades overlap). */
   readonly gapMs: number;
-  /** What the scheduler predicted for the new deck at the commit (content ms). */
+  /** The standby's lateness predicted at the commit (content ms). */
   readonly predictedErrorMs: number | null;
   /** The start latency estimate in use (wall ms). */
   readonly startLeadMs: number;
-  /** The decks left and joined, and the fade centres on the audio clock (s), for crossfades. */
+  /** The decks left and joined, and when the fade-out ended / the fade-in began (audio clock, s). */
   readonly fromDeck: 0 | 1;
   readonly toDeck: 0 | 1;
   readonly outAt: number | null;
@@ -101,6 +113,8 @@ export interface PlayerControlsState {
   readonly hasVideo: boolean;
   /** Source duration (ms), once known. */
   readonly sourceDurationMs: number;
+  /** Playing, but waiting for media data. */
+  readonly buffering: boolean;
 }
 
 export interface PlayerControls {
@@ -119,8 +133,8 @@ type DeckPhase = "idle" | "busy" | "seeking" | "ready" | "prerolling";
 interface Deck {
   readonly index: 0 | 1;
   readonly media: MediaLike;
-  /** The deck's gain: Web Audio once the graph exists, else `soft`. */
-  gain: ParamLike;
+  /** The deck's gain automation: Web Audio once the graph exists, else the element volume. */
+  plan: GainPlan;
   /** The element-volume gain used without Web Audio. */
   readonly soft: SoftGain;
   loaded: boolean;
@@ -149,7 +163,9 @@ type Transition =
       kind: "switch";
       to: Deck;
       range: number;
+      /** The active deck's fade-out ends (audio clock, s). */
       outAt: number;
+      /** The joining deck's fade-in begins. */
       inAt: number;
       plannedEndMs: number;
       plannedStartMs: number;
@@ -175,6 +191,12 @@ const HAVE_CURRENT_DATA = 2;
 const HAVE_FUTURE_DATA = 3;
 const MEDIA_ERR_ABORTED = 1;
 
+function median(xs: readonly number[]): number {
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? (s[mid] ?? 0) : ((s[mid - 1] ?? 0) + (s[mid] ?? 0)) / 2;
+}
+
 export class PlayerClock implements PlaybackClock, PlayerControls {
   private current: PlaybackState;
   private controlsState: PlayerControlsState;
@@ -187,22 +209,30 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   private activeRange = 0;
   private graph: AudioGraph | null = null;
   private graphTried = false;
+  private offGraphState: (() => void) | null = null;
   private primed = false;
   private mode: Mode = "paused";
   private transition: Transition | null = null;
   private awaitingStart = false;
-  private replanAfterTransition = false;
+  /** play() asked while the AudioContext wasn't running: start once it is. */
+  private startWhenRunning = false;
   private resumeAfterLoad = false;
   /** Recovering, and the fresh URL has been set on the decks. */
   private reloading = false;
+  private refreshTimer: number | null = null;
+  /** The last error was the browser refusing play(): the next play() clears it. */
+  private blocked = false;
+  /** "Play original" asked for before the duration was known. */
+  private originalPending = false;
   private lastEdited: number | null = null;
   private lastCoarse = 0;
   private interval: number | null = null;
   private frameHandle: number | null = null;
   private errors: number[] = [];
-  /** The learned start latency of a standby's play() (wall ms). */
+  /** Start-latency samples (wall ms) and the estimate in use. */
+  private leadSamples: number[] = [];
+  private leadSeen = 0;
   private startLeadMs: number;
-  private startLeadSamples = 0;
   private disposed = false;
   private readonly listeners = new Set<() => void>();
   private readonly controlListeners = new Set<() => void>();
@@ -237,6 +267,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       visibleDeck: 0,
       hasVideo: init.hasVideo,
       sourceDurationMs: init.durationMs ?? 0,
+      buffering: false,
     };
     const kind = init.hasVideo ? "video" : "audio";
     this.decks = [this.makeDeck(0, kind, init.url), this.makeDeck(1, kind, init.url)];
@@ -277,12 +308,18 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   }
 
   play(): void {
+    if (this.disposed) return;
+    if (this.blocked) {
+      // The browser refused the last play(); this one comes from a user gesture.
+      this.blocked = false;
+      this.update({ error: null });
+    }
     if (this.mode === "recovering" && this.current.error === null) {
       this.resumeAfterLoad = true;
       this.update({ playing: true });
       return;
     }
-    if (this.disposed || this.mode !== "paused" || !this.current.ready || this.current.error !== null) return;
+    if (this.mode !== "paused" || !this.current.ready || this.current.error !== null) return;
     if (this.playTimeline.total_ms === 0) return;
     // A user gesture: the only safe moment to create or resume the AudioContext.
     this.ensureGraph();
@@ -290,24 +327,34 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     this.primeStandby();
     if (this.atEnd()) this.place(this.placeEditedPos(0));
     this.cancelTransition();
+    if (this.graph !== null && this.graph.state() !== "running") {
+      // Suspended or interrupted: start when the context runs (its clock drives every fade).
+      this.startWhenRunning = true;
+      this.update({ playing: true });
+      return;
+    }
     this.start();
   }
 
   pause(): void {
+    this.startWhenRunning = false;
     if (this.mode === "recovering") {
       this.resumeAfterLoad = false;
       this.update({ playing: false });
       return;
     }
-    if (this.mode !== "playing") return;
+    if (this.mode !== "playing") {
+      if (this.current.playing) this.update({ playing: false });
+      return;
+    }
     this.update({ ...this.position(), playing: false });
     this.mode = "paused";
     this.awaitingStart = false;
+    this.setBuffering(false);
     this.cancelTransition();
     this.releaseStandby();
-    const now = this.audioNow();
-    this.fade(this.active, "out", now + this.config.dipMs / 2000, this.config.dipMs);
-    this.transition = { kind: "pause", at: now + this.config.dipMs / 1000 };
+    const at = this.fadeOutActive(this.audioNow() + this.config.dipMs / 1000, this.config.dipMs);
+    this.transition = { kind: "pause", at };
     this.emitFrame();
   }
 
@@ -332,14 +379,17 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   setTimeline(timeline: Timeline): void {
     if (timeline === this.editTimeline || this.disposed) return;
     this.editTimeline = timeline;
-    if (!this.controlsState.original) this.playTimeline = timeline;
+    if (!this.controlsState.original || this.originalPending) this.playTimeline = timeline;
     this.replan("timeline");
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.mode = "paused";
     this.stopLoops();
+    if (this.refreshTimer !== null) this.env.clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
     for (const deck of this.decks) {
       this.cancelPreroll(deck);
       if (deck.videoFrameHandle !== null) deck.media.cancelVideoFrameCallback?.(deck.videoFrameHandle);
@@ -349,6 +399,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       // Reloading with no src releases the network connection and the decoder.
       if (deck.media.readyState > 0) deck.media.load();
     }
+    this.offGraphState?.();
     this.graph?.close();
     this.graph = null;
     this.listeners.clear();
@@ -374,11 +425,24 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   }
 
   setRate(rate: number): void {
-    if (!(rate > 0) || rate === this.controlsState.rate) return;
+    if (!(rate > 0) || rate === this.controlsState.rate || this.disposed) return;
     this.updateControls({ rate });
-    // A committed switch was timed for the old rate.
-    this.cancelPendingSwitch();
     for (const deck of this.decks) this.setDeckRate(deck, rate);
+    if (this.mode !== "playing") return;
+    // Every planned fade was timed for the old rate: re-time them so each still ends before
+    // its cut (or begins after its range start) at the new rate.
+    const t = this.transition;
+    if (t?.kind === "switch") {
+      const now = this.audioNow();
+      if (now < t.inAt) {
+        t.to.plan.set(0);
+        t.inAt = this.arrivalAt(t.to, t.plannedStartMs) + this.config.guardMs / 1000;
+        t.to.plan.fadeIn(t.inAt, this.fadeInSeconds(t.range, t.plannedStartMs));
+      }
+    } else if (t?.kind === "jump" || t?.kind === "end") {
+      if (t.kind === "end" || t.phase === "fading") t.at = this.fadeOutActive(t.at, this.config.dipMs);
+    }
+    this.armSafety();
   }
 
   setVolume(volume: number): void {
@@ -397,6 +461,12 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   setOriginal(original: boolean): void {
     if (original === this.controlsState.original || this.disposed) return;
     this.updateControls({ original });
+    if (original && this.sourceDuration() === 0) {
+      // The duration (and so the whole-source timeline) isn't known yet: wait for the metadata.
+      this.originalPending = true;
+      return;
+    }
+    this.originalPending = false;
     this.playTimeline = original ? this.identityTimeline() : this.editTimeline;
     this.replan("timeline");
   }
@@ -412,7 +482,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     const deck: Deck = {
       index,
       media,
-      gain: soft,
+      plan: new GainPlan(soft, () => this.audioNow(), index === 0 ? 1 : 0),
       soft,
       loaded: false,
       seekPending: false,
@@ -429,7 +499,6 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       prerollPlayedAt: null,
       off: [],
     };
-    soft.value = index === 0 ? 1 : 0;
     const on = (type: string, handler: () => void) => {
       media.addEventListener(type, handler);
       deck.off.push(() => {
@@ -446,6 +515,21 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     on("error", () => {
       this.onMediaError(deck);
     });
+    on("waiting", () => {
+      if (deck === this.active && this.mode === "playing") this.startBuffering();
+    });
+    on("stalled", () => {
+      if (deck === this.active && this.mode === "playing" && deck.media.readyState < HAVE_FUTURE_DATA) this.startBuffering();
+    });
+    on("playing", () => {
+      if (deck === this.active) this.setBuffering(false);
+    });
+    on("ended", () => {
+      if (deck === this.active && this.mode === "playing" && this.transition?.kind !== "end") {
+        this.transition = null;
+        this.finish();
+      }
+    });
     if (url !== null) media.src = url;
     return deck;
   }
@@ -455,6 +539,11 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     deck.loaded = true;
     if (this.mediaDurationMs === null && Number.isFinite(deck.media.duration) && this.controlsState.sourceDurationMs === 0) {
       this.updateControls({ sourceDurationMs: Math.round(deck.media.duration * 1000) });
+      if (this.originalPending && this.controlsState.original) {
+        this.originalPending = false;
+        this.playTimeline = this.identityTimeline();
+        this.replan("timeline");
+      }
     }
     if (deck.pendingSeekMs !== null) {
       this.seekDeck(deck, deck.pendingSeekMs);
@@ -485,22 +574,57 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     deck.lastPosMs = ms;
   }
 
-  // --- the audio graph ------------------------------------------------------------------
+  // --- the audio graph and gains ----------------------------------------------------------
 
   private ensureGraph(): void {
     if (this.graphTried) return;
     this.graphTried = true;
     const graph = this.env.createAudioGraph();
     if (graph === null) return;
-    // Move each deck from its element volume to a Web Audio gain, at the same level.
-    for (const deck of this.decks) {
-      const level = deck.gain.value;
-      deck.media.volume = 1;
-      deck.gain = graph.attach(deck.media);
-      deck.gain.value = level;
-    }
     this.graph = graph;
+    // Move each deck from its element volume to a Web Audio gain, silent until it starts.
+    for (const deck of this.decks) {
+      deck.media.volume = 1;
+      deck.plan = new GainPlan(graph.attach(deck.media), () => this.audioNow(), 0);
+    }
     graph.master.value = this.masterVolume();
+    this.offGraphState = graph.onStateChange(() => {
+      this.onGraphState();
+    });
+  }
+
+  /** The AudioContext stopped (suspended, or "interrupted" on iOS) or started running again. */
+  private onGraphState(): void {
+    const graph = this.graph;
+    if (graph === null || this.disposed) return;
+    const state = graph.state();
+    if (state === "running") {
+      if (this.startWhenRunning && this.mode === "paused") {
+        this.startWhenRunning = false;
+        this.start();
+      }
+      return;
+    }
+    if (state === "closed") return;
+    // Its clock no longer moves, so no fade can be relied on: stop the elements at once.
+    if (this.mode === "playing") {
+      this.update({ ...this.position(), playing: false });
+      this.mode = "paused";
+      this.awaitingStart = false;
+      this.cancelTransition();
+      this.transition = null;
+      for (const deck of this.decks) {
+        this.cancelPreroll(deck);
+        deck.media.pause();
+        deck.plan.set(0);
+        if (deck.phase === "prerolling" || deck.phase === "busy") {
+          deck.phase = "idle";
+          deck.target = null;
+        }
+      }
+      this.stopLoops();
+      this.emitFrame();
+    }
   }
 
   /**
@@ -543,35 +667,55 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     return this.graph !== null ? this.graph.now() : this.env.now() / 1000;
   }
 
-  /** Set a deck's gain now, dropping anything scheduled. */
-  private setGain(deck: Deck, value: number): void {
-    const now = this.audioNow();
-    deck.gain.cancelScheduledValues(0);
-    deck.gain.value = value;
-    deck.gain.setValueAtTime(value, now);
+  /** Audio-clock time at which `deck` reaches source time `ms` (now if it already has). */
+  private arrivalAt(deck: Deck, ms: number): number {
+    const wallMs = Math.max(0, (ms - this.posMs(deck)) / this.controlsState.rate);
+    return this.audioNow() + wallMs / 1000 + this.config.pipelineLatencyS;
   }
 
-  /** An equal-power fade of `durMs`, centred on `centre` (audio clock, s). */
-  private fade(deck: Deck, direction: "in" | "out", centre: number, durMs: number): void {
-    const now = this.audioNow();
-    const dur = durMs / 1000;
-    let start = centre - dur / 2;
-    let length = dur;
-    if (start < now + 0.001) {
-      length = Math.max(0.002, start + dur - now - 0.001);
-      start = now + 0.001;
-    }
-    const from = deck.gain.value;
-    const to = direction === "in" ? 1 : 0;
-    deck.gain.cancelScheduledValues(now);
-    deck.gain.setValueAtTime(from, now);
-    const shape = equalPowerCurve(direction);
-    const curve = shape.map((g) => (direction === "in" ? from + (to - from) * g : to + (from - to) * g));
-    try {
-      deck.gain.setValueCurveAtTime(curve, start, length);
-    } catch {
-      deck.gain.linearRampToValueAtTime(to, start + length);
-    }
+  /**
+   * When the active deck must be silent: a guard before it reaches the end of its kept range
+   * (audio clock, s).
+   */
+  private safetyEnd(): number {
+    const range = this.playTimeline.kept[this.activeRange];
+    if (range === undefined) return this.audioNow();
+    return this.arrivalAt(this.active, range[1]) - this.config.guardMs / 1000;
+  }
+
+  /**
+   * Keep the active deck's fade-out armed to end before its range does. Called on every tick
+   * (and whenever the range, the position or the rate changes): the crossfade, jump or end
+   * that follows replaces it, but if the main thread stalls it still silences the deck.
+   */
+  private armSafety(): void {
+    if (this.mode !== "playing" || this.awaitingStart) return;
+    const t = this.transition;
+    if (t !== null && t.kind !== "switch") return;
+    const end = this.safetyEnd();
+    this.active.plan.fadeOutBy(end, this.config.fadeMs / 1000);
+    if (t?.kind === "switch") t.outAt = this.active.plan.silentFrom ?? end;
+  }
+
+  /** Fade the active deck out by `at` (never later than its safety end); returns when it is silent. */
+  private fadeOutActive(at: number, durMs: number): number {
+    const end = Math.min(at, this.safetyEnd());
+    this.active.plan.fadeOutBy(end, durMs / 1000);
+    return this.active.plan.silentFrom ?? end;
+  }
+
+  /** A fade-in length (s) that fits well inside the range being joined. */
+  private fadeInSeconds(range: number, fromMs: number, durMs = this.config.fadeMs): number {
+    const r = this.playTimeline.kept[range];
+    const room = r === undefined ? durMs : (r[1] - fromMs) / this.controlsState.rate / 3;
+    return Math.max(0.0005, Math.min(durMs, room) / 1000);
+  }
+
+  /** Fade the active deck in from now (it is moving, inside its kept range), and arm its fade-out. */
+  private fadeInActive(): void {
+    const pos = this.posMs(this.active);
+    this.active.plan.fadeIn(this.audioNow(), this.fadeInSeconds(this.activeRange, pos, this.config.dipMs));
+    this.armSafety();
   }
 
   // --- playing --------------------------------------------------------------------------
@@ -581,7 +725,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     this.activeRange = this.rangeAt(target);
     const deck = this.active;
     if (Math.abs(deck.media.currentTime * 1000 - target) > 2 || deck.seekPending) this.seekDeck(deck, target);
-    this.setGain(deck, 0);
+    deck.plan.set(0);
     this.setDeckRate(deck, this.controlsState.rate);
     this.playMedia(deck);
     deck.advancing = false;
@@ -601,12 +745,30 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       result = undefined;
     }
     result?.catch((error: unknown) => {
-      // An AbortError is a play() interrupted by our own pause(); anything else is real.
-      if (error instanceof Error && error.name === "AbortError") return;
-      if (deck === this.active && this.mode === "playing") {
-        this.fail(error instanceof Error && error.name === "NotAllowedError" ? "The browser blocked playback. Press play again." : "The media couldn't be played.");
+      if (this.disposed) return;
+      // An AbortError is a play() interrupted by our own pause() or a new src.
+      const name = error instanceof Error ? error.name : "";
+      if (name === "AbortError") return;
+      if (deck !== this.active) {
+        // The standby couldn't start: let it go; the scheduler falls back to a jump.
+        if (deck.phase === "prerolling") {
+          this.cancelPreroll(deck);
+          deck.phase = "idle";
+          deck.target = null;
+        }
+        return;
       }
+      if (this.mode !== "playing") return;
+      if (name === "NotAllowedError") this.blockedByBrowser();
+      else this.fail("The media couldn't be played.");
     });
+  }
+
+  /** The browser refused play() (autoplay policy): stop, and let the next user play() retry. */
+  private blockedByBrowser(): void {
+    this.stopEverything();
+    this.blocked = true;
+    this.update({ playing: false, error: "The browser blocked playback. Press play to start." });
   }
 
   private setDeckRate(deck: Deck, rate: number): void {
@@ -614,7 +776,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     deck.media.playbackRate = rate;
   }
 
-  /** Pause the standby and point it nowhere (the scheduler prepares it again). */
+  /** Pause the standby, silence it, and point it nowhere (the scheduler prepares it again). */
   private releaseStandby(): void {
     const standby = this.standby();
     this.cancelPreroll(standby);
@@ -622,7 +784,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       standby.media.cancelVideoFrameCallback?.(standby.videoFrameHandle);
       standby.videoFrameHandle = null;
     }
-    this.setGain(standby, 0);
+    standby.plan.set(0);
     if (!standby.media.paused) standby.media.pause();
     this.setDeckRate(standby, this.controlsState.rate);
     if (standby.phase === "prerolling" || standby.phase === "busy") {
@@ -639,19 +801,20 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
 
   /**
    * A prerolling standby was just seen moving: work out when it really started (from how far
-   * it got) and fold that start latency into the estimate the scheduler uses.
+   * it got) and fold that start latency into the estimate: the median of the last few, with
+   * an implausibly slow first one (a cold start) left out.
    */
   private learnStartLead(deck: Deck, posMs: number): void {
     const playedAt = deck.prerollPlayedAt;
     deck.prerollPlayedAt = null;
     if (playedAt === null || deck.target === null) return;
     const started = this.env.now() - (posMs - deck.target.seekMs) / deck.rate;
-    const latency = started - playedAt;
-    if (latency < -5 || latency > 300) return; // a stall or a misread: ignore
-    // The first measurement replaces the default guess; later ones are averaged in.
-    const estimate = this.startLeadSamples === 0 ? latency : 0.6 * this.startLeadMs + 0.4 * latency;
-    this.startLeadSamples += 1;
-    this.startLeadMs = Math.min(150, Math.max(0, estimate));
+    const latency = Math.max(0, started - playedAt);
+    if (started - playedAt < -5 || latency > 300) return; // a stall or a misread: ignore
+    this.leadSeen += 1;
+    if (this.leadSeen === 1 && latency > PLAUSIBLE_FIRST_LEAD_MS) return;
+    this.leadSamples = [...this.leadSamples, latency].slice(-LEAD_SAMPLES);
+    this.startLeadMs = Math.min(150, median(this.leadSamples));
   }
 
   private standby(): Deck {
@@ -692,7 +855,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
 
     const standby = this.standby();
     if (standby.phase === "busy" && now >= standby.releaseAt) {
-      this.setGain(standby, 0);
+      standby.plan.set(0);
       standby.media.pause();
       this.setDeckRate(standby, this.controlsState.rate);
       standby.phase = "idle";
@@ -700,12 +863,14 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       this.showDeck(this.active.index);
     }
 
+    if (this.mode === "playing" && this.controlsState.buffering && this.active.advancing) this.setBuffering(false);
+
     if (this.mode === "playing" && this.awaitingStart && this.active.advancing && !this.active.seekPending) {
       this.awaitingStart = false;
-      this.fade(this.active, "in", this.audioNow() + this.config.dipMs / 2000, this.config.dipMs);
+      this.fadeInActive();
     }
 
-    if (this.mode === "playing" && this.transition === null && !this.awaitingStart) {
+    if (this.mode === "playing" && this.transition === null && !this.awaitingStart && !this.controlsState.buffering) {
       for (const action of decide({
         kept: this.playTimeline.kept,
         rate: this.controlsState.rate,
@@ -717,6 +882,8 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       }
     }
 
+    this.armSafety();
+
     if (this.mode === "paused" && this.transition === null) this.stopLoops();
   }
 
@@ -727,12 +894,14 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         this.learnStartLead(deck, pos);
       }
       deck.advancing = true;
+    } else if (deck === this.active && !deck.media.paused && pos <= deck.lastPosMs && this.controlsState.buffering) {
+      deck.advancing = false;
     }
     deck.lastPosMs = pos;
     if (deck.phase === "seeking" && deck.loaded && !deck.seekPending && deck.pendingSeekMs === null) {
       const enough = deck.media.readyState >= HAVE_FUTURE_DATA;
       // A browser that won't buffer a paused element further (HAVE_CURRENT_DATA) is used anyway
-      // after a moment: the preroll and nudging absorb a slower start.
+      // after a moment: a late standby just leaves a short silence at the join.
       const lenient = deck.media.readyState >= HAVE_CURRENT_DATA && this.env.now() - deck.readyAt > 250;
       if (enough || lenient) deck.phase = "ready";
     }
@@ -758,7 +927,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           standby.media.cancelVideoFrameCallback?.(standby.videoFrameHandle);
           standby.videoFrameHandle = null;
         }
-        this.setGain(standby, 0);
+        standby.plan.set(0);
         if (!standby.media.paused) standby.media.pause();
         this.setDeckRate(standby, this.controlsState.rate);
         standby.target = action.target;
@@ -767,7 +936,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         return;
       }
       case "preroll": {
-        this.setGain(standby, 0);
+        standby.plan.set(0);
         standby.phase = "prerolling";
         standby.advancing = false;
         const go = () => {
@@ -784,12 +953,11 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         return;
       case "crossfade": {
         this.setDeckRate(standby, this.controlsState.rate);
-        const outAt = now + action.outInMs / 1000 + lat;
-        const inAt = now + action.inInMs / 1000 + lat;
-        this.fade(this.active, "out", outAt, this.config.fadeMs);
-        this.fade(standby, "in", inAt, this.config.fadeMs);
+        const outAt = this.fadeOutActive(now + action.outEndInMs / 1000 + lat, this.config.fadeMs);
         const range = this.playTimeline.kept[this.activeRange] as Range;
         const next = this.playTimeline.kept[action.range] as Range;
+        const inAt = now + action.inStartInMs / 1000 + lat;
+        standby.plan.fadeIn(inAt, this.fadeInSeconds(action.range, next[0]));
         this.transition = {
           kind: "switch",
           to: standby,
@@ -805,14 +973,12 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         return;
       }
       case "jump": {
-        const at = now + action.inMs / 1000 + lat;
         const range = this.playTimeline.kept[this.activeRange] as Range;
-        this.beginJump(at, action.range, action.toMs, action.reason, range[1]);
+        this.beginJump(now + action.inMs / 1000 + lat, this.config.fadeMs, action.range, action.toMs, action.reason, range[1]);
         return;
       }
       case "end": {
-        const at = now + action.inMs / 1000 + lat;
-        this.fade(this.active, "out", at - this.config.dipMs / 2000, this.config.dipMs);
+        const at = this.fadeOutActive(now + action.inMs / 1000 + lat, this.config.fadeMs);
         const range = this.playTimeline.kept[this.activeRange];
         this.transition = { kind: "end", at, fromRange: this.activeRange, plannedEndMs: range?.[1] ?? this.posMs(this.active) };
         return;
@@ -820,11 +986,11 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     }
   }
 
-  private beginJump(at: number, range: number, toMs: number, reason: BoundaryEvent["reason"], plannedEndMs: number): void {
+  private beginJump(at: number, durMs: number, range: number, toMs: number, reason: BoundaryEvent["reason"], plannedEndMs: number): void {
     // The standby may have been prerolling for this join: let it go.
     this.releaseStandby();
-    this.fade(this.active, "out", at - this.config.dipMs / 2000, this.config.dipMs);
-    this.transition = { kind: "jump", phase: "fading", at, range, toMs, fromRange: this.activeRange, plannedEndMs, reason };
+    const silentAt = this.fadeOutActive(at, durMs);
+    this.transition = { kind: "jump", phase: "fading", at: silentAt, range, toMs, fromRange: this.activeRange, plannedEndMs, reason };
   }
 
   private runTransition(now: number): void {
@@ -843,7 +1009,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         t.to.target = null;
         from.phase = "busy";
         from.target = null;
-        from.releaseAt = Math.max(t.outAt, t.inAt) + this.config.fadeMs / 2000 + RELEASE_MARGIN_S;
+        from.releaseAt = t.outAt + RELEASE_MARGIN_S;
         if (t.to.videoFrameHandle === null) this.showDeck(t.to.index);
         this.transition = null;
         this.onBoundary?.({
@@ -854,7 +1020,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           plannedStartMs: t.plannedStartMs,
           outErrorMs,
           inErrorMs,
-          gapMs: Math.max(0, (t.inAt - t.outAt) * 1000),
+          gapMs: (t.inAt - t.outAt) * 1000,
           predictedErrorMs: t.predictedErrorMs,
           startLeadMs: this.startLeadMs,
           fromDeck: from.index,
@@ -862,7 +1028,6 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           outAt: t.outAt,
           inAt: t.inAt,
         });
-        this.afterTransition();
         return;
       }
       case "jump": {
@@ -876,7 +1041,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         }
         if (this.active.seekPending || !this.active.advancing) return;
         this.transition = null;
-        if (this.mode === "playing") this.fade(this.active, "in", now + this.config.dipMs / 2000, this.config.dipMs);
+        if (this.mode === "playing") this.fadeInActive();
         const start = this.playTimeline.kept[t.range];
         this.onBoundary?.({
           kind: "jump",
@@ -895,7 +1060,6 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           outAt: null,
           inAt: null,
         });
-        this.afterTransition();
         return;
       }
       case "end": {
@@ -925,32 +1089,52 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         this.transition = null;
         if (this.mode !== "playing") {
           this.active.media.pause();
-          this.setGain(this.active, 0);
+          this.active.plan.set(0);
         }
         return;
       }
     }
   }
 
-  private afterTransition(): void {
-    if (!this.replanAfterTransition) return;
-    this.replanAfterTransition = false;
-    this.replan("timeline");
-  }
-
   /** The end of the edit: stop there. */
   private finish(): void {
+    this.stopEverything();
+    const end = this.placeEditedPos(this.playTimeline.total_ms);
+    this.update({ ...this.report(end.sourceMs), playing: false });
+    this.emitFrame();
+  }
+
+  /** Pause and silence both decks at once, drop the transition, stop the loops. */
+  private stopEverything(): void {
+    this.cancelTransition();
+    this.transition = null;
+    this.stopLoops();
     for (const deck of this.decks) {
+      this.cancelPreroll(deck);
       deck.media.pause();
-      this.setGain(deck, 0);
+      deck.plan.set(0);
     }
     this.releaseStandby();
     this.mode = "paused";
     this.awaitingStart = false;
+    this.startWhenRunning = false;
     this.lastEdited = null;
-    const end = this.placeEditedPos(this.playTimeline.total_ms);
-    this.update({ ...this.report(end.sourceMs), playing: false });
-    this.emitFrame();
+    this.setBuffering(false);
+  }
+
+  // --- buffering ------------------------------------------------------------------------
+
+  /** The active deck ran out of data: hold the scheduler and let the standby go. */
+  private startBuffering(): void {
+    if (this.controlsState.buffering) return;
+    this.setBuffering(true);
+    this.active.advancing = false;
+    if (this.transition?.kind === "switch") this.cancelSwitch();
+    this.releaseStandby();
+  }
+
+  private setBuffering(buffering: boolean): void {
+    if (this.controlsState.buffering !== buffering) this.updateControls({ buffering });
   }
 
   // --- seeking and replanning -----------------------------------------------------------
@@ -960,17 +1144,15 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     this.lastEdited = null;
     if (this.mode === "playing") {
       const loc = locate(this.playTimeline.kept, placed.sourceMs);
+      this.update(placed);
+      this.lastEdited = placed.editedMs;
+      const at = this.audioNow() + this.config.dipMs / 1000;
       if (loc.kind === "end") {
-        this.update(placed);
-        this.lastEdited = placed.editedMs;
-        const now = this.audioNow();
         this.releaseStandby();
-        this.fade(this.active, "out", now + this.config.dipMs / 2000, this.config.dipMs);
-        this.transition = { kind: "end", at: now + this.config.dipMs / 1000, fromRange: this.activeRange, plannedEndMs: placed.sourceMs };
+        const silentAt = this.fadeOutActive(at, this.config.dipMs);
+        this.transition = { kind: "end", at: silentAt, fromRange: this.activeRange, plannedEndMs: placed.sourceMs };
       } else {
-        this.update(placed);
-        this.lastEdited = placed.editedMs;
-        this.beginJump(this.audioNow() + this.config.dipMs / 1000, loc.range, placed.sourceMs, reason, this.posMs(this.active));
+        this.beginJump(at, this.config.dipMs, loc.range, placed.sourceMs, reason, this.posMs(this.active));
       }
     } else {
       this.update(placed);
@@ -1000,70 +1182,81 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       this.emitFrame();
       return;
     }
-    // Playing. A fade already under way finishes first, then this runs again.
-    if (!this.cancelPendingSwitch() && this.transition !== null && this.transition.kind !== "pause") {
-      this.replanAfterTransition = true;
+    const kept = this.playTimeline.kept;
+    const t = this.transition;
+    // A committed join was planned on the old ranges: drop it (the scheduler plans again).
+    if (t?.kind === "switch") this.cancelSwitch();
+    if (t?.kind === "jump") {
+      // Re-aim a jump at the new ranges.
+      const loc = locate(kept, t.toMs);
+      if (loc.kind === "end") {
+        // The deck is fading out (or already silent and seeking): just stop when it is silent.
+        this.transition = { kind: "end", at: t.phase === "fading" ? t.at : this.audioNow(), fromRange: t.fromRange, plannedEndMs: t.toMs };
+      } else {
+        if (loc.kind === "cut") t.toMs = (kept[loc.range] as Range)[0];
+        t.range = loc.range;
+        if (t.phase === "seeking") {
+          this.activeRange = t.range;
+          this.seekDeck(this.active, t.toMs);
+        }
+      }
+      this.update({ durationEditedMs });
+      this.emitFrame();
+      return;
+    }
+    if (t?.kind === "end") {
       this.update({ durationEditedMs });
       return;
     }
     this.lastEdited = null;
     const pos = this.posMs(this.active);
-    const loc = locate(this.playTimeline.kept, pos, REPLAN_EDGE_MS);
+    const loc = locate(kept, pos);
     if (loc.kind === "inside") {
       this.activeRange = loc.range;
       this.update({ ...this.position(), durationEditedMs });
+      this.armSafety();
     } else if (loc.kind === "cut") {
-      const to = (this.playTimeline.kept[loc.range] as Range)[0];
+      // The audio playing now was just cut: get out of it fast.
+      const to = (kept[loc.range] as Range)[0];
       this.update({ ...this.report(to), durationEditedMs });
       this.lastEdited = this.current.editedMs;
-      this.beginJump(this.audioNow() + this.config.dipMs / 1000, loc.range, to, reason, pos);
+      this.beginJump(this.audioNow() + EDIT_DIP_MS / 1000, EDIT_DIP_MS, loc.range, to, reason, pos);
     } else {
       this.update({ durationEditedMs });
-      const now = this.audioNow();
       this.releaseStandby();
-      this.fade(this.active, "out", now + this.config.dipMs / 2000, this.config.dipMs);
-      this.transition = { kind: "end", at: now + this.config.dipMs / 1000, fromRange: this.activeRange, plannedEndMs: pos };
+      this.active.plan.fadeOutBy(this.audioNow() + EDIT_DIP_MS / 1000, EDIT_DIP_MS / 1000);
+      const at = this.active.plan.silentFrom ?? this.audioNow();
+      this.transition = { kind: "end", at, fromRange: this.activeRange, plannedEndMs: pos };
     }
     this.emitFrame();
   }
 
-  /**
-   * Cancel a committed crossfade whose fades haven't started. Returns false when one is
-   * already under way (it must finish) and true otherwise.
-   */
-  private cancelPendingSwitch(): boolean {
+  /** Drop a committed join that hasn't swapped yet: silence the joining deck, keep it prerolling. */
+  private cancelSwitch(): void {
     const t = this.transition;
-    if (t === null) return true;
-    if (t.kind !== "switch") return t.kind === "pause";
-    const now = this.audioNow();
-    if (now >= Math.min(t.outAt, t.inAt) - this.config.fadeMs / 2000) return false;
-    this.setGain(this.active, 1);
-    this.setGain(t.to, 0);
+    if (t?.kind !== "switch") return;
+    t.to.plan.set(0);
     if (t.to.videoFrameHandle !== null) {
       t.to.media.cancelVideoFrameCallback?.(t.to.videoFrameHandle);
       t.to.videoFrameHandle = null;
     }
     this.transition = null;
-    return true;
   }
 
   /** Drop any transition at once (a seek, play, or pause takes over). */
   private cancelTransition(): void {
     const t = this.transition;
     this.transition = null;
-    this.replanAfterTransition = false;
-    if (t === null) return;
-    if (t.kind === "switch") {
-      const pastOut = this.audioNow() >= t.outAt;
-      if (pastOut) {
-        // The new deck is effectively playing: adopt it.
-        this.active = t.to;
-        this.activeRange = t.range;
-        this.showDeck(t.to.index);
-      }
-      t.to.phase = "idle";
-      t.to.target = null;
+    if (t?.kind !== "switch") return;
+    if (this.audioNow() >= t.outAt) {
+      // The old deck is already silent: adopt the new one.
+      this.active = t.to;
+      this.activeRange = t.range;
+      this.showDeck(t.to.index);
     }
+    t.to.phase = "idle";
+    t.to.target = null;
+    this.releaseStandby();
   }
 
   // --- errors and URL refresh -----------------------------------------------------------
@@ -1075,15 +1268,21 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     if (code === MEDIA_ERR_ABORTED) return;
     const now = this.env.now();
     this.errors = [...this.errors.filter((t) => now - t < ERROR_WINDOW_MS), now];
+    if (this.errors.length >= 2) {
+      console.warn(
+        `Cutline player: the media failed to load ${this.errors.length} times. If this keeps happening, check that the ` +
+          `storage bucket allows CORS GET requests from ${typeof location === "undefined" ? "this origin" : location.origin}.`,
+      );
+    }
     if (this.errors.length > MAX_ERRORS) {
       this.fail("The media couldn't be played. Reload the page to try again.");
       return;
     }
-    this.recover();
+    this.recover(REFRESH_BACKOFF_MS[this.errors.length - 1] ?? 3000);
   }
 
   /** The URL probably expired: get a fresh one, reload both decks, restore the position. */
-  private recover(): void {
+  private recover(delayMs: number): void {
     const wasPlaying = this.mode === "playing" || (this.mode === "recovering" && this.resumeAfterLoad);
     this.reloading = false;
     const position = this.mode === "playing" ? this.position() : { sourceMs: this.current.sourceMs, editedMs: this.current.editedMs };
@@ -1095,7 +1294,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     for (const deck of this.decks) {
       this.cancelPreroll(deck);
       deck.media.pause();
-      this.setGain(deck, 0);
+      deck.plan.set(0);
       deck.loaded = false;
       deck.seekPending = false;
       deck.phase = "idle";
@@ -1103,31 +1302,30 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       deck.pendingSeekMs = null;
     }
     this.active.pendingSeekMs = position.sourceMs;
-    this.getPlaybackUrl().then(
-      (url) => {
-        if (this.disposed || this.mode !== "recovering") return;
-        this.reloading = true;
-        for (const deck of this.decks) {
-          deck.media.src = url;
-          deck.media.load();
-        }
-      },
-      () => {
-        if (!this.disposed) this.fail("The media link expired and couldn't be renewed. Reload the page to try again.");
-      },
-    );
+    const refresh = () => {
+      this.refreshTimer = null;
+      this.getPlaybackUrl().then(
+        (url) => {
+          if (this.disposed || this.mode !== "recovering") return;
+          this.reloading = true;
+          for (const deck of this.decks) {
+            deck.media.src = url;
+            deck.media.load();
+          }
+        },
+        () => {
+          if (!this.disposed) this.fail("The media link expired and couldn't be renewed. Reload the page to try again.");
+        },
+      );
+    };
+    if (this.refreshTimer !== null) this.env.clearTimeout(this.refreshTimer);
+    if (delayMs <= 0) refresh();
+    else this.refreshTimer = this.env.setTimeout(refresh, delayMs);
   }
 
   private fail(message: string): void {
-    this.stopLoops();
-    this.cancelTransition();
-    this.mode = "paused";
-    this.awaitingStart = false;
+    this.stopEverything();
     this.resumeAfterLoad = false;
-    for (const deck of this.decks) {
-      deck.media.pause();
-      this.setGain(deck, 0);
-    }
     this.update({ error: message, playing: false });
   }
 

@@ -450,12 +450,14 @@ source = { editable = "worker" }
 dependencies = [
     { name = "cutline-core" },
     { name = "faster-whisper" },
+    { name = "numpy" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cutline-core", editable = "core" },
     { name = "faster-whisper", specifier = ">=1.1" },
+    { name = "numpy", specifier = ">=2.0" },
 ]
 
 [[package]]

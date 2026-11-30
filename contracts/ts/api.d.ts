@@ -142,7 +142,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Presigned download URLs for a ready export */
+        /**
+         * Presigned download URLs for a ready export
+         * @description The media URL downloads as "<project title> (edit).mp4" (or .m4a); `captions_url` is the VTT or SRT sidecar when the export has one.
+         */
         get: operations["download_export"];
         put?: never;
         post?: never;
@@ -331,11 +334,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * The project's exports, newest first
+         * @description At most the 100 newest.
+         */
+        get: operations["list_exports"];
         put?: never;
         /**
          * Queue an export of a saved edit revision
-         * @description Inserts a queued export and enqueues one `export` job with payload `{"export_id": ...}` (cutline_core.models.exports.ExportJobPayload).
+         * @description Inserts a queued export and enqueues one `export` job with payload `{"export_id": ...}` (cutline_core.models.exports.ExportJobPayload), in one transaction. If an identical export (same revision, format, captions and aspect) is already queued, rendering or ready, that export is returned instead and nothing is queued; a failed one is not reused.
          */
         post: operations["create_export"];
         delete?: never;
@@ -371,7 +378,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The project's share links */
+        /** The project's share links, newest first (revoked ones included) */
         get: operations["list_share_links"];
         put?: never;
         /**
@@ -394,7 +401,7 @@ export interface paths {
         };
         /**
          * Public view of a share link (no session needed)
-         * @description Unauthenticated. Returns only the rendered export, its WebVTT and the kept words in edited time; never the source media or a cut word. Unknown and revoked tokens both return 404 (C8).
+         * @description Unauthenticated. Returns only the rendered export, its WebVTT and the kept words in edited time; never the source media or a cut word. Unknown and revoked tokens both return 404 (C8). Rate-limited per client IP (429).
          */
         get: operations["get_public_share"];
         put?: never;
@@ -549,6 +556,11 @@ export interface components {
              */
             id: string;
             /**
+             * Job Id
+             * @description The render job, so a client can follow its JobEvent progress
+             */
+            job_id?: string | null;
+            /**
              * Project Id
              * Format: uuid
              */
@@ -621,6 +633,14 @@ export interface components {
              * @enum {string}
              */
             type: "export";
+        };
+        /**
+         * ExportList
+         * @description A project's exports, newest first.
+         */
+        ExportList: {
+            /** Items */
+            items: components["schemas"]["Export"][];
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -1423,15 +1443,6 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     download_export: {
@@ -1488,15 +1499,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -2270,6 +2272,55 @@ export interface operations {
             };
         };
     };
+    list_exports: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportList"];
+                };
+            };
+            /** @description No valid session cookie */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not found, or not owned by the current user (C8) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     create_export: {
         parameters: {
             query?: never;
@@ -2312,7 +2363,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Media not ready, the revision does not exist, or an mp4 of media with no video */
+            /** @description Media not ready, the revision does not exist, an mp4 of media with no video, or a concurrent change got there first */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2337,15 +2388,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -2477,15 +2519,6 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     create_share_link: {
@@ -2557,15 +2590,6 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     get_public_share: {
@@ -2606,8 +2630,8 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
+            /** @description Too many requests from this IP */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2662,15 +2686,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

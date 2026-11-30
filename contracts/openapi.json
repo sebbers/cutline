@@ -280,6 +280,19 @@
             "title": "Id",
             "type": "string"
           },
+          "job_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The render job, so a client can follow its JobEvent progress",
+            "title": "Job Id"
+          },
           "project_id": {
             "format": "uuid",
             "title": "Project Id",
@@ -437,6 +450,24 @@
           "export"
         ],
         "title": "ExportEvent",
+        "type": "object"
+      },
+      "ExportList": {
+        "additionalProperties": false,
+        "description": "A project's exports, newest first.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Export"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "ExportList",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -1985,16 +2016,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2010,6 +2031,7 @@
     },
     "/v1/exports/{export_id}/download": {
       "get": {
+        "description": "The media URL downloads as \"<project title> (edit).mp4\" (or .m4a); `captions_url` is the VTT or SRT sidecar when the export has one.",
         "operationId": "download_export",
         "parameters": [
           {
@@ -2073,16 +2095,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -3151,8 +3163,75 @@
       }
     },
     "/v1/projects/{project_id}/exports": {
+      "get": {
+        "description": "At most the 100 newest.",
+        "operationId": "list_exports",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No valid session cookie"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not found, or not owned by the current user (C8)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "The project's exports, newest first",
+        "tags": [
+          "exports"
+        ]
+      },
       "post": {
-        "description": "Inserts a queued export and enqueues one `export` job with payload `{\"export_id\": ...}` (cutline_core.models.exports.ExportJobPayload).",
+        "description": "Inserts a queued export and enqueues one `export` job with payload `{\"export_id\": ...}` (cutline_core.models.exports.ExportJobPayload), in one transaction. If an identical export (same revision, format, captions and aspect) is already queued, rendering or ready, that export is returned instead and nothing is queued; a failed one is not reused.",
         "operationId": "create_export",
         "parameters": [
           {
@@ -3215,7 +3294,7 @@
                 }
               }
             },
-            "description": "Media not ready, the revision does not exist, or an mp4 of media with no video"
+            "description": "Media not ready, the revision does not exist, an mp4 of media with no video, or a concurrent change got there first"
           },
           "413": {
             "content": {
@@ -3236,16 +3315,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -3423,16 +3492,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -3440,7 +3499,7 @@
             "APIKeyCookie": []
           }
         ],
-        "summary": "The project's share links",
+        "summary": "The project's share links, newest first (revoked ones included)",
         "tags": [
           "share"
         ]
@@ -3530,16 +3589,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -3555,7 +3604,7 @@
     },
     "/v1/public/share/{token}": {
       "get": {
-        "description": "Unauthenticated. Returns only the rendered export, its WebVTT and the kept words in edited time; never the source media or a cut word. Unknown and revoked tokens both return 404 (C8).",
+        "description": "Unauthenticated. Returns only the rendered export, its WebVTT and the kept words in edited time; never the source media or a cut word. Unknown and revoked tokens both return 404 (C8). Rate-limited per client IP (429).",
         "operationId": "get_public_share",
         "parameters": [
           {
@@ -3601,7 +3650,7 @@
             },
             "description": "Validation Error"
           },
-          "501": {
+          "429": {
             "content": {
               "application/json": {
                 "schema": {
@@ -3609,7 +3658,7 @@
                 }
               }
             },
-            "description": "Not implemented yet (Phase 0 stub)"
+            "description": "Too many requests from this IP"
           }
         },
         "summary": "Public view of a share link (no session needed)",
@@ -3673,16 +3722,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [

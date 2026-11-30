@@ -1,9 +1,10 @@
 """Every v1 route exists, and the routes still stubbed answer 501 in the error envelope.
 
 The table below must list every route the app serves (the first test enforces that),
-so adding a route without a test fails. Routes in STUBBED (exports and share links,
-Phase 3) must answer 501; the implemented routes have real tests elsewhere
-(test_a_api.py, test_b_events.py and the e2e flow).
+so adding a route without a test fails. Routes in STUBBED must answer 501; none are left
+since Phase 3 (exports and share links, tested in test_i_export_share.py). The
+implemented routes have real tests elsewhere (test_a_api.py, test_b_events.py,
+test_i_export_share.py and the e2e flow).
 
 `current_user` is overridden with a fixed user and `get_pool` with a dummy, so the
 stubs are reached without a database or a session.
@@ -15,7 +16,6 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-import pytest
 from fastapi.testclient import TestClient
 
 from cutline_api.app import create_app
@@ -75,6 +75,7 @@ ROUTES: list[tuple[str, str, str, dict[str, Any] | None]] = [
         f"/v1/projects/{U}/exports",
         {"revision": 1, "format": "mp4", "captions": "vtt", "aspect": "9:16"},
     ),
+    ("GET", "/v1/projects/{project_id}/exports", f"/v1/projects/{U}/exports", None),
     ("GET", "/v1/exports/{export_id}", f"/v1/exports/{U}", None),
     ("GET", "/v1/exports/{export_id}/download", f"/v1/exports/{U}/download", None),
     ("POST", "/v1/projects/{project_id}/share-links", f"/v1/projects/{U}/share-links", {"export_id": U}),
@@ -83,16 +84,8 @@ ROUTES: list[tuple[str, str, str, dict[str, Any] | None]] = [
     ("GET", "/v1/public/share/{token}", f"/v1/public/share/{TOKEN}", None),
 ]
 
-# Routes that are part of the contract but not built yet (Phase 3: exports and share).
-STUBBED: set[tuple[str, str]] = {
-    ("POST", "/v1/projects/{project_id}/exports"),
-    ("GET", "/v1/exports/{export_id}"),
-    ("GET", "/v1/exports/{export_id}/download"),
-    ("POST", "/v1/projects/{project_id}/share-links"),
-    ("GET", "/v1/projects/{project_id}/share-links"),
-    ("POST", "/v1/share-links/{share_link_id}/revoke"),
-    ("GET", "/v1/public/share/{token}"),
-}
+# Routes that are part of the contract but not built yet. Empty since Phase 3.
+STUBBED: set[tuple[str, str]] = set()
 STUB_ROUTES = [r for r in ROUTES if (r[0], r[1]) in STUBBED]
 
 FIXED_USER = User(id=uuid4(), email="stub@example.com", created_at=datetime(2026, 1, 1, tzinfo=UTC))
@@ -123,19 +116,16 @@ def test_table_covers_every_v1_route() -> None:
     assert {(m, t) for m, t, _, _ in STUB_ROUTES} == STUBBED
 
 
-@pytest.mark.parametrize(
-    ("method", "template", "path", "body"), STUB_ROUTES, ids=[f"{r[0]} {r[1]}" for r in STUB_ROUTES]
-)
-def test_stub_returns_501(method: str, template: str, path: str, body: dict[str, Any] | None) -> None:
-    del template
-    resp = client.request(method, path, json=body)
-    assert resp.status_code == 501, resp.text
-    assert resp.json() == {
-        "error": {
-            "code": "not_implemented",
-            "message": "This endpoint is part of the contract but not built yet",
+def test_stub_returns_501() -> None:
+    for method, _, path, body in STUB_ROUTES:
+        resp = client.request(method, path, json=body)
+        assert resp.status_code == 501, resp.text
+        assert resp.json() == {
+            "error": {
+                "code": "not_implemented",
+                "message": "This endpoint is part of the contract but not built yet",
+            }
         }
-    }
 
 
 def test_invalid_body_is_422_not_501() -> None:

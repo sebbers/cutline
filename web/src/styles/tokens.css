@@ -1,0 +1,159 @@
+/*
+ * Cutline design tokens. Every color, space, size, radius and shadow in the app comes
+ * from here; Phase 2 (editor) reuses them. Light is the default; dark follows the OS
+ * unless <html data-theme="light|dark"> forces one.
+ *
+ * Palette: warm paper neutrals, a deep green for actions, and a vermilion "cut" color
+ * kept for cuts and destructive actions.
+ */
+:root {
+  color-scheme: light;
+
+  /* Neutrals */
+  --color-bg: #f6f4ef;
+  --color-surface: #fffdf9;
+  --color-surface-sunken: #efece5;
+  --color-surface-raised: #ffffff;
+  --color-border: #e2ddd2;
+  --color-border-strong: #c9c2b3;
+  --color-text: #1c1b18;
+  --color-text-muted: #66615a;
+  --color-text-subtle: #6b665e;
+  /* Borders of form controls: at least 3:1 against surface-raised (WCAG 1.4.11). */
+  --color-border-input: #8f897f;
+
+  /* Action (primary) */
+  --color-accent: #1d6b57;
+  --color-accent-hover: #175848;
+  --color-accent-soft: #e1efe9;
+  --color-accent-text: #ffffff;
+
+  /* The cut: the editor's mark for removed media, and destructive actions */
+  --color-cut: #c8432b;
+  --color-cut-hover: #ab3722;
+  --color-cut-soft: #f8e4df;
+  /* Text on a --color-cut fill (e.g. the danger button). */
+  --color-cut-text: #ffffff;
+
+  /* Status */
+  --color-success: #1d6b57;
+  --color-warning: #8a5700;
+  --color-warning-soft: #f7ecd6;
+  --color-danger: #b3321d;
+  --color-danger-soft: #f8e4df;
+
+  --color-focus: #2563eb;
+  --color-overlay: rgb(28 27 24 / 0.04);
+
+  /* Type */
+  --font-sans: "Inter var", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: 1.75rem;
+  --text-3xl: 2.25rem;
+  --leading-tight: 1.2;
+  --leading-normal: 1.5;
+  --weight-regular: 400;
+  --weight-medium: 520;
+  --weight-semibold: 620;
+  --tracking-tight: -0.015em;
+
+  /* Space (4 px grid) */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+
+  /* Shape */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+  --border-width: 1px;
+
+  --shadow-sm: 0 1px 2px rgb(28 27 24 / 0.06);
+  --shadow-md: 0 1px 2px rgb(28 27 24 / 0.05), 0 6px 20px rgb(28 27 24 / 0.06);
+
+  /* Layout */
+  --content-width: 52rem;
+  --control-height: 2.5rem;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --duration-fast: 120ms;
+  --duration-normal: 220ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --color-bg: #141412;
+    --color-surface: #1b1b18;
+    --color-surface-sunken: #111110;
+    --color-surface-raised: #23231f;
+    --color-border: #2f2e2a;
+    --color-border-strong: #45433d;
+    --color-text: #ecebe5;
+    --color-text-muted: #a9a59b;
+    --color-text-subtle: #95918a;
+    --color-border-input: #75716a;
+    --color-accent: #4fb596;
+    --color-accent-hover: #6cc6aa;
+    --color-accent-soft: #1b3129;
+    --color-accent-text: #0d1a15;
+    --color-cut: #ef7458;
+    --color-cut-hover: #f58e76;
+    --color-cut-soft: #3a1f18;
+    --color-cut-text: #1a0d0a;
+    --color-success: #4fb596;
+    --color-warning: #e0a63f;
+    --color-warning-soft: #33280f;
+    --color-danger: #ef7458;
+    --color-danger-soft: #3a1f18;
+    --color-focus: #7aa7ff;
+    --color-overlay: rgb(255 255 255 / 0.04);
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow-md: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.35);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-bg: #141412;
+  --color-surface: #1b1b18;
+  --color-surface-sunken: #111110;
+  --color-surface-raised: #23231f;
+  --color-border: #2f2e2a;
+  --color-border-strong: #45433d;
+  --color-text: #ecebe5;
+  --color-text-muted: #a9a59b;
+  --color-text-subtle: #95918a;
+  --color-border-input: #75716a;
+  --color-accent: #4fb596;
+  --color-accent-hover: #6cc6aa;
+  --color-accent-soft: #1b3129;
+  --color-accent-text: #0d1a15;
+  --color-cut: #ef7458;
+  --color-cut-hover: #f58e76;
+  --color-cut-soft: #3a1f18;
+  --color-cut-text: #1a0d0a;
+  --color-success: #4fb596;
+  --color-warning: #e0a63f;
+  --color-warning-soft: #33280f;
+  --color-danger: #ef7458;
+  --color-danger-soft: #3a1f18;
+  --color-focus: #7aa7ff;
+  --color-overlay: rgb(255 255 255 / 0.04);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-md: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.35);
+}

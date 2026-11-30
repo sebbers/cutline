@@ -1,0 +1,37 @@
+{
+  "description": "One word [2000,2500), duration 4000. Cut [0,1): s==0 so L=0, e==n so R=4000. Nothing kept.",
+  "input": {
+    "words": [
+      {
+        "index": 0,
+        "start_ms": 2000,
+        "end_ms": 2500
+      }
+    ],
+    "duration_ms": 4000,
+    "cuts": [
+      {
+        "kind": "words",
+        "start_word": 0,
+        "end_word": 1
+      }
+    ],
+    "padding_ms": 40
+  },
+  "expected": {
+    "kept": [],
+    "total_ms": 0
+  },
+  "source_to_edited": [
+    [
+      2200,
+      0
+    ]
+  ],
+  "edited_to_source": [
+    [
+      0,
+      0
+    ]
+  ]
+}

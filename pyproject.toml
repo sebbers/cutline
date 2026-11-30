@@ -1,0 +1,58 @@
+[project]
+name = "cutline"
+version = "0.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["cutline-core", "cutline-api", "cutline-worker"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.25",
+  "pytest-timeout>=2.3",
+  "httpx>=0.28",
+  "ruff>=0.8",
+  "mypy>=1.13",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["core", "api", "worker"]
+
+[tool.uv.sources]
+cutline-core = { workspace = true }
+cutline-api = { workspace = true }
+cutline-worker = { workspace = true }
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = ["web", "contracts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["cutline_core", "cutline_api", "cutline_worker"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["cutline_core", "cutline_api", "cutline_worker"]
+mypy_path = ["core", "api", "worker"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["faster_whisper.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["core/tests", "api/tests", "worker/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+timeout = 60
+timeout_method = "signal"
+addopts = "-ra --strict-markers --import-mode=importlib"
+markers = ["db: needs the Postgres from docker-compose (fails, never skips, if it is down)"]

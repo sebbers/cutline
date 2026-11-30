@@ -1,0 +1,33 @@
+{
+  "description": "No words, duration 0. Nothing to keep.",
+  "input": {
+    "words": [],
+    "duration_ms": 0,
+    "cuts": [],
+    "padding_ms": 40
+  },
+  "expected": {
+    "kept": [],
+    "total_ms": 0
+  },
+  "source_to_edited": [
+    [
+      0,
+      0
+    ],
+    [
+      10,
+      0
+    ]
+  ],
+  "edited_to_source": [
+    [
+      0,
+      0
+    ],
+    [
+      5,
+      0
+    ]
+  ]
+}

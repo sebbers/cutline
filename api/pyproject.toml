@@ -1,0 +1,22 @@
+[project]
+name = "cutline-api"
+version = "0.0.0"
+description = "Cutline HTTP API"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "cutline-core",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "alembic>=1.14",
+  "sqlalchemy[asyncio]>=2.0.36",
+]
+
+[tool.uv.sources]
+cutline-core = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cutline_api"]

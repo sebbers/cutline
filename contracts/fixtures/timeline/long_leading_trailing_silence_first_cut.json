@@ -1,0 +1,63 @@
+{
+  "description": "Words 0=[10000,10500) 1=[10600,11000), duration 30000. Cut [0,1): L=0, R=mid(10500,10600)=10550. Kept [10550,30000), total 19450.",
+  "input": {
+    "words": [
+      {
+        "index": 0,
+        "start_ms": 10000,
+        "end_ms": 10500
+      },
+      {
+        "index": 1,
+        "start_ms": 10600,
+        "end_ms": 11000
+      }
+    ],
+    "duration_ms": 30000,
+    "cuts": [
+      {
+        "kind": "words",
+        "start_word": 0,
+        "end_word": 1
+      }
+    ],
+    "padding_ms": 40
+  },
+  "expected": {
+    "kept": [
+      [
+        10550,
+        30000
+      ]
+    ],
+    "total_ms": 19450
+  },
+  "source_to_edited": [
+    [
+      0,
+      0
+    ],
+    [
+      10549,
+      0
+    ],
+    [
+      10550,
+      0
+    ],
+    [
+      30000,
+      19450
+    ]
+  ],
+  "edited_to_source": [
+    [
+      0,
+      10550
+    ],
+    [
+      19450,
+      30000
+    ]
+  ]
+}

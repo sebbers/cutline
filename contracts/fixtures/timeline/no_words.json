@@ -1,0 +1,50 @@
+{
+  "description": "No words, duration 3000. Word cut [0,1) clamps to [0,0) and is ignored. Gap 0 is the whole media with no padding on either side; pause [1000,2000) stays. Kept [0,1000) [2000,3000); total 2000.",
+  "input": {
+    "words": [],
+    "duration_ms": 3000,
+    "cuts": [
+      {
+        "kind": "words",
+        "start_word": 0,
+        "end_word": 1
+      },
+      {
+        "kind": "pause",
+        "gap": 0,
+        "start_ms": 1000,
+        "end_ms": 2000
+      }
+    ],
+    "padding_ms": 40
+  },
+  "expected": {
+    "kept": [
+      [
+        0,
+        1000
+      ],
+      [
+        2000,
+        3000
+      ]
+    ],
+    "total_ms": 2000
+  },
+  "source_to_edited": [
+    [
+      1000,
+      1000
+    ],
+    [
+      2000,
+      1000
+    ]
+  ],
+  "edited_to_source": [
+    [
+      1000,
+      2000
+    ]
+  ]
+}

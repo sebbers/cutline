@@ -1,0 +1,202 @@
+# The timeline function
+
+The kept timeline turns an edit (cuts over word indices, plus pause cuts) into the
+source ranges that are played and exported. It is implemented twice, identically:
+
+- Python: `core/cutline_core/timeline.py` (export worker, api)
+- TypeScript: `web/src/timeline/timeline.ts` (preview, transcript view, waveform)
+
+Both are checked against `contracts/fixtures/timeline/*.json` (C3). Nothing else in
+the codebase does timeline math. If this document and the code disagree, the code is
+wrong: fix the document first, then both implementations, then the fixtures.
+
+All values are integer milliseconds. Every intermediate value is a non-negative
+integer, and the only division is the midpoint, which uses **floor division**
+(`//` in Python, `Math.floor(x / 2)` in TypeScript; identical because the operand is
+never negative).
+
+## Input
+
+| field         | type                        | meaning |
+|---------------|-----------------------------|---------|
+| `words`       | list of `{index, start_ms, end_ms}` | the transcript's words in order |
+| `duration_ms` | int                         | media duration |
+| `cuts`        | list of cuts (below)        | the edit |
+| `padding_ms`  | int, optional, default `40` | minimum silence kept next to a kept word by a pause cut |
+
+Cut kinds (the `kind` field is the discriminator):
+
+- **Word cut** `{"kind": "words", "start_word": s, "end_word": e}` removes words
+  `s, s+1, …, e-1` (half-open `[s, e)`).
+- **Pause cut** `{"kind": "pause", "gap": g, "start_ms": a, "end_ms": b}` removes the
+  source span `[a, b)` inside gap `g`.
+
+Let `n = len(words)` and `P = padding_ms`. Gaps are numbered `0..n`. Gap `g` is the
+silence before word `g`:
+
+- its left edge is `gapStart(g) = 0` if `g == 0`, else `words[g-1].end_ms`;
+- its right edge is `gapEnd(g) = duration_ms` if `g == n`, else `words[g].start_ms`.
+
+So gap `0` is the leading silence, gap `n` is the trailing silence, and with no words
+gap `0` is the whole media.
+
+## Validation (reject)
+
+The function raises `TimelineError` (Python) / throws `TimelineError` (TS) with a
+`code` when the input is structurally wrong. These are programming errors upstream,
+not user mistakes.
+
+- `invalid_duration`: `duration_ms` is not an integer, or is `< 0`.
+- `invalid_padding`: `padding_ms` is not an integer, or is `< 0`.
+- `invalid_words`: any of
+  - a field is not an integer;
+  - `words[i].index != i` (indices must be exactly `0..n-1`, in order);
+  - `start_ms < 0`, `end_ms < start_ms`, or `end_ms > duration_ms`;
+  - `words[i].start_ms < words[i-1].end_ms` (words may touch, never overlap).
+- `invalid_cut`: a cut is not an object, its `kind` is not `"words"` or `"pause"`,
+  or one of its numeric fields is not an integer.
+
+"Integer" means a JSON number with no fractional part, at most
+`2^53 - 1` in absolute value (JS safe integer). Booleans and numeric strings are not
+integers. Because `JSON.parse` cannot tell `5.0` from `5`, the Python JSON entry point
+(`timeline_from_json`) also accepts an integral float such as `5.0` and treats it as
+`5`; `5.5` is rejected by both. Validation checks run in this order: duration,
+padding, words, cuts, so the first failing group decides the error code.
+
+Words are validated strictly (rejected, not repaired) because they come from our own
+worker: whatever writes `words` rows must already have clamped them to the media and
+removed overlaps.
+
+## Normalization (clamp or ignore, never reject)
+
+Cuts that are well-formed but out of range are clamped, and cuts that end up empty
+are ignored. This lets the UI and agents send sloppy-but-meaningful edits.
+
+- Word cut: `s = clamp(start_word, 0, n)`, `e = clamp(end_word, 0, n)`. If `s >= e`
+  the cut is ignored (this covers empty and reversed spans).
+- Pause cut: if `gap < 0` or `gap > n` the cut is ignored. Otherwise its span is
+  clamped to the gap's **padded interior** `[lo, hi)`:
+  - `lo = gapStart(g) + (g == 0 ? 0 : P)`
+  - `hi = gapEnd(g) - (g == n ? 0 : P)`
+
+  (the media start and end are not words, so they get no padding), then
+  `a' = max(a, lo)`, `b' = min(b, hi)`. If `a' >= b'` the cut is ignored. In
+  particular a pause cut in a gap shorter than `2P` between two words always
+  disappears.
+
+The padding is applied against both words of the gap whether or not they are
+themselves cut; when a neighbour is cut, the word cut's own removed span covers that
+side anyway, and the result is the union.
+
+Word cuts are then sorted by `s` and merged: two spans merge when they overlap **or
+touch** (`next.s <= current.e`). Duplicates collapse.
+
+## Removed spans
+
+Each merged word span `[s, e)` removes the source span `[L, R)`:
+
+- `L = 0` if `s == 0` (cutting the first word also cuts the leading silence);
+  otherwise `L = mid(words[s-1].end_ms, words[s].start_ms)`.
+- `R = duration_ms` if `e == n` (cutting the last word also cuts the trailing
+  silence); otherwise `R = mid(words[e-1].end_ms, words[e].start_ms)`.
+
+where `mid(A, B) = A + (B - A) // 2`.
+
+The midpoint is the boundary between a kept word and a cut word. When the gap is at
+least `2P`, the midpoint is already at least `P` from the kept word's edge, so the
+padding rule holds by construction; when the gap is smaller than `2P` the midpoint is
+used as is. **Consequence: `padding_ms` never moves a word-cut boundary. It only
+limits pause cuts.** A gap of zero gives a boundary exactly at the shared edge, so a
+word is never clipped.
+
+Each surviving pause cut removes `[a', b')`.
+
+All removed spans (word and pause) are sorted by start and merged when they overlap
+or touch (`next.start <= current.end`).
+
+## Kept ranges
+
+The kept ranges are the complement of the merged removed spans within
+`[0, duration_ms)`, with empty ranges dropped. They are therefore sorted,
+non-overlapping and never touch (two touching kept ranges cannot occur because
+touching removed spans were merged, and an empty removed span is never produced).
+
+`total_ms` is the sum of `srcEnd - srcStart` over the kept ranges.
+
+Each kept range `k` also has an edited offset `off_k`: the sum of the lengths of the
+ranges before it. Kept range `k` occupies edited time `[off_k, off_k + len_k)`.
+
+## Mapping
+
+Both mapping functions take an integer and reject non-integers with
+`invalid_time`.
+
+`sourceToEdited(t)` / `source_to_edited(t)`:
+
+1. `t = max(t, 0)`.
+2. If `t` lies in kept range `k` (`srcStart_k <= t < srcEnd_k`), return
+   `off_k + (t - srcStart_k)`.
+3. Otherwise `t` is inside a cut, or exactly at the end of a kept range, or at/after
+   the media end. **Snap forward**: return `off_k` of the first kept range with
+   `srcStart_k > t`; if there is none, return `total_ms`.
+
+The result is monotone non-decreasing in `t` and continuous at range ends (the end of
+a kept range maps to the start of the next one in edited time).
+
+`editedToSource(x)` / `edited_to_source(x)`:
+
+1. `x = clamp(x, 0, total_ms)`.
+2. If there are no kept ranges, return `0`.
+3. If `x == total_ms`, return the `srcEnd` of the last kept range.
+4. Otherwise find the kept range `k` with `off_k <= x < off_k + len_k` and return
+   `srcStart_k + (x - off_k)`. An edited time exactly at a range boundary maps to
+   the **start of the later range**, never the end of the earlier one.
+
+Round trips:
+
+- for every `t` inside a kept range, `editedToSource(sourceToEdited(t)) == t`;
+- for every `x` in `[0, total_ms]`, `sourceToEdited(editedToSource(x)) == x`.
+
+## Output
+
+```json
+{"kept": [[srcStart, srcEnd], ...], "total_ms": 1234}
+```
+
+Python returns a frozen `Timeline` dataclass (`kept`, `total_ms`, `offsets`,
+`source_to_edited()`, `edited_to_source()`); TypeScript returns an object with the
+same fields (`kept`, `total_ms`, `offsets`, `sourceToEdited()`, `editedToSource()`).
+
+## Decisions, in one place
+
+- **Rounding:** floor division, only in `mid`, only on non-negative operands.
+- **Out-of-range indices:** clamped (word cuts) or ignored (pause cuts in a gap that
+  does not exist). Never rejected. Empty and reversed spans are ignored.
+- **Media start and end:** they are not words, so they get no padding. Cutting the
+  first word removes everything from `0`; cutting the last word removes everything to
+  `duration_ms`. A pause cut in gap `0` or gap `n` may reach the media edge.
+- **Word-cut boundary:** the floor midpoint of the gap between the kept word and the
+  cut word. With a gap of at least `2P` that is at least `P` from the kept word; below
+  `2P` the midpoint is used as is; with a zero gap it is the shared edge.
+- **Snapping:** a source time inside a cut maps to the start of the next kept range
+  (or `total_ms` if none). An edited time on a boundary maps to the later range.
+
+## Fixture format
+
+`contracts/fixtures/timeline/<name>.json`:
+
+```json
+{
+  "description": "what it covers, with the hand calculation",
+  "input": {"words": [...], "duration_ms": 5000, "cuts": [...], "padding_ms": 40},
+  "expected": {"kept": [[0, 5000]], "total_ms": 5000},
+  "source_to_edited": [[t, expected], ...],
+  "edited_to_source": [[x, expected], ...]
+}
+```
+
+`padding_ms` may be omitted to test the default. For a rejected input, `expected` is
+`{"error": "<code>"}` and the mapping lists are absent. Every expected value in the
+fixtures was computed by hand from this document, not produced by either
+implementation. Both test suites also check the round-trip properties above on every
+non-error fixture.

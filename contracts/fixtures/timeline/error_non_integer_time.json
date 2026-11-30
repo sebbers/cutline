@@ -1,0 +1,17 @@
+{
+  "description": "Times must be integers.",
+  "input": {
+    "words": [
+      {
+        "index": 0,
+        "start_ms": 0.5,
+        "end_ms": 10
+      }
+    ],
+    "duration_ms": 100,
+    "cuts": []
+  },
+  "expected": {
+    "error": "invalid_words"
+  }
+}

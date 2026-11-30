@@ -1,0 +1,92 @@
+{
+  "description": "Words W5: 0=[1000,1400) 1=[1500,1900) 2=[2300,2600) 3=[2650,3000) 4=[3000,3500), duration 5000. Gaps: g0=[0,1000) g1=[1400,1500) 100ms g2=[1900,2300) 400ms g3=[2600,2650) 50ms g4=[3000,3000) 0ms g5=[3500,5000). No cuts: everything kept. Negative and past-end times clamp.",
+  "input": {
+    "words": [
+      {
+        "index": 0,
+        "start_ms": 1000,
+        "end_ms": 1400
+      },
+      {
+        "index": 1,
+        "start_ms": 1500,
+        "end_ms": 1900
+      },
+      {
+        "index": 2,
+        "start_ms": 2300,
+        "end_ms": 2600
+      },
+      {
+        "index": 3,
+        "start_ms": 2650,
+        "end_ms": 3000
+      },
+      {
+        "index": 4,
+        "start_ms": 3000,
+        "end_ms": 3500
+      }
+    ],
+    "duration_ms": 5000,
+    "cuts": [],
+    "padding_ms": 40
+  },
+  "expected": {
+    "kept": [
+      [
+        0,
+        5000
+      ]
+    ],
+    "total_ms": 5000
+  },
+  "source_to_edited": [
+    [
+      -10,
+      0
+    ],
+    [
+      0,
+      0
+    ],
+    [
+      2500,
+      2500
+    ],
+    [
+      4999,
+      4999
+    ],
+    [
+      5000,
+      5000
+    ],
+    [
+      7000,
+      5000
+    ]
+  ],
+  "edited_to_source": [
+    [
+      -5,
+      0
+    ],
+    [
+      0,
+      0
+    ],
+    [
+      2500,
+      2500
+    ],
+    [
+      5000,
+      5000
+    ],
+    [
+      6000,
+      5000
+    ]
+  ]
+}

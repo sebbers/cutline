@@ -1,0 +1,12 @@
+{
+  "description": "padding_ms must be >= 0.",
+  "input": {
+    "words": [],
+    "duration_ms": 100,
+    "cuts": [],
+    "padding_ms": -1
+  },
+  "expected": {
+    "error": "invalid_padding"
+  }
+}

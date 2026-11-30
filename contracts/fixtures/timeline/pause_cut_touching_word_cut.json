@@ -1,0 +1,72 @@
+{
+  "description": "Words W5: 0=[1000,1400) 1=[1500,1900) 2=[2300,2600) 3=[2650,3000) 4=[3000,3500), duration 5000. Gaps: g0=[0,1000) g1=[1400,1500) 100ms g2=[1900,2300) 400ms g3=[2600,2650) 50ms g4=[3000,3000) 0ms g5=[3500,5000). Word cut [2,3) removes [2100,2625). Pause g2 [1940,2100) touches it at 2100; touching removed spans merge to [1940,2625), so no empty kept range appears at 2100. Kept [0,1940) [2625,5000); total 1940+2375=4315.",
+  "input": {
+    "words": [
+      {
+        "index": 0,
+        "start_ms": 1000,
+        "end_ms": 1400
+      },
+      {
+        "index": 1,
+        "start_ms": 1500,
+        "end_ms": 1900
+      },
+      {
+        "index": 2,
+        "start_ms": 2300,
+        "end_ms": 2600
+      },
+      {
+        "index": 3,
+        "start_ms": 2650,
+        "end_ms": 3000
+      },
+      {
+        "index": 4,
+        "start_ms": 3000,
+        "end_ms": 3500
+      }
+    ],
+    "duration_ms": 5000,
+    "cuts": [
+      {
+        "kind": "pause",
+        "gap": 2,
+        "start_ms": 1940,
+        "end_ms": 2100
+      },
+      {
+        "kind": "words",
+        "start_word": 2,
+        "end_word": 3
+      }
+    ],
+    "padding_ms": 40
+  },
+  "expected": {
+    "kept": [
+      [
+        0,
+        1940
+      ],
+      [
+        2625,
+        5000
+      ]
+    ],
+    "total_ms": 4315
+  },
+  "source_to_edited": [
+    [
+      2100,
+      1940
+    ]
+  ],
+  "edited_to_source": [
+    [
+      1940,
+      2625
+    ]
+  ]
+}

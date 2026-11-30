@@ -1,0 +1,73 @@
+{
+  "description": "One word [2000,2500), duration 4000. Pause g0 [0,2000): lo=0 (media start, no pad), hi=2000-40=1960 -> [0,1960). Pause g1 [2500,4000): lo=2500+40=2540, hi=4000 (media end, no pad) -> [2540,4000). Kept [1960,2540), total 580.",
+  "input": {
+    "words": [
+      {
+        "index": 0,
+        "start_ms": 2000,
+        "end_ms": 2500
+      }
+    ],
+    "duration_ms": 4000,
+    "cuts": [
+      {
+        "kind": "pause",
+        "gap": 0,
+        "start_ms": 0,
+        "end_ms": 2000
+      },
+      {
+        "kind": "pause",
+        "gap": 1,
+        "start_ms": 2500,
+        "end_ms": 4000
+      }
+    ],
+    "padding_ms": 40
+  },
+  "expected": {
+    "kept": [
+      [
+        1960,
+        2540
+      ]
+    ],
+    "total_ms": 580
+  },
+  "source_to_edited": [
+    [
+      0,
+      0
+    ],
+    [
+      1960,
+      0
+    ],
+    [
+      2000,
+      40
+    ],
+    [
+      2539,
+      579
+    ],
+    [
+      2540,
+      580
+    ]
+  ],
+  "edited_to_source": [
+    [
+      0,
+      1960
+    ],
+    [
+      40,
+      2000
+    ],
+    [
+      580,
+      2540
+    ]
+  ]
+}

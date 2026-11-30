@@ -1,0 +1,11 @@
+{
+  "description": "duration_ms must be >= 0.",
+  "input": {
+    "words": [],
+    "duration_ms": -1,
+    "cuts": []
+  },
+  "expected": {
+    "error": "invalid_duration"
+  }
+}

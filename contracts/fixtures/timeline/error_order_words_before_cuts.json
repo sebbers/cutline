@@ -1,0 +1,9 @@
+{
+  "description": "Validation order is duration, padding, words, cuts: bad words and a non-list cuts value report invalid_words.",
+  "input": {
+    "words": [{"index": 0, "start_ms": 50, "end_ms": 10}],
+    "duration_ms": 100,
+    "cuts": "not a list"
+  },
+  "expected": {"error": "invalid_words"}
+}

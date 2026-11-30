@@ -83,7 +83,8 @@ function audioContextCtor(): AudioContextCtor | null {
 
 /** Debug hooks for the dev harness: see the graph it builds (e.g. to tap each deck). */
 export interface GraphHooks {
-  onDeckSource?: (context: AudioContext, source: AudioNode, deck: number) => void;
+  /** Each deck's element source (before its gain) and its gain node (after). */
+  onDeckSource?: (context: AudioContext, source: AudioNode, gain: AudioNode, deck: number) => void;
 }
 
 export function createBrowserAudioGraph(hooks: GraphHooks = {}): AudioGraph | null {
@@ -129,7 +130,7 @@ export function createBrowserAudioGraph(hooks: GraphHooks = {}): AudioGraph | nu
       gain.gain.value = 0;
       source.connect(gain);
       gain.connect(master);
-      hooks.onDeckSource?.(context, source, decks);
+      hooks.onDeckSource?.(context, source, gain, decks);
       decks += 1;
       return gain.gain;
     },

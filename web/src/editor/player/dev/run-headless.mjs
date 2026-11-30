@@ -6,7 +6,8 @@
  *   CHROME_PATH=/path/to/chrome-headless-shell \
  *   node web/src/editor/player/dev/run-headless.mjs [harness URL] [preset] [signal] [rate]
  *
- * playwright-core is not a dependency of the app; point PLAYWRIGHT_CORE at any install.
+ * playwright-core is not a dependency of the app; point PLAYWRIGHT_CORE at an existing install
+ * (don't add it to the app). Prints every join and any CUT AUDIO HEARD (gain > 0.01).
  */
 const { chromium } = await import(process.env.PLAYWRIGHT_CORE ?? "playwright-core");
 const base = process.argv[2] || "http://127.0.0.1:5199/src/editor/player/dev/harness.html";
@@ -30,12 +31,12 @@ try {
   const result = await page.evaluate(() => window.__playerHarness);
   const f = (x) => (x === null || x === undefined ? "   —  " : x.toFixed(2).padStart(6));
   console.log(`${result.userAgent}\nsample rate ${result.sampleRate}, output latency ${f(result.outputLatencyMs)} ms, preset "${preset}", signal ${signal}, rate ${rate}`);
-  console.log(" #  kind               ranges   end→start        elemOut elemIn  audOut  audIn   gap   predicted");
-  for (const { index, event: e, audibleOutMs, audibleInMs } of result.rows) {
+  console.log(" #  kind               ranges   end→start        elemOut elemIn  grOut   grIn    gap   predicted cutHeard");
+  for (const { index, event: e, audibleOutMs, audibleInMs, leakMs } of result.rows) {
     const kind = `${e.kind}${e.reason ? ` (${e.reason})` : ""}`.padEnd(18);
     const ranges = `${e.fromRange}→${e.toRange}`.padEnd(7);
     const join = `${e.plannedEndMs}→${e.plannedStartMs}`.padEnd(14);
-    console.log(`${String(index).padStart(2)}  ${kind} ${ranges} ${join} ${f(e.outErrorMs)} ${f(e.inErrorMs)} ${f(audibleOutMs)} ${f(audibleInMs)} ${f(e.gapMs)} ${f(e.predictedErrorMs)}`);
+    console.log(`${String(index).padStart(2)}  ${kind} ${ranges} ${join} ${f(e.outErrorMs)} ${f(e.inErrorMs)} ${f(audibleOutMs)} ${f(audibleInMs)} ${f(e.gapMs)} ${f(e.predictedErrorMs)} ${f(leakMs)}`);
   }
   const xf = result.rows.filter((r) => r.event.kind === "crossfade");
   const abs = (xs) => xs.filter((x) => x !== null && x !== undefined).map(Math.abs);
@@ -43,8 +44,10 @@ try {
   const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
   const elem = abs(xf.flatMap((r) => [r.event.outErrorMs, r.event.inErrorMs]));
   const aud = abs(xf.flatMap((r) => [r.audibleOutMs, r.audibleInMs]));
+  const leaked = result.leaks.reduce((sum, l) => sum + (l.samples / (result.sampleRate ?? 48000)) * 1000, 0);
+  console.log(`CUT AUDIO HEARD: ${result.leaks.length} runs, ${leaked.toFixed(2)} ms in all`);
   console.log(
-    `crossfades ${xf.length}, jumps ${result.rows.filter((r) => r.event.kind === "jump").length}; |error| element clocks mean ${f(mean(elem))} max ${f(max(elem))} ms; audible mean ${f(mean(aud))} max ${f(max(aud))} ms`,
+    `crossfades ${xf.length}, jumps ${result.rows.filter((r) => r.event.kind === "jump").length}; |error| element clocks mean ${f(mean(elem))} max ${f(max(elem))} ms; at the graph mean ${f(mean(aud))} max ${f(max(aud))} ms`,
   );
 } finally {
   await browser.close();

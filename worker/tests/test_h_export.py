@@ -17,6 +17,7 @@ queue.publish_event is replaced by a recorder; set_progress and assert_held are 
 from __future__ import annotations
 
 import asyncio
+import bisect
 import itertools
 import json
 import random
@@ -26,7 +27,7 @@ import tempfile
 import uuid
 import wave
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -270,15 +271,23 @@ def cut_json(c: Cut) -> dict[str, Any]:
 
 
 async def make_world(
-    pool: asyncpg.Pool, data: bytes, *, mime: str, has_video: bool, words: list[W] | None = None
+    pool: asyncpg.Pool,
+    data: bytes,
+    *,
+    mime: str,
+    has_video: bool,
+    words: list[W] | None = None,
+    lead_ms: int = 0,
 ) -> World:
+    """A ready media row with a transcript. `lead_ms`: the audio starts that late in the
+    container, and the media's duration is on the container clock (lead + audio)."""
     storage = InMemoryStorage()
     key = f"media/{uuid.uuid4()}"
     await storage.put_bytes(key, data, content_type=mime)
     with tempfile.TemporaryDirectory(prefix="cutline-h-test-") as tmp:
         src = Path(tmp) / "src"
         src.write_bytes(data)
-        duration_ms = await measure_audio_ms(src, cap_ms=10 * 60_000)  # what probe stores
+        duration_ms = lead_ms + await measure_audio_ms(src, cap_ms=10 * 60_000)  # what probe stores
     words = words if words is not None else make_words(duration_ms)
     user_id = await pool.fetchval(
         "INSERT INTO users (email) VALUES ($1) RETURNING id", f"h-{uuid.uuid4().hex}@example.com"
@@ -441,12 +450,15 @@ class LeakReport:
     failures: list[str] = field(default_factory=list)
 
 
-def check_no_cut_audio(audio: npt.NDArray[np.float32], tl: Timeline) -> LeakReport:
+def check_no_cut_audio(audio: npt.NDArray[np.float32], tl: Timeline, *, offset_ms: int = 0) -> LeakReport:
     """Every window of the export must sound like the source it maps to, and nothing else.
 
     A window inside one source block, away from joins and block edges, must hear exactly
     that block (so the audio is aligned to within ~STEP_MS). Any other window must hear
     one of the blocks its kept source touches: a block from a cut range is a leak.
+
+    With `offset_ms`, the tone starts that late on the container clock; before it the
+    source is silent (block None), and a window there must hear nothing.
     """
     total = tl.total_ms
     joins = list(tl.offsets[1:])
@@ -454,11 +466,14 @@ def check_no_cut_audio(audio: npt.NDArray[np.float32], tl: Timeline) -> LeakRepo
     heard = detect_blocks(audio, starts)
     rep = LeakReport()
     for a, got in zip(starts, heard, strict=True):
-        srcs = [tl.edited_to_source(x) for x in range(a, a + WIN_MS)]
-        blocks = {s // BLOCK_MS % N_FREQS for s in srcs}
+        srcs = [tl.edited_to_source(x) - offset_ms for x in range(a, a + WIN_MS)]
+        blocks: set[int | None] = {s // BLOCK_MS % N_FREQS if s >= 0 else None for s in srcs}
         near_join = any(a - FADE_MS - 1 < j < a + WIN_MS + FADE_MS + 1 for j in joins)
-        one_block = len({s // BLOCK_MS for s in srcs}) == 1
-        margin = min(s % BLOCK_MS for s in srcs) >= 2 and max(s % BLOCK_MS for s in srcs) <= BLOCK_MS - 3
+        one_block = len({s // BLOCK_MS if s >= 0 else None for s in srcs}) == 1
+        if srcs[0] < 0:  # silence: keep clear of the tone's start
+            margin = max(srcs) <= -3
+        else:
+            margin = min(s % BLOCK_MS for s in srcs) >= 2 and max(s % BLOCK_MS for s in srcs) <= BLOCK_MS - 3
         contiguous = all(q - p == 1 for p, q in itertools.pairwise(srcs))
         if contiguous and not near_join and one_block and margin:
             rep.strict += 1
@@ -490,7 +505,9 @@ def check_matches_source(
         src0 = (s + edge) * SR // 1000
         want = source[src0 : src0 + (b - a)]
         got = audio[a:b]
-        rel = float(np.sqrt(np.mean((got - want) ** 2)) / max(np.sqrt(np.mean(want**2)), 1e-9))
+        level = float(np.sqrt(np.mean(want**2)))
+        err = float(np.sqrt(np.mean((got - want) ** 2)))
+        rel = err / level if level > 0.01 else err / 0.01  # silence: any sound is an error
         if rel > MAX_RESIDUAL:
             problems.append(f"kept range [{s}, {e}) at edited {off} ms: residual {rel:.3f}")
     return problems
@@ -500,30 +517,53 @@ def check_matches_source(
 MAX_RESIDUAL = 0.05
 
 
-def check_frames(frames: npt.NDArray[np.uint8], tl: Timeline) -> list[str]:
-    """Every frame comes from a kept range; the first frame after each join from the new range."""
-    problems: list[str] = []
+def check_frames(
+    frames: npt.NDArray[np.uint8], tl: Timeline, frame_times: Sequence[int] | None = None
+) -> list[str]:
+    """Every frame comes from a kept range, shows what the source shows, and joins are clean.
+
+    `frame_times[n]` is source frame n's time (default n * FRAME_MS: constant rate).
+    At output slot i the source shows frame m, the last with a time <= the slot's source
+    time. Where m's time is in a kept range and the slot is clear of that range's edges,
+    the export shows m (or a neighbour). The first slot one frame past each join shows a
+    frame of the new range (when the source has one there).
+    """
     nums = [frame_number(f) for f in frames]
+    times = list(frame_times) if frame_times is not None else [n * FRAME_MS for n in range(max(nums) + 2)]
+    problems: list[str] = []
     expected_frames = -(-tl.total_ms // FRAME_MS)
     if abs(len(nums) - expected_frames) > 1:
         problems.append(f"{len(nums)} frames, expected about {expected_frames}")
+
+    def kept_range(t: int) -> int | None:
+        return next((k for k, (s, e) in enumerate(tl.kept) if s <= t < e), None)
+
     for i, n in enumerate(nums):
-        t = n * FRAME_MS
-        if not any(s <= t < e for s, e in tl.kept):
+        t = times[n]
+        if kept_range(t) is None:
             problems.append(f"frame {i} is source frame {n} ({t} ms), which was cut")
         x = i * FRAME_MS
-        if x < tl.total_ms:
-            src = tl.edited_to_source(x)
-            k = next(j for j, (s, e) in enumerate(tl.kept) if s <= src < e)
-            s, e = tl.kept[k]
-            if src - s >= 1.5 * FRAME_MS and e - src >= 1.5 * FRAME_MS and abs(t - src) > FRAME_MS:
-                problems.append(f"frame {i} shows {t} ms, expected about {src} ms")
+        if x >= tl.total_ms:
+            continue
+        src = tl.edited_to_source(x)
+        m = bisect.bisect_right(times, src) - 1
+        k = kept_range(src)
+        assert k is not None
+        s, e = tl.kept[k]
+        if (
+            m >= 0
+            and s <= times[m]
+            and src - s >= 1.5 * FRAME_MS
+            and e - src >= 1.5 * FRAME_MS
+            and abs(n - m) > 1
+        ):
+            problems.append(f"frame {i} shows source frame {n}, expected {m}")
     for k in range(1, len(tl.kept)):
         s, e = tl.kept[k]
-        if e - s < 3 * FRAME_MS:
+        if e - s < 3 * FRAME_MS or not any(s <= t < s + FRAME_MS for t in times):
             continue
         slot = -(-(tl.offsets[k] + FRAME_MS) // FRAME_MS)
-        if slot < len(nums) and not s <= nums[slot] * FRAME_MS < e:
+        if slot < len(nums) and not s <= times[nums[slot]] < e:
             problems.append(f"after join {k}, frame {slot} is source frame {nums[slot]}, not in [{s}, {e})")
     return problems
 
@@ -1024,3 +1064,383 @@ async def test_on_dead_hook_leaves_a_ready_export(tone: World, rec: Recorder) ->
     async with tone.pool.acquire() as conn, conn.transaction():
         await on_dead(conn, job)
     assert (await tone.row(export_id)).state == "ready"
+
+
+# --- Review fixtures: offset audio, short video, VFR, anamorphic, HDR -----------------------
+
+LEAD_MS = 278
+
+
+def _ffmpeg(*args: str) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, timeout=120)
+
+
+def _numbered_video(seconds: float) -> list[str]:
+    return [
+        "-f",
+        "lavfi",
+        "-i",
+        f"nullsrc=s={VIDEO_W}x{VIDEO_H}:r={FPS}:d={seconds},geq=lum='{_GEQ}':cb=128:cr=128",
+    ]
+
+
+_X264 = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-g", str(FPS), "-pix_fmt", "yuv420p"]
+
+
+@pytest.fixture(scope="module")
+def review_sources(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes]:
+    d = tmp_path_factory.mktemp("h-review")
+    for name, ms in (("tone11", 11_000), ("tone3", 3_000), ("tone7", 7_000), ("tone2", 2_000)):
+        write_wav(d / f"{name}.wav", stepped_tone(ms))
+    # Audio starting 278 ms after the container (and the video) starts.
+    _ffmpeg(
+        *_numbered_video(12),
+        "-itsoffset",
+        str(LEAD_MS / 1000),
+        "-i",
+        str(d / "tone11.wav"),
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        *_X264,
+        "-c:a",
+        "pcm_s16le",
+        str(d / "offset.mov"),
+    )
+    # 2.5 s of video, 3.0 s of audio.
+    _ffmpeg(
+        *_numbered_video(2.5), "-i", str(d / "tone3.wav"), *_X264, "-c:a", "pcm_s16le", str(d / "short.mov")
+    )
+    # Variable frame rate: frames 0-24 every 40 ms, then a 1 s gap (frame 25 at 2.0 s).
+    _ffmpeg(
+        *_numbered_video(6),
+        "-i",
+        str(d / "tone7.wav"),
+        "-vf",
+        "setpts='PTS+gte(N,25)/TB'",
+        "-fps_mode",
+        "passthrough",
+        *_X264,
+        "-c:a",
+        "pcm_s16le",
+        str(d / "vfr.mov"),
+    )
+    # Anamorphic 1440x1080 with 4:3 pixels: a stored ellipse that displays as a circle.
+    _ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=1440x1080:d=0.04,geq=lum='if(lt(pow((X-720)*4/3,2)+pow(Y-540,2),90000),235,16)'"
+        ":cb=128:cr=128",
+        "-frames:v",
+        "1",
+        str(d / "circle.png"),
+    )
+    _ffmpeg(
+        "-loop",
+        "1",
+        "-framerate",
+        str(FPS),
+        "-t",
+        "1.2",
+        "-i",
+        str(d / "circle.png"),
+        "-i",
+        str(d / "tone2.wav"),
+        "-vf",
+        "setsar=4/3",
+        *_X264,
+        "-c:a",
+        "pcm_s16le",
+        "-shortest",
+        str(d / "anamorphic.mov"),
+    )
+    # 10-bit HLG (BT.2020), as phones record.
+    _ffmpeg(
+        *_numbered_video(2),
+        "-i",
+        str(d / "tone2.wav"),
+        "-pix_fmt",
+        "yuv420p10le",
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-x265-params",
+        "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "arib-std-b67",
+        "-colorspace",
+        "bt2020nc",
+        "-tag:v",
+        "hvc1",
+        "-c:a",
+        "pcm_s16le",
+        str(d / "hlg.mov"),
+    )
+    names = ("offset", "short", "vfr", "anamorphic", "hlg")
+    return {n: (d / f"{n}.mov").read_bytes() for n in names}
+
+
+async def _review_world(pool: asyncpg.Pool, data: bytes, *, lead_ms: int = 0, pitch_ms: int = 400) -> World:
+    with tempfile.TemporaryDirectory(prefix="cutline-h-test-") as tmp:
+        src = Path(tmp) / "src"
+        src.write_bytes(data)
+        duration = lead_ms + await measure_audio_ms(src, cap_ms=60_000)
+    words = make_words(duration, pitch_ms=pitch_ms, lead_ms=max(80, lead_ms + 60))
+    return await make_world(pool, data, mime="video/quicktime", has_video=True, words=words, lead_ms=lead_ms)
+
+
+def _probe_streams(path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    info = ffprobe(path)
+    v = next(s for s in info["streams"] if s["codec_type"] == "video")
+    a = next(s for s in info["streams"] if s["codec_type"] == "audio")
+    return info["format"], v, a
+
+
+@pytest.mark.parametrize(("fmt", "seed"), [("m4a", 0), ("mp4", 1), ("m4a", 2)])
+async def test_audio_starting_after_the_container_leaks_nothing(
+    pool: asyncpg.Pool, review_sources: dict[str, bytes], rec: Recorder, tmp_path: Path, fmt: str, seed: int
+) -> None:
+    """The transcript and timeline are on the container clock; the audio starts 278 ms in."""
+    w = await _review_world(pool, review_sources["offset"], lead_ms=LEAD_MS)
+    try:
+        cuts = random_cuts(random.Random(300 + seed), w.words, w.duration_ms)
+        # keep the silent lead-in and a join right after the tone starts
+        cuts = [c for c in cuts if not (isinstance(c, WordCut) and c.start_word == 0)]
+        cuts.append(PauseCut(0, LEAD_MS - 100, LEAD_MS + 37))
+        tl = w.timeline(cuts)
+        row = await run_export(w, await w.export(cuts, fmt))
+        path = media_file(w, row, tmp_path)
+        audio = decode_audio(path)
+        check_audio_length(path, audio, tl.total_ms)
+        expected = np.concatenate([np.zeros(LEAD_MS * SR // 1000, np.float32), stepped_tone(11_000)])
+        assert check_matches_source(audio, expected, tl) == []
+        rep = check_no_cut_audio(audio, tl, offset_ms=LEAD_MS)
+        assert rep.failures == [] and rep.strict > 1000
+    finally:
+        await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)
+
+
+async def test_audio_offset_beyond_the_sanity_bound_fails_permanently(
+    tone: World, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = export_mod.parse_source
+    monkeypatch.setattr(export_mod, "parse_source", lambda data: replace(real(data), audio_offset_s=10.5))
+    export_id = await tone.export([], "m4a")
+    with pytest.raises(PermanentJobError):
+        await export_handler(await tone.job(export_id))
+    assert (await tone.row(export_id)).error == export_mod.AUDIO_OFFSET_MESSAGE
+
+
+async def test_video_shorter_than_audio_keeps_the_tail(
+    pool: asyncpg.Pool, review_sources: dict[str, bytes], rec: Recorder, tmp_path: Path
+) -> None:
+    w = await _review_world(pool, review_sources["short"])
+    try:
+        cuts: list[Cut] = [WordCut(2, 4)]  # the tail past 2.5 s (where the video ends) is kept
+        tl = w.timeline(cuts)
+        assert tl.kept[-1][1] == w.duration_ms >= 2950
+        row = await run_export(w, await w.export(cuts, "mp4"))
+        path = media_file(w, row, tmp_path)
+        fmt, v, _ = _probe_streams(path)
+        assert abs(float(v["duration"]) * 1000 - tl.total_ms) <= FRAME_MS
+        assert abs(float(fmt["duration"]) * 1000 - tl.total_ms) <= FRAME_MS
+        check_audio_length(path, decode_audio(path), tl.total_ms)
+        nums = [frame_number(f) for f in decode_frames(path, VIDEO_W, VIDEO_H)]
+        assert all(any(s <= n * FRAME_MS < e for s, e in tl.kept) for n in nums)
+        assert nums[-1] == 62  # the last source frame, held to the end
+    finally:
+        await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)
+
+
+def _vfr_times(n_frames: int) -> list[int]:
+    return [n * FRAME_MS + (1000 if n >= 25 else 0) for n in range(n_frames)]
+
+
+@pytest.mark.parametrize("seed", range(2))
+async def test_variable_frame_rate_source(
+    pool: asyncpg.Pool, review_sources: dict[str, bytes], rec: Recorder, tmp_path: Path, seed: int
+) -> None:
+    """Frames 0-24 every 40 ms, then nothing for a second: output 25 fps from 0, frames from kept ranges."""
+    w = await _review_world(pool, review_sources["vfr"])
+    try:
+        cuts = random_cuts(random.Random(400 + seed), w.words, w.duration_ms)
+        cuts.append(WordCut(0, 1))  # the first kept range starts after the first frame
+        tl = w.timeline(cuts)
+        row = await run_export(w, await w.export(cuts, "mp4"))
+        path = media_file(w, row, tmp_path)
+        _, v, _ = _probe_streams(path)
+        assert v["r_frame_rate"] == "25/1" and float(v.get("start_time", 0)) == 0
+        assert abs(float(v["duration"]) * 1000 - tl.total_ms) <= FRAME_MS
+        check_audio_length(path, decode_audio(path), tl.total_ms)
+        assert check_frames(decode_frames(path, VIDEO_W, VIDEO_H), tl, _vfr_times(150)) == []
+    finally:
+        await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)
+
+
+async def test_first_range_between_frames_still_starts_at_zero(
+    video: World, rec: Recorder, tmp_path: Path
+) -> None:
+    cuts: list[Cut] = [PauseCut(0, 0, 10), WordCut(4, 6)]  # kept starts at 10 ms; frame 1 is at 40 ms
+    tl = video.timeline(cuts)
+    assert tl.kept[0][0] == 10
+    row = await run_export(video, await video.export(cuts, "mp4"))
+    path = media_file(video, row, tmp_path)
+    _, v, _ = _probe_streams(path)
+    assert float(v.get("start_time", 0)) == 0
+    assert abs(float(v["duration"]) * 1000 - tl.total_ms) <= FRAME_MS
+    frames = decode_frames(path, VIDEO_W, VIDEO_H)
+    assert frame_number(frames[0]) == 1  # not frame 0, which was cut
+    assert check_frames(frames, tl) == []
+
+
+def test_output_fps_rule() -> None:
+    assert export_mod.output_fps("25/1", "15/1") == 25  # VFR: the low average doesn't win
+    assert export_mod.output_fps("90000/1", "30000/1001") == Fraction(30000, 1001)
+    assert export_mod.output_fps("15/1", "15/1") == 24  # floored
+    assert export_mod.output_fps("120/1", "120/1") == 60  # capped
+    assert export_mod.output_fps("0/0", "0/0") == 30
+
+
+@pytest.mark.parametrize(
+    ("aspect", "size"), [("source", (1920, 1080)), ("16:9", (1920, 1080)), ("9:16", (606, 1076))]
+)
+async def test_anamorphic_source_is_cropped_in_display_pixels(
+    pool: asyncpg.Pool,
+    review_sources: dict[str, bytes],
+    rec: Recorder,
+    tmp_path: Path,
+    aspect: str,
+    size: tuple[int, int],
+) -> None:
+    """1440x1080 with 4:3 pixels displays as 1920x1080; its ellipse displays as a circle."""
+    w = await _review_world(pool, review_sources["anamorphic"], pitch_ms=300)
+    try:
+        row = await run_export(w, await w.export([WordCut(1, 2)], "mp4", aspect=aspect))
+        assert (row.width, row.height) == size
+        frame = decode_frames(media_file(w, row, tmp_path), *size)[5]
+        ys, xs = np.nonzero(frame > 128)
+        width, height = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+        scale = size[1] / 1080
+        assert abs(height - 600 * scale) <= 6 and abs(width - height) <= 6, (width, height)  # round
+        assert v_sar(media_file(w, row, tmp_path)) in ("1:1", None)
+    finally:
+        await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)
+
+
+def v_sar(path: Path) -> str | None:
+    _, v, _ = _probe_streams(path)
+    sar: str | None = v.get("sample_aspect_ratio")
+    return sar
+
+
+@pytest.mark.parametrize("zscale", [True, False])
+async def test_hdr_hlg_source(
+    pool: asyncpg.Pool,
+    review_sources: dict[str, bytes],
+    rec: Recorder,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zscale: bool,
+) -> None:
+    """10-bit HLG is tone-mapped to 8-bit SDR BT.709; without zscale it stays tagged HLG."""
+    if not zscale:
+        real = await export_mod.ffmpeg_filters()
+        monkeypatch.setattr(export_mod, "ffmpeg_filters", _const(real - {"zscale"}))
+    w = await _review_world(pool, review_sources["hlg"])
+    try:
+        cuts: list[Cut] = [WordCut(1, 2)]
+        tl = w.timeline(cuts)
+        row = await run_export(w, await w.export(cuts, "mp4"))
+        path = media_file(w, row, tmp_path)
+        _, v, _ = _probe_streams(path)
+        assert v["pix_fmt"] == "yuv420p"
+        if zscale:
+            assert (v.get("color_transfer"), v.get("color_primaries")) == ("bt709", "bt709")
+        else:
+            assert (v.get("color_transfer"), v.get("color_primaries")) == ("arib-std-b67", "bt2020")
+        assert abs(float(v["duration"]) * 1000 - tl.total_ms) <= FRAME_MS
+        picture = decode_frames(path, VIDEO_W, VIDEO_H)[10]
+        assert 30 < float(picture.mean()) < 220 and float(picture.std()) > 20  # a picture, not a wash
+    finally:
+        await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)
+
+
+# --- Fencing and permanent errors ------------------------------------------------------------
+
+
+async def test_upload_is_skipped_if_the_export_changed_meanwhile(
+    tone: World, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    export_id = await tone.export([WordCut(3, 4)], "m4a")
+    real = export_mod.verify_output
+
+    async def then_someone_fails_it(path: Path, plan: Any) -> Any:
+        facts = await real(path, plan)
+        await tone.pool.execute("UPDATE exports SET state = 'failed', error = 'x' WHERE id = $1", export_id)
+        return facts
+
+    monkeypatch.setattr(export_mod, "verify_output", then_someone_fails_it)
+    await export_handler(await tone.job(export_id))
+    assert not any(k.startswith("exports/") for k in tone.storage.objects)
+    assert (await tone.row(export_id)).state == "failed"
+
+
+async def test_upload_is_fenced_on_the_job(
+    tone: World, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    export_id = await tone.export([WordCut(3, 4)], "m4a")
+    ctx = await tone.job(export_id)
+    real = export_mod.verify_output
+
+    async def then_the_lease_moves(path: Path, plan: Any) -> Any:
+        facts = await real(path, plan)
+        await tone.pool.execute("UPDATE jobs SET locked_by = 'someone-else' WHERE id = $1", ctx.job.id)
+        return facts
+
+    monkeypatch.setattr(export_mod, "verify_output", then_the_lease_moves)
+    with pytest.raises(queue.LeaseLostError):
+        await export_handler(ctx)
+    assert not any(k.startswith("exports/") for k in tone.storage.objects)
+
+
+async def test_a_filter_graph_ffmpeg_refuses_fails_permanently(
+    video: World, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = export_mod.build_filtergraph
+    monkeypatch.setattr(
+        export_mod, "build_filtergraph", lambda plan: re.sub(r"crop=\d+:\d+", "crop=99999:99999", real(plan))
+    )
+    export_id = await video.export([WordCut(3, 4)], "mp4")
+    with pytest.raises(PermanentJobError):
+        await export_handler(await video.job(export_id))
+    assert (await video.row(export_id)).state == "failed"
+
+
+async def test_thousand_ranges_render(
+    pool: asyncpg.Pool,
+    sources: dict[str, bytes],
+    rec: Recorder,
+    tmp_path: Path,
+    tone_pcm: npt.NDArray[np.float32],
+) -> None:
+    """1000+ ranges (33 batched audio gates, a 10-level binary search for the video)."""
+    words = make_words(SOURCE_MS, pitch_ms=6, length_ms=3, lead_ms=2)
+    w = await make_world(pool, sources["video"], mime="video/quicktime", has_video=True, words=words)
+    try:
+        cuts: list[Cut] = [WordCut(i, i + 1) for i in range(1, len(words) - 1, 2)]
+        tl = w.timeline(cuts)
+        assert len(tl.kept) >= 1000
+        row = await run_export(w, await w.export(cuts, "mp4"))
+        path = media_file(w, row, tmp_path)
+        audio = decode_audio(path)
+        check_audio_length(path, audio, tl.total_ms)
+        assert check_matches_source(audio, tone_pcm, tl) == []
+        nums = [frame_number(f) for f in decode_frames(path, VIDEO_W, VIDEO_H)]
+        assert all(any(s <= n * FRAME_MS < e for s, e in tl.kept) for n in nums)
+    finally:
+        await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)

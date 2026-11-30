@@ -22,12 +22,13 @@ before or after; peaks_url appears in whichever MediaEvent follows them.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import re
 import tempfile
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -404,7 +405,8 @@ def validate_words(rows: Sequence[WordRow], duration_ms: int) -> None:
 
 # --- Whole file ------------------------------------------------------------------
 
-ProgressCallback = Callable[[int, int], None]
+# Called after each chunk with (chunks done, chunk count). May be async.
+ProgressCallback = Callable[[int, int], Awaitable[None] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,7 +453,9 @@ async def transcribe_file(
             e = min(max(c_start + w.end_s * 1000, c_start), c_end)
             timed.append(TimedWord(w.text, s, e, w.probability))
         if on_progress is not None:
-            on_progress(i + 1, len(chunks))
+            pending = on_progress(i + 1, len(chunks))
+            if inspect.isawaitable(pending):
+                await pending
 
     rows, report = normalize_words(timed, duration_ms)
     return FileTranscript(words=rows, language=language, chunks=chunks, report=report)
@@ -462,11 +466,22 @@ async def transcribe_file(
 TranscriberFactory = Callable[[Settings], Transcriber]
 
 
-def _log_progress(media_id: object) -> ProgressCallback:
-    def progress(done: int, total: int) -> None:
-        # The event contract has no progress field yet (see the Track C report), so
-        # progress is logged only.
+def _report_progress(ctx: JobContext, media_id: object) -> ProgressCallback:
+    """Per chunk: Job.progress through queue.set_progress (fenced, throttled, JobEvent).
+
+    A lost lease (LeaseLostError) stops the job; any other error only skips this
+    update, because progress is cosmetic and must not fail a transcription.
+    """
+
+    async def progress(done: int, total: int) -> None:
         log.info("transcribe: media %s chunk %d/%d", media_id, done, total)
+        try:
+            async with ctx.pool.acquire() as conn:
+                await queue.set_progress(conn, ctx.job.id, worker_id=ctx.worker_id, progress=done / total)
+        except queue.LeaseLostError:
+            raise
+        except Exception as exc:
+            log.warning("transcribe: could not record progress for job %s: %s", ctx.job.id, exc)
 
     return progress
 
@@ -526,7 +541,7 @@ async def _transcribe_and_store(
             duration_ms=media.duration_ms,
             transcriber=transcriber,
             workdir=workdir,
-            on_progress=_log_progress(media.id),
+            on_progress=_report_progress(ctx, media.id),
         )
     if result.report.changed():
         log.info("transcribe: media %s word repairs: %s", media.id, result.report)

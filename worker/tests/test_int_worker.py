@@ -36,6 +36,7 @@ from cutline_worker.handlers import HANDLERS, fail_stuck_media, on_dead
 from cutline_worker.probe import PROBE_FAILED_MESSAGE
 from cutline_worker.runner import Worker, s3_storage
 from cutline_worker.transcribe import FAILED_MESSAGE as TRANSCRIBE_FAILED_MESSAGE
+from cutline_worker.transcribe import ChunkTranscript, RawWord, make_transcribe_handler
 
 pytestmark = pytest.mark.db
 
@@ -512,3 +513,75 @@ async def test_backstop_fails_media_whose_job_is_dead_or_missing(
 
 async def _never(ctx: JobContext) -> None:
     raise AssertionError("no export job is enqueued in this test")
+
+
+# --- progress -----------------------------------------------------------------------------
+
+
+async def test_set_progress_is_fenced_throttled_published_and_reset_on_claim(
+    pool: asyncpg.Pool, listener: Listener
+) -> None:
+    user_id, project_id, media_id = await uploaded_media(pool, "transcribing")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn, kind="transcribe", payload={"media_id": str(media_id)}, project_id=project_id
+        )
+        assert await queue.claim(conn, worker_id="w1", kinds=["transcribe"]) is not None
+        assert await queue.set_progress(conn, job_id, worker_id="w1", progress=0.25) is True
+        assert await queue.set_progress(conn, job_id, worker_id="w1", progress=0.5) is False  # throttled
+        assert (
+            await queue.set_progress(conn, job_id, worker_id="w1", progress=7) is True
+        )  # final: clamped to 1
+        with pytest.raises(queue.LeaseLostError):
+            await queue.set_progress(conn, job_id, worker_id="someone-else", progress=0.9)
+    assert await pool.fetchval("SELECT progress FROM jobs WHERE id = $1", job_id) == 1.0
+
+    async def published() -> bool:
+        return [e["job"]["progress"] for _, e in listener.events if e["type"] == "job"][-2:] == [0.25, 1.0]
+
+    await eventually(published, 5, "the progress JobEvents")
+    assert {u for u, _ in listener.events} == {str(user_id)}
+
+    # A new attempt starts from "unknown" again.
+    await pool.execute("UPDATE jobs SET lease_until = now() - interval '1 second' WHERE id = $1", job_id)
+    async with pool.acquire() as conn:
+        assert await queue.claim(conn, worker_id="w2", kinds=["transcribe"]) is not None
+    assert await pool.fetchval("SELECT progress FROM jobs WHERE id = $1", job_id) is None
+
+
+class OneWordTranscriber:
+    model_name = "fake"
+
+    def transcribe(self, audio: Any) -> ChunkTranscript:
+        return ChunkTranscript(words=[RawWord(" hi", 0.5, 0.9, 0.9)], language="en")
+
+
+async def test_the_transcribe_handler_reports_progress(
+    pool: asyncpg.Pool, dsn: str, listener: Listener
+) -> None:
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    fixture = Path(__file__).parent / "fixtures" / "speech_9s.m4a"
+    key = await pool.fetchval(
+        "UPDATE media SET duration_ms = 9276 WHERE id = $1 RETURNING storage_key", media_id
+    )
+    storage = InMemoryStorage()
+    await storage.put_bytes(key, fixture.read_bytes(), content_type="audio/mp4")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn, kind="transcribe", payload={"media_id": str(media_id)}, project_id=project_id
+        )
+    handler = make_transcribe_handler(lambda s: OneWordTranscriber())
+    async with running(media_worker_for(pool, dsn, storage, name="progress")) as worker:
+        worker.handlers["transcribe"] = handler
+
+        async def done() -> bool:
+            return bool(await pool.fetchval("SELECT state = 'succeeded' FROM jobs WHERE id = $1", job_id))
+
+        await eventually(done, 30, "the transcribe job")
+    assert await pool.fetchval("SELECT progress FROM jobs WHERE id = $1", job_id) == 1.0
+    assert (await media_row(pool, media_id))["state"] == "ready"
+
+    async def published() -> bool:
+        return any(e["type"] == "job" and e["job"]["progress"] == 1.0 for _, e in listener.events)
+
+    await eventually(published, 5, "a JobEvent carrying the progress")

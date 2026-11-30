@@ -23,7 +23,7 @@ Executor = Conn | asyncpg.Pool
 _COLUMNS = """
     m.id, m.project_id, p.owner_id, m.state, m.storage_key, m.upload_id, m.original_filename,
     m.mime, m.size_bytes, m.duration_ms, m.sample_rate, m.has_video, m.width, m.height,
-    m.peaks_key, m.error, m.created_at, m.updated_at
+    m.peaks_key, m.error, m.created_at, m.updated_at, now() AS db_now
 """
 _FROM = "FROM media m JOIN projects p ON p.id = m.project_id"
 
@@ -50,6 +50,7 @@ class MediaRow:
     error: str | None
     created_at: datetime
     updated_at: datetime
+    db_now: datetime  # the database's clock when read, so deadlines never mix two clocks
 
 
 def _row(r: asyncpg.Record) -> MediaRow:

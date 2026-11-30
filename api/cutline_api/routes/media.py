@@ -183,7 +183,7 @@ async def init_upload(
 def _check_uploading(row: MediaRow, settings: Settings) -> None:
     if row.state != "uploading" or row.upload_id is None:
         raise ApiError(409, "not_uploading", f"The upload is not in progress (media is {row.state})")
-    if datetime.now(UTC) > upload_deadline(row, settings):
+    if row.db_now > upload_deadline(row, settings):
         raise ApiError(409, "upload_expired", "The upload took too long; start a new one")
 
 

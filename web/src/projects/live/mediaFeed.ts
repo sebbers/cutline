@@ -266,9 +266,11 @@ export class MediaFeed {
     if (!this.started || this.pollController !== null) return;
     const controller = new AbortController();
     this.pollController = controller;
+    // A function, so the check isn't narrowed away across awaits (stop() aborts the poll).
+    const aborted = () => controller.signal.aborted;
     // Media first and on its own: a failed job fetch must not drop a media update.
     const fail = (error: unknown): boolean => {
-      if (controller.signal.aborted) return true;
+      if (aborted()) return true;
       if (error instanceof UnauthorizedError) {
         this.stop();
         return true;
@@ -279,17 +281,17 @@ export class MediaFeed {
     try {
       try {
         const media = await this.options.fetchMedia(this.options.mediaId, controller.signal);
-        if (controller.signal.aborted) return;
+        if (aborted()) return;
         this.applyMedia(media);
         if (this.snapshot.error !== null) this.update({ error: null });
       } catch (error) {
         if (fail(error)) return;
       }
       const jobId = this.jobId;
-      if (jobId === null || !this.started) return;
+      if (jobId === null || aborted()) return;
       try {
         const job = await this.options.fetchJob(jobId, controller.signal);
-        if (controller.signal.aborted) return;
+        if (aborted()) return;
         this.applyJob(job);
       } catch (error) {
         fail(error);

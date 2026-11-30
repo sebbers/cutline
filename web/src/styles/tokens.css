@@ -18,7 +18,9 @@
   --color-border-strong: #c9c2b3;
   --color-text: #1c1b18;
   --color-text-muted: #66615a;
-  --color-text-subtle: #8a847a;
+  --color-text-subtle: #6b665e;
+  /* Borders of form controls: at least 3:1 against surface-raised (WCAG 1.4.11). */
+  --color-border-input: #8f897f;
 
   /* Action (primary) */
   --color-accent: #1d6b57;
@@ -30,10 +32,12 @@
   --color-cut: #c8432b;
   --color-cut-hover: #ab3722;
   --color-cut-soft: #f8e4df;
+  /* Text on a --color-cut fill (e.g. the danger button). */
+  --color-cut-text: #ffffff;
 
   /* Status */
   --color-success: #1d6b57;
-  --color-warning: #9a6200;
+  --color-warning: #8a5700;
   --color-warning-soft: #f7ecd6;
   --color-danger: #b3321d;
   --color-danger-soft: #f8e4df;
@@ -101,7 +105,8 @@
     --color-border-strong: #45433d;
     --color-text: #ecebe5;
     --color-text-muted: #a9a59b;
-    --color-text-subtle: #7f7b72;
+    --color-text-subtle: #95918a;
+    --color-border-input: #75716a;
     --color-accent: #4fb596;
     --color-accent-hover: #6cc6aa;
     --color-accent-soft: #1b3129;
@@ -109,6 +114,7 @@
     --color-cut: #ef7458;
     --color-cut-hover: #f58e76;
     --color-cut-soft: #3a1f18;
+    --color-cut-text: #1a0d0a;
     --color-success: #4fb596;
     --color-warning: #e0a63f;
     --color-warning-soft: #33280f;
@@ -131,7 +137,8 @@
   --color-border-strong: #45433d;
   --color-text: #ecebe5;
   --color-text-muted: #a9a59b;
-  --color-text-subtle: #7f7b72;
+  --color-text-subtle: #95918a;
+  --color-border-input: #75716a;
   --color-accent: #4fb596;
   --color-accent-hover: #6cc6aa;
   --color-accent-soft: #1b3129;
@@ -139,6 +146,7 @@
   --color-cut: #ef7458;
   --color-cut-hover: #f58e76;
   --color-cut-soft: #3a1f18;
+  --color-cut-text: #1a0d0a;
   --color-success: #4fb596;
   --color-warning: #e0a63f;
   --color-warning-soft: #33280f;

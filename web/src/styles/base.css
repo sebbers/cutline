@@ -140,13 +140,13 @@ a:hover {
 .btn-danger {
   border-color: var(--color-cut);
   background: var(--color-cut);
-  color: #fff;
+  color: var(--color-cut-text);
 }
 
 .btn-danger:hover {
   border-color: var(--color-cut-hover);
   background: var(--color-cut-hover);
-  color: #fff;
+  color: var(--color-cut-text);
 }
 
 .btn-ghost {
@@ -182,7 +182,7 @@ a:hover {
   width: 100%;
   min-height: var(--control-height);
   padding: 0 var(--space-3);
-  border: var(--border-width) solid var(--color-border-strong);
+  border: var(--border-width) solid var(--color-border-input);
   border-radius: var(--radius-md);
   background: var(--color-surface-raised);
   color: var(--color-text);
@@ -195,7 +195,7 @@ a:hover {
 }
 
 .input:hover {
-  border-color: var(--color-text-subtle);
+  border-color: var(--color-text-muted);
 }
 
 .input:focus-visible {

@@ -93,10 +93,13 @@ export class WaveformController {
   private editedMs = 0;
   private playheadX = NO_PLAYHEAD;
   private ariaSecond = -1;
+  private ariaTotal = -1;
 
   // Pointer state.
   private pointerId: number | null = null;
   private downX = 0;
+  /** The strip's left edge, read once per press (not on every move). */
+  private left = 0;
   private downMs = 0;
   private dragging = false;
   private readonly touches = new Map<number, number>();
@@ -121,6 +124,7 @@ export class WaveformController {
     this.width = 0; // measure afresh (and take the contexts) even if remounted at the same size
     this.height = 0;
     this.ariaSecond = -1; // a new description element to fill
+    this.resetPointer();
     this.sourceMs = this.clock.state.sourceMs;
     this.editedMs = this.clock.state.editedMs;
     const offs: Unsubscribe[] = [];
@@ -153,12 +157,13 @@ export class WaveformController {
       });
     }
     const onWindowResize = () => {
-      this.measure(); // also catches devicePixelRatio changes (browser zoom, another screen)
+      this.measure();
     };
     window.addEventListener("resize", onWindowResize);
     offs.push(() => {
       window.removeEventListener("resize", onWindowResize);
     });
+    offs.push(this.watchResolution());
 
     const { root } = els;
     const listen = <K extends keyof HTMLElementEventMap>(
@@ -175,6 +180,7 @@ export class WaveformController {
     listen("pointermove", this.onPointerMove);
     listen("pointerup", this.onPointerUp);
     listen("pointercancel", this.onPointerCancel);
+    listen("lostpointercapture", this.onPointerCancel);
     listen("wheel", this.onWheel, { passive: false });
     listen("keydown", this.onKeyDown);
 
@@ -184,6 +190,8 @@ export class WaveformController {
 
     return () => {
       for (const off of offs) off();
+      this.resetPointer();
+      this.drawPending = false;
       this.els = null;
       this.ctx = null;
       this.octx = null;
@@ -269,12 +277,44 @@ export class WaveformController {
     return x >= 0 && x <= this.width ? x : this.width / 2;
   }
 
-  private setView(next: View): void {
+  /** Move the view; false if it didn't move (already at that edge or zoom limit). */
+  private setView(next: View): boolean {
     const clamped = clampView(next, this.extent(), this.width);
-    if (clamped.startMs === this.view.startMs && clamped.msPerPx === this.view.msPerPx) return;
+    if (clamped.startMs === this.view.startMs && clamped.msPerPx === this.view.msPerPx) return false;
     this.view = clamped;
     this.fitted = isFit(clamped, this.extent(), this.width);
     this.requestDraw();
+    return true;
+  }
+
+  private resetPointer(): void {
+    this.pointerId = null;
+    this.dragging = false;
+    this.touches.clear();
+    this.pinch = null;
+  }
+
+  /**
+   * devicePixelRatio changes (browser zoom, a window moved to another screen) don't always
+   * resize anything: listen for the current resolution to stop matching, then re-arm.
+   */
+  private watchResolution(): Unsubscribe {
+    if (typeof window.matchMedia !== "function") return () => undefined;
+    let query: MediaQueryList | null = null;
+    const onChange = () => {
+      this.measure();
+      arm();
+    };
+    const arm = () => {
+      query?.removeEventListener("change", onChange);
+      query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      query.addEventListener("change", onChange);
+    };
+    arm();
+    return () => {
+      query?.removeEventListener("change", onChange);
+      query = null;
+    };
   }
 
   private resetViewIfFit(): void {
@@ -289,6 +329,7 @@ export class WaveformController {
       this.timeline = s.timeline;
       this.removed = removedRanges(s.timeline, s.durationMs);
       if (this.showEdit) this.resetViewIfFit(); // the edit's length changed
+      this.updateAria();
       changed = true;
     }
     if (s.selection !== this.selection) {
@@ -318,13 +359,17 @@ export class WaveformController {
     this.octx ??= els.overlay.getContext("2d");
     this.resetViewIfFit();
     this.playheadX = NO_PLAYHEAD; // resizing cleared the overlay
-    this.requestDraw();
+    // Resizing a canvas clears it: draw now, in the same task (a ResizeObserver callback runs
+    // before paint), so no blank frame shows. A draw already scheduled is now redundant.
+    this.drawPending = false;
+    this.draw();
   }
 
   private requestDraw(): void {
     if (this.drawPending) return;
     this.drawPending = true;
     this.schedule(() => {
+      if (!this.drawPending) return; // drawn synchronously since (measure) or detached
       this.drawPending = false;
       this.draw();
     });
@@ -405,22 +450,29 @@ export class WaveformController {
     const { sourceMs, editedMs } = this.clock.state;
     const ms = this.showEdit ? editedMs : sourceMs;
     const second = Math.floor(ms / 1000);
-    if (second === this.ariaSecond) return;
+    const total = Math.floor(this.extent() / 1000);
+    if (second === this.ariaSecond && total === this.ariaTotal) return;
     this.ariaSecond = second;
+    this.ariaTotal = total;
     const which = this.showEdit ? " (showing the edit)" : "";
     position.textContent = `Playhead at ${formatTime(ms)} of ${formatTime(this.extent())}${which}.`;
   }
 
-  private xOf(e: { clientX: number }): number {
+  /** Re-read the strip's left edge (once per press or wheel event). */
+  private readLeft(): void {
     const root = this.els?.root;
-    if (!root) return 0;
-    return e.clientX - root.getBoundingClientRect().left;
+    if (root) this.left = root.getBoundingClientRect().left;
+  }
+
+  private xOf(e: { clientX: number }): number {
+    return e.clientX - this.left;
   }
 
   // --- pointer: click seeks, drag selects, two fingers pinch -------------------------------
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (this.width <= 0) return;
+    this.readLeft();
     if (e.pointerType === "touch") {
       this.touches.set(e.pointerId, this.xOf(e));
       if (this.touches.size === 2) {
@@ -507,6 +559,7 @@ export class WaveformController {
 
   private readonly onWheel = (e: WheelEvent): void => {
     if (this.width <= 0) return;
+    this.readLeft();
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.width : 1;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
@@ -515,15 +568,14 @@ export class WaveformController {
       this.zoomBy(factor, this.xOf(e));
       return;
     }
-    // At fit there is nothing to scroll: let the page scroll.
-    if (this.fitted) return;
+    // Scroll the view; when it can't move (at fit, or at either end) the page scrolls instead.
     const dx = e.deltaX * unit;
     const dy = e.deltaY * unit;
     const delta = e.shiftKey && dx === 0 ? dy : Math.abs(dx) > Math.abs(dy) ? dx : dy;
     if (delta === 0) return;
+    if (!this.setView(scrollBy(this.view, delta, this.extent(), this.width))) return;
     e.preventDefault();
     this.lastScrollAt = this.now();
-    this.setView(scrollBy(this.view, delta, this.extent(), this.width));
   };
 
   // --- keys (only while the strip has focus; handled keys don't reach the editor shortcuts) --

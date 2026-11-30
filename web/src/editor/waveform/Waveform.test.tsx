@@ -15,6 +15,7 @@ import { buildPeaksBuffer, createTestStore, FIXTURE, presignedUrl } from "../tes
 import { WaveformController } from "./controller";
 import { RULER_PX } from "./draw";
 import { RecordingContext } from "./testing/recordingContext";
+import { WAVEFORM_SHORTCUTS } from "./shortcuts";
 import { Waveform } from "./Waveform";
 
 const fake = setupFakeBackend();
@@ -33,6 +34,9 @@ class TestPointerEvent extends MouseEvent {
   }
 }
 
+/** The strip's (stubbed) layout width. */
+const size = { width: WIDTH };
+
 const contexts = new WeakMap<HTMLCanvasElement, RecordingContext>();
 
 beforeAll(() => {
@@ -40,17 +44,18 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+  size.width = WIDTH;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({
     x: 0,
     y: 0,
     left: 0,
     top: 0,
-    width: WIDTH,
+    width: size.width,
     height: HEIGHT,
-    right: WIDTH,
+    right: size.width,
     bottom: HEIGHT,
     toJSON: () => ({}),
-  });
+  }));
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
     let ctx = contexts.get(this);
     if (!ctx) {
@@ -284,7 +289,7 @@ describe("Waveform", () => {
   });
 
   it("describes the playhead position for assistive tech", async () => {
-    const { clock, strip } = setup();
+    const { clock, strip, store } = setup();
     await loaded();
     const description = () =>
       (strip.getAttribute("aria-describedby") ?? "")
@@ -297,6 +302,19 @@ describe("Waveform", () => {
     });
     expect(description()).toMatch(/^Playhead at 0:05 of 0:14\./);
     expect(strip.tabIndex).toBe(0);
+    // Every key the strip handles is in the hint, as the shortcut overlay names them.
+    for (const s of WAVEFORM_SHORTCUTS) expect(description()).toContain(s.description);
+    expect(description()).toContain("Home: Playhead to the start.");
+    expect(description()).toContain("End: Playhead to the end.");
+
+    // In the edit view, "of X" follows the edit's length as cuts change it.
+    fireEvent.click(screen.getByRole("button", { name: "Show edit" }));
+    expect(description()).toMatch(/^Playhead at \d:\d\d of 0:14 \(showing the edit\)\./);
+    act(() => {
+      store.cutWords({ start: 0, end: 14 });
+    });
+    const total = Math.floor(store.getState().timeline.total_ms / 1000);
+    expect(description()).toContain(`of 0:0${total} (showing the edit).`);
   });
 
   it("zooms with the buttons", async () => {
@@ -327,6 +345,58 @@ describe("Waveform", () => {
       fireEvent.click(fit);
     });
     expect(cutAt(back)?.x).toBeCloseTo(atFit?.x ?? 0, 6);
+  });
+
+  it("recovers when pointer capture is lost without a pointerup", async () => {
+    const { strip, clock, store } = setup();
+    await loaded();
+    pointer(strip, "pointerDown", 100);
+    pointer(strip, "pointerMove", 300); // a drag in progress
+    fireEvent(strip, new TestPointerEvent("lostpointercapture", { pointerId: 1 }));
+    const selection = store.getState().selection;
+    // The next click is a click: it seeks and doesn't extend the old drag.
+    pointer(strip, "pointerDown", 500, { pointerId: 2 });
+    pointer(strip, "pointerUp", 500, { pointerId: 2 });
+    expect(clock.callsOf("seekSource")).toEqual([["seekSource", Math.round((500 / WIDTH) * D)]]);
+    expect(store.getState().selection).toBe(selection);
+  });
+
+  it("redraws in the same task when the strip is resized (no blank frame)", async () => {
+    const { ctx, strip } = setup();
+    await loaded();
+    await settled();
+    ctx().reset();
+    size.width = 600;
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    // Drawn already, at the new size, before any animation frame.
+    expect(ctx().calls.find((c) => c.op === "clearRect")?.args).toEqual([0, 0, 600, HEIGHT]);
+    expect(strip.querySelector("canvas")?.width).toBe(600);
+    expect(ctx().filledRects.length).toBe(600);
+    // The draw scheduled before the resize doesn't run again.
+    const count = ctx().calls.length;
+    await settled();
+    expect(ctx().calls.length).toBe(count);
+  });
+
+  it("re-measures when devicePixelRatio changes without a resize", async () => {
+    const listeners: (() => void)[] = [];
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      media: query,
+      matches: true,
+      addEventListener: (_: string, l: () => void) => listeners.push(l),
+      removeEventListener: () => undefined,
+    }));
+    const { strip } = setup();
+    await loaded();
+    expect(strip.querySelector("canvas")?.width).toBe(WIDTH);
+    vi.stubGlobal("devicePixelRatio", 2);
+    act(() => {
+      for (const l of [...listeners]) l();
+    });
+    expect(strip.querySelector("canvas")?.width).toBe(2 * WIDTH);
+    vi.stubGlobal("devicePixelRatio", 1);
   });
 
   it("handles keys while focused: arrows nudge the playhead, +/- zoom, and the editor shortcuts don't see them", async () => {
@@ -385,6 +455,18 @@ describe("Waveform", () => {
     });
     expect(scroll.defaultPrevented).toBe(true);
     expect(firstLabel(scrolled)?.args[0]).toBe("0:00");
+
+    // At the start, scrolling further back is the page's: not prevented.
+    const pastStart = new WheelEvent("wheel", { deltaY: -100, bubbles: true, cancelable: true });
+    strip.dispatchEvent(pastStart);
+    expect(pastStart.defaultPrevented).toBe(false);
+    // Scroll to the end, then past it.
+    const toEnd = new WheelEvent("wheel", { deltaY: 100_000, bubbles: true, cancelable: true });
+    strip.dispatchEvent(toEnd);
+    expect(toEnd.defaultPrevented).toBe(true);
+    const pastEnd = new WheelEvent("wheel", { deltaY: 100, bubbles: true, cancelable: true });
+    strip.dispatchEvent(pastEnd);
+    expect(pastEnd.defaultPrevented).toBe(false);
   });
 
   it("follows the playhead a page at a time while zoomed and playing, but not while the user drags", async () => {

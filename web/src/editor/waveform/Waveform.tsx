@@ -12,9 +12,17 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } fro
 import type { PlaybackClock } from "../core/clock";
 import { useEditorState } from "../core/hooks";
 import type { EditorStore } from "../core/store";
+import { formatCombo } from "../core/shortcuts";
 import { WaveformController } from "./controller";
+import { WAVEFORM_SHORTCUTS } from "./shortcuts";
 import { usePeaks } from "./usePeaks";
 import styles from "./Waveform.module.css";
+
+/** The strip's description after the position: what the mouse and the keys do. */
+const HINT = [
+  "Click to move the playhead; drag to select words.",
+  ...WAVEFORM_SHORTCUTS.map((s) => `${s.keys.map((k) => formatCombo(k, false)).join(" or ")}: ${s.description}.`),
+].join(" ");
 
 export interface WaveformProps {
   store: EditorStore;
@@ -133,8 +141,7 @@ export function Waveform({ store, clock }: WaveformProps) {
       {/* The controller writes the playhead position here (about once a second, not per frame). */}
       <span ref={position} id={`${id}-position`} className="visually-hidden" />
       <span id={`${id}-hint`} className="visually-hidden">
-        Click to move the playhead; drag to select words. Left and right arrows move the playhead by one second,
-        plus and minus zoom, and 0 shows the whole media.
+        {HINT}
       </span>
     </div>
   );

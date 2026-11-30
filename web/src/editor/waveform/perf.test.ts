@@ -36,9 +36,12 @@ function counting(pyramid: Pyramid): { pyramid: Pyramid; reads: () => number; re
     (level) =>
       new Proxy(level, {
         get(target, prop) {
-          if (typeof prop === "string" && /^\d+$/.test(prop)) reads += 1;
-          const value: unknown = target[prop as keyof Int16Array];
-          return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+          if (typeof prop === "string" && /^\d+$/.test(prop)) {
+            reads += 1;
+            return target[Number(prop)];
+          }
+          // Getters such as length need the real array as `this`.
+          return Reflect.get(target, prop, target) as unknown;
         },
       }),
   );

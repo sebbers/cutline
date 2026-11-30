@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import asyncpg
+from asyncpg.pool import PoolConnectionProxy
 
 from cutline_core.models.events import JobEvent, ServerEvent
 from cutline_core.models.jobs import Job, JobKind
@@ -63,6 +64,17 @@ class JobContext:
     expired lease, so a handler's writes must be safe to repeat: key them on the
     job id or use upserts. Handlers must never mark anything "ready" before its data
     is fully written (C10).
+
+    Fencing: the runner cancels a handler before its lease can run out, but a
+    handler that commits its result should still call
+    `assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)` inside that final
+    transaction, before marking anything ready. It locks the job row, so the job
+    can't be reclaimed while the transaction commits, and raises LeaseLostError
+    (rolling the transaction back) if another worker already owns the job.
+
+    Handlers must not block the event loop (run CPU-bound work such as Whisper in
+    a thread or process) and must not swallow asyncio.CancelledError: cancellation
+    is how a lost lease and shutdown stop them.
     """
 
     job: ClaimedJob
@@ -73,6 +85,9 @@ class JobContext:
 
 
 Handler = Callable[[JobContext], Awaitable[None]]
+
+# Every function accepts a plain connection or one acquired from a pool.
+Conn = asyncpg.Connection | PoolConnectionProxy
 
 
 # NOTIFY channel the worker LISTENs on to wake up early. enqueue() sends the job kind
@@ -85,6 +100,10 @@ MAX_EVENT_PAYLOAD_BYTES = 7999
 
 class EventTooLargeError(ValueError):
     """publish_event was given an event whose NOTIFY payload would be 8000 bytes or more."""
+
+
+class LeaseLostError(Exception):
+    """This worker no longer holds the job (its lease expired and it was reclaimed)."""
 
 
 # Retry backoff: attempt n waits min(CAP, BASE * 2**(n-1)) seconds, scaled by a random
@@ -115,8 +134,8 @@ def _backoff_seconds(attempts: int, jitter: float | None = None) -> float:
 
 
 def _clean_error(error: str, limit: int = _MAX_ERROR_CHARS) -> str:
-    """Strip NUL (Postgres text can't hold it) and truncate to `limit` characters."""
-    text = error.replace("\x00", "�")
+    """Make the text storable (valid UTF-8, no NUL) and truncate it to `limit` characters."""
+    text = error.encode("utf-8", "replace").decode("utf-8").replace("\x00", "\N{REPLACEMENT CHARACTER}")
     if len(text) <= limit:
         return text
     return text[: limit - len(_TRUNCATED)] + _TRUNCATED
@@ -155,7 +174,7 @@ def _encode_event(user_id: UUID, event: ServerEvent) -> str:
     return payload
 
 
-async def _emit_job_event(conn: asyncpg.Connection, row: asyncpg.Record) -> None:
+async def _emit_job_event(conn: Conn, row: asyncpg.Record) -> None:
     """Tell the owner's SSE streams about a job state change (on commit)."""
     owner_id = row["owner_id"]
     if owner_id is None:
@@ -165,7 +184,7 @@ async def _emit_job_event(conn: asyncpg.Connection, row: asyncpg.Record) -> None
 
 
 async def enqueue(
-    conn: asyncpg.Connection,
+    conn: Conn,
     *,
     kind: JobKind,
     payload: Mapping[str, Any],
@@ -178,6 +197,9 @@ async def enqueue(
 
     If a job with the same dedupe_key exists, return that job's id and insert
     nothing (C2).
+
+    The existing id is returned even if its kind, payload or project differ from
+    this call's: the dedupe key alone identifies the logical job.
     """
     body = json.dumps(dict(payload), separators=(",", ":"))
     # Statement-level ON CONFLICT waits for a concurrent inserter of the same key to
@@ -185,33 +207,43 @@ async def enqueue(
     # covers the rare case where the conflicting row vanished in between (the winner's
     # transaction was rolled back after our insert gave up, or the row was deleted).
     for _ in range(5):
-        row = await conn.fetchrow(
-            f"""
-            INSERT INTO jobs AS j (kind, payload, project_id, dedupe_key, run_after, max_attempts)
-            VALUES ($1, $2::text::jsonb, $3, $4, coalesce($5, now()), $6)
-            ON CONFLICT (dedupe_key) DO NOTHING
-            RETURNING {_JOB_COLUMNS}
-            """,
-            kind,
-            body,
-            project_id,
-            dedupe_key,
-            run_after,
-            max_attempts,
-        )
-        if row is not None:
-            await conn.execute("SELECT pg_notify($1, $2)", JOBS_CHANNEL, kind)
-            await _emit_job_event(conn, row)
-            job_id: UUID = row["id"]
-            return job_id
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                f"""
+                INSERT INTO jobs AS j (kind, payload, project_id, dedupe_key, run_after, max_attempts)
+                VALUES ($1, $2::text::jsonb, $3, $4, coalesce($5, now()), $6)
+                ON CONFLICT (dedupe_key) DO NOTHING
+                RETURNING {_JOB_COLUMNS}
+                """,
+                kind,
+                body,
+                project_id,
+                dedupe_key,
+                run_after,
+                max_attempts,
+            )
+            if row is not None:
+                await conn.execute("SELECT pg_notify($1, $2)", JOBS_CHANNEL, kind)
+                await _emit_job_event(conn, row)
+                job_id: UUID = row["id"]
+                return job_id
         existing: UUID | None = await conn.fetchval("SELECT id FROM jobs WHERE dedupe_key = $1", dedupe_key)
         if existing is not None:
             return existing
     raise RuntimeError(f"could not enqueue or find the job with dedupe_key {dedupe_key!r}")
 
 
+# claim() probes these in order. Each is one index scan that stops at the first
+# unlocked row (jobs_expired_lease_idx, then jobs_claim_idx), never a sort of the
+# whole backlog. Reclaiming crashed work comes first; it is normally empty.
+_CLAIM_PROBES = (
+    "state = 'running' AND lease_until < now() ORDER BY lease_until",
+    "state = 'queued' AND run_after <= now() ORDER BY run_after",
+)
+
+
 async def claim(
-    conn: asyncpg.Connection,
+    conn: Conn,
     *,
     worker_id: str,
     kinds: Sequence[JobKind],
@@ -254,33 +286,35 @@ async def claim(
         for dead_row in dead:
             await _emit_job_event(conn, dead_row)
 
-        row = await conn.fetchrow(
-            f"""
-            WITH candidate AS (
-                SELECT id FROM jobs
-                WHERE kind = ANY($1::text[])
-                  AND attempts < max_attempts
-                  AND ((state = 'queued' AND run_after <= now())
-                       OR (state = 'running' AND lease_until < now()))
-                ORDER BY run_after, created_at
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
+        row: asyncpg.Record | None = None
+        for probe in _CLAIM_PROBES:
+            where, order = probe.split(" ORDER BY ")
+            row = await conn.fetchrow(
+                f"""
+                WITH candidate AS (
+                    SELECT id FROM jobs
+                    WHERE {where} AND kind = ANY($1::text[]) AND attempts < max_attempts
+                    ORDER BY {order}
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE jobs AS j
+                SET state = 'running',
+                    attempts = j.attempts + 1,
+                    locked_by = $2,
+                    lease_until = now() + make_interval(secs => $3::float8),
+                    heartbeat_at = now(),
+                    finished_at = NULL
+                FROM candidate
+                WHERE j.id = candidate.id
+                RETURNING {_JOB_COLUMNS}, j.payload::text AS payload_text
+                """,
+                list(kinds),
+                worker_id,
+                float(lease_seconds),
             )
-            UPDATE jobs AS j
-            SET state = 'running',
-                attempts = j.attempts + 1,
-                locked_by = $2,
-                lease_until = now() + make_interval(secs => $3::float8),
-                heartbeat_at = now(),
-                finished_at = NULL
-            FROM candidate
-            WHERE j.id = candidate.id
-            RETURNING {_JOB_COLUMNS}, j.payload::text AS payload_text
-            """,
-            list(kinds),
-            worker_id,
-            float(lease_seconds),
-        )
+            if row is not None:
+                break
         if row is None:
             return None
         await _emit_job_event(conn, row)
@@ -295,7 +329,7 @@ async def claim(
 
 
 async def heartbeat(
-    conn: asyncpg.Connection,
+    conn: Conn,
     job_id: UUID,
     *,
     worker_id: str,
@@ -318,26 +352,68 @@ async def heartbeat(
     return extended is True
 
 
-async def complete(conn: asyncpg.Connection, job_id: UUID, *, worker_id: str) -> bool:
-    """Mark the job succeeded. Returns False if this worker no longer holds it."""
-    row = await conn.fetchrow(
-        f"""
-        UPDATE jobs AS j
-        SET state = 'succeeded', finished_at = now(), lease_until = NULL
-        WHERE j.id = $1 AND j.state = 'running' AND j.locked_by = $2
-        RETURNING {_JOB_COLUMNS}
-        """,
+async def assert_held(conn: Conn, job_id: UUID, *, worker_id: str) -> None:
+    """Raise LeaseLostError unless this worker holds the job; lock its row if it does.
+
+    Call it inside the transaction that commits a handler's result. The row lock
+    lasts until that transaction ends, so the job can't be reclaimed in between.
+    (Outside a transaction the check still works, but the lock ends at once.)
+    """
+    held = await conn.fetchval(
+        "SELECT true FROM jobs WHERE id = $1 AND state = 'running' AND locked_by = $2 FOR UPDATE",
         job_id,
         worker_id,
     )
-    if row is None:
-        return False
-    await _emit_job_event(conn, row)
+    if held is not True:
+        raise LeaseLostError(f"worker {worker_id} no longer holds job {job_id}")
+
+
+async def complete(conn: Conn, job_id: UUID, *, worker_id: str) -> bool:
+    """Mark the job succeeded. Returns False if this worker no longer holds it."""
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            f"""
+            UPDATE jobs AS j
+            SET state = 'succeeded', finished_at = now(), lease_until = NULL
+            WHERE j.id = $1 AND j.state = 'running' AND j.locked_by = $2
+            RETURNING {_JOB_COLUMNS}
+            """,
+            job_id,
+            worker_id,
+        )
+        if row is None:
+            return False
+        await _emit_job_event(conn, row)
+    return True
+
+
+async def release(conn: Conn, job_id: UUID, *, worker_id: str) -> bool:
+    """Hand a job back unfinished (worker shutdown): queued, due now, attempt not counted.
+
+    Returns False if this worker no longer holds it. Not for a lost lease: then the
+    job already belongs to someone else.
+    """
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            f"""
+            UPDATE jobs AS j
+            SET state = 'queued', attempts = greatest(j.attempts - 1, 0), locked_by = NULL,
+                lease_until = NULL, run_after = now()
+            WHERE j.id = $1 AND j.state = 'running' AND j.locked_by = $2
+            RETURNING {_JOB_COLUMNS}
+            """,
+            job_id,
+            worker_id,
+        )
+        if row is None:
+            return False
+        await conn.execute("SELECT pg_notify($1, $2)", JOBS_CHANNEL, row["kind"])
+        await _emit_job_event(conn, row)
     return True
 
 
 async def fail(
-    conn: asyncpg.Connection,
+    conn: Conn,
     job_id: UUID,
     *,
     worker_id: str,
@@ -390,7 +466,7 @@ async def fail(
         await _emit_job_event(conn, row)
 
 
-async def publish_event(conn: asyncpg.Connection, user_id: UUID, event: ServerEvent) -> None:
+async def publish_event(conn: Conn, user_id: UUID, event: ServerEvent) -> None:
     """Send `event` to `user_id`'s open SSE streams with NOTIFY on EVENTS_CHANNEL.
 
     Inside a transaction, the notification is only delivered on commit.
@@ -398,9 +474,7 @@ async def publish_event(conn: asyncpg.Connection, user_id: UUID, event: ServerEv
     await conn.execute("SELECT pg_notify($1, $2)", EVENTS_CHANNEL, _encode_event(user_id, event))
 
 
-async def get_job_for_owner(
-    conn: asyncpg.Connection | asyncpg.Pool, job_id: UUID, *, owner_id: UUID
-) -> Job | None:
+async def get_job_for_owner(conn: Conn | asyncpg.Pool, job_id: UUID, *, owner_id: UUID) -> Job | None:
     """The job if it belongs to a project owned by `owner_id`, else None (C8).
 
     A job with no project is owned by nobody and is never returned.

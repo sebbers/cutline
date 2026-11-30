@@ -500,3 +500,20 @@ async def test_events_are_media_events_with_ids_not_transcripts(speech: World, r
         assert dumped["type"] == "media"
         assert "words" not in json.dumps(dumped)
         assert "id" in _media_event_fields(dumped)
+
+
+async def test_probe_storage_error_retries_then_fails_on_last_attempt(
+    speech: World, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def flaky(key: str, path: Path) -> None:
+        raise ConnectionError("storage unreachable")
+
+    monkeypatch.setattr(speech.storage, "download_to_file", flaky)
+    with pytest.raises(ConnectionError):
+        await probe_handler(speech.ctx("probe", uuid.uuid4(), attempts=1))
+    assert (await speech.media()).state == "probing"  # retryable: left for the next attempt
+    with pytest.raises(ConnectionError):
+        await probe_handler(speech.ctx("probe", uuid.uuid4(), attempts=3))
+    m = await speech.media()
+    assert m.state == "failed" and m.error == "We couldn't process this upload. Please try again."
+    assert rec.enqueued == []

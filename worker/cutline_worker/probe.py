@@ -33,6 +33,8 @@ from cutline_core.storage import Storage
 
 log = logging.getLogger(__name__)
 
+PROBE_FAILED_MESSAGE = "We couldn't process this upload. Please try again."
+
 
 @asynccontextmanager
 async def connect(pool: asyncpg.Pool, *, transaction: bool = False) -> AsyncIterator[asyncpg.Connection]:
@@ -130,6 +132,13 @@ async def probe_handler(ctx: JobContext) -> None:
         async with connect(ctx.pool, transaction=True) as conn:
             await fail_media(conn, ctx.storage, media_id, exc.message)
         raise PermanentJobError(exc.message) from exc
+    except Exception:
+        # Storage or ffprobe trouble: retryable, unless this was the last attempt.
+        if ctx.job.attempts >= ctx.job.max_attempts:
+            log.exception("probe: media %s failed on its last attempt", media_id)
+            async with connect(ctx.pool, transaction=True) as conn:
+                await fail_media(conn, ctx.storage, media_id, PROBE_FAILED_MESSAGE)
+        raise
 
     async with connect(ctx.pool, transaction=True) as conn:
         done = await media_worker.finish_probe(conn, media_id, result)

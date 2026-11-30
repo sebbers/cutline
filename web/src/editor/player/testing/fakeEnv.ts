@@ -35,11 +35,19 @@ export interface FakeEnvOptions {
   /** The element clock runs this much fast (+) or slow (-) against the audio clock. */
   drift?: number;
   /**
-   * The audio clock's step (ms). Like Chrome's currentTime, `graph.now()` is then the start of
-   * the NEXT block: up to one step ahead of the audio entering the graph (measured in Chrome:
-   * 128 frames, 2.67 ms at 48 kHz). 0: exact.
+   * The audio clock's step (ms): `graph.now()` moves in jumps of this size, like Chrome's
+   * currentTime moves once per audio callback. 0: exact.
    */
   audioStepMs?: number;
+  /**
+   * How far `graph.now()` is ahead of the audio entering the graph right after a jump (ms);
+   * the audio then catches up over the step, so the graph audio is from `audioLeadMs` before
+   * now to `audioStepMs − audioLeadMs` after it. Default: the whole step (macOS Chrome,
+   * measured: −2.6..0 ms around 2.67–5.33 ms steps). Linux headless Chrome (null sink),
+   * measured: steps of 8.7–11.6 ms and the audio −1.2..+3.4 ms around currentTime: a step of
+   * ~10 with a lead of ~5 covers it.
+   */
+  audioLeadMs?: number;
   /**
    * At rates other than 1 (time-stretched), how far the audio entering the graph lags the
    * element's own clock, in wall ms (negative: it runs ahead). Drawn at each rate change.
@@ -347,7 +355,8 @@ export class FakeGraph implements AudioGraph {
   now(): number {
     const step = this.env.options.audioStepMs;
     if (step <= 0) return this.env.time / 1000;
-    return (Math.floor(this.env.time / step) + 1) * step / 1000;
+    const lead = this.env.options.audioLeadMs ?? step;
+    return (Math.floor(this.env.time / step) * step + lead) / 1000;
   }
   clockStep(): number {
     return this.env.options.audioStepMs / 1000;
@@ -384,7 +393,10 @@ export class FakeGraph implements AudioGraph {
 
 export class FakeEnv implements PlayerEnv {
   time = 0;
-  readonly options: Required<Omit<FakeEnvOptions, "startLatencyMs">> & { startLatencyMs: number | (() => number) };
+  readonly options: Required<Omit<FakeEnvOptions, "startLatencyMs" | "audioLeadMs">> & {
+    startLatencyMs: number | (() => number);
+    audioLeadMs?: number;
+  };
   readonly media: FakeMedia[] = [];
   graph: FakeGraph | null = null;
   /** URLs that fail to load. */

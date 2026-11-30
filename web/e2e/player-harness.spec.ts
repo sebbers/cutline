@@ -9,8 +9,39 @@ import { expect, test } from "@playwright/test";
 
 interface HarnessResult {
   done: boolean;
-  leaks: unknown[];
-  rows: { event: { kind: string } }[];
+  leaks: { fromMs: number; toMs: number; maxGain: number; samples: number; deck: number }[];
+  sampleRate: number | null;
+  outputLatencyMs: number | null;
+  userAgent: string;
+  rows: {
+    audibleOutMs: number | null;
+    audibleInMs: number | null;
+    leakMs: number;
+    event: {
+      kind: string;
+      reason?: string;
+      plannedEndMs: number;
+      plannedStartMs: number;
+      gapMs: number;
+      outGuardMs?: number;
+      inGuardMs?: number;
+      clockStepMs?: number;
+      clockSpreadMs?: number;
+    };
+  }[];
+}
+
+/** One line per join, for the CI log: where each fade really ended / began at the graph. */
+function joinTable(preset: string, result: HarnessResult): string {
+  const f = (x: number | null | undefined) => (x === null || x === undefined ? "  —  " : x.toFixed(2).padStart(6));
+  const head = `[${preset}] ${result.userAgent} | ${String(result.sampleRate)} Hz, output latency ${f(result.outputLatencyMs)} ms`;
+  const rows = result.rows.map(
+    ({ event: e, audibleOutMs, audibleInMs, leakMs }) =>
+      `  ${`${e.kind}${e.reason === undefined ? "" : `:${e.reason}`}`.padEnd(18)} ${`${e.plannedEndMs}->${e.plannedStartMs}`.padEnd(13)}` +
+      ` graph out ${f(audibleOutMs)} in ${f(audibleInMs)} | gap ${f(e.gapMs)} | guards out ${f(e.outGuardMs)} in ${f(e.inGuardMs)} step ${f(e.clockStepMs)} spread ${f(e.clockSpreadMs)} | cut heard ${f(leakMs)}`,
+  );
+  const leaks = result.leaks.map((l) => `  LEAK deck ${l.deck} ${l.fromMs.toFixed(2)}-${l.toMs.toFixed(2)} ms gain ${l.maxGain.toFixed(3)} (${l.samples} samples)`);
+  return [head, ...rows, ...leaks].join("\n");
 }
 
 /**
@@ -51,6 +82,7 @@ for (const { preset, minCrossfades } of PRESETS) {
       { timeout: 60_000 },
     );
     const result = await page.evaluate(() => (window as unknown as { __playerHarness: HarnessResult }).__playerHarness);
+    console.log(joinTable(preset, result));
     const crossfades = result.rows.filter((r) => r.event.kind === "crossfade").length;
 
     await expect(page.getByRole("status").filter({ hasText: "Cut audio heard" })).toHaveText(

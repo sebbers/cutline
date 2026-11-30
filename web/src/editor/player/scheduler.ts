@@ -42,8 +42,13 @@ export interface SchedulerConfig {
    * step (its "now" may be up to one step ahead of the audio entering the graph).
    */
   guardMs: number;
-  /** Wall ms between the range start and the start of a fade-in. */
+  /**
+   * Wall ms between the range start and the start of a fade-in. The engine adds the measured
+   * spread of the element clock against the audio clock.
+   */
   guardInMs: number;
+  /** The clock spread (wall ms) assumed until it has been measured (engine only). */
+  defaultClockSpreadMs: number;
   /**
    * Extra guards (wall ms) at rates other than 1, where Chrome's time-stretcher puts the audio
    * entering the graph anywhere from ~42 ms ahead of to ~10 ms behind the element's
@@ -83,8 +88,9 @@ export const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
   startLeadMs: 5,
   prerollLookaheadMs: 15,
   commitMs: 25,
-  guardMs: 1.5,
-  guardInMs: 1.5,
+  guardMs: 2,
+  guardInMs: 2,
+  defaultClockSpreadMs: 12,
   stretchGuardOutMs: 70,
   stretchGuardInMs: 20,
   fadeMs: 6,

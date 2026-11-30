@@ -74,6 +74,12 @@ export interface BoundaryEvent {
   readonly predictedErrorMs: number | null;
   /** The start latency estimate in use (wall ms). */
   readonly startLeadMs: number;
+  /** The guards in use at this join (wall ms): fade-out end before the cut, fade-in start after. */
+  readonly outGuardMs: number;
+  readonly inGuardMs: number;
+  /** The audio clock's observed step (ms), and the element-vs-audio clock spread in use (ms). */
+  readonly clockStepMs: number;
+  readonly clockSpreadMs: number;
   /** The decks left and joined, and when the fade-out ended / the fade-in began (audio clock, s). */
   readonly fromDeck: 0 | 1;
   readonly toDeck: 0 | 1;
@@ -153,6 +159,8 @@ interface Deck {
   videoFrameHandle: number | null;
   /** A preroll waiting for its precise start. */
   prerollTimer: number | null;
+  /** Steady (audio ms, element ms − rate × audio ms) samples, for `predictedPos`. */
+  fit: ClockFit;
   /** When play() was called for the preroll (wall ms), until it is seen moving. */
   prerollPlayedAt: number | null;
   readonly off: (() => void)[];
@@ -197,6 +205,34 @@ function median(xs: readonly number[]): number {
   return s.length % 2 === 1 ? (s[mid] ?? 0) : ((s[mid - 1] ?? 0) + (s[mid] ?? 0)) / 2;
 }
 
+interface ClockFit {
+  rate: number;
+  samples: [number, number][];
+}
+
+/** A least-squares line through a fit's samples (at least 15), or null. */
+function fitLine(fit: ClockFit): { at: (t: number) => number; residuals: number[] } | null {
+  const xs = fit.samples;
+  const n = xs.length;
+  if (n < 15) return null;
+  const mt = xs.reduce((s, [t]) => s + t, 0) / n;
+  const md = xs.reduce((s, [, d]) => s + d, 0) / n;
+  const den = xs.reduce((s, [t]) => s + (t - mt) ** 2, 0);
+  const slope = den === 0 ? 0 : xs.reduce((s, [t, d]) => s + (t - mt) * (d - md), 0) / den;
+  const at = (t: number) => md + slope * (t - mt);
+  return { at, residuals: xs.map(([t, d]) => d - at(t)) };
+}
+
+/** The p02..p98 range of a fit's residuals, in wall ms (at least 20 samples), or null. */
+function fitSpread(fit: ClockFit): number | null {
+  if (fit.samples.length < 20) return null;
+  const line = fitLine(fit);
+  if (line === null) return null;
+  const r = [...line.residuals].sort((a, b) => a - b);
+  const n = r.length;
+  return ((r[Math.ceil(0.98 * (n - 1))] ?? 0) - (r[Math.floor(0.02 * (n - 1))] ?? 0)) / fit.rate;
+}
+
 export class PlayerClock implements PlaybackClock, PlayerControls {
   private current: PlaybackState;
   private controlsState: PlayerControlsState;
@@ -231,6 +267,8 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   private errors: number[] = [];
   /** Start-latency samples (wall ms) and the estimate in use. */
   private leadSamples: number[] = [];
+  /** Recent clock-spread measurements (wall ms), from closed fits. */
+  private clockSpreads: number[] = [];
   private leadSeen = 0;
   private startLeadMs: number;
   private disposed = false;
@@ -518,6 +556,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       videoFrameHandle: null,
       prerollTimer: null,
       prerollPlayedAt: null,
+      fit: { rate: 1, samples: [] },
       off: [],
     };
     const on = (type: string, handler: () => void) => {
@@ -689,17 +728,70 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   }
 
   /**
-   * The fade-out guard (wall ms): the configured margin, plus the audio clock's step, plus
-   * the time-stretch margin at rates other than 1.
+   * The fade-out guard (wall ms): the configured margin, plus the measured spread of the
+   * element clock against the audio clock (or the audio clock's step, if larger), plus the
+   * time-stretch margin at rates other than 1.
    */
   private outGuardMs(): number {
     const stretch = this.controlsState.rate === 1 ? 0 : this.config.stretchGuardOutMs;
-    return this.config.guardMs + (this.graph?.clockStep() ?? 0) * 1000 + stretch;
+    const step = (this.graph?.clockStep() ?? 0) * 1000;
+    return this.config.guardMs + Math.max(step, this.clockSpreadMs()) + stretch;
   }
 
-  /** The fade-in guard (wall ms). */
+  /** The fade-in guard (wall ms): the margin plus the measured clock spread. */
   private inGuardMs(): number {
-    return this.config.guardInMs + (this.controlsState.rate === 1 ? 0 : this.config.stretchGuardInMs);
+    const stretch = this.controlsState.rate === 1 ? 0 : this.config.stretchGuardInMs;
+    return this.config.guardInMs + this.clockSpreadMs() + stretch;
+  }
+
+  /**
+   * How far the audio entering the graph can be from where the element clock and the audio
+   * clock together say it is (wall ms): the spread of `element.currentTime − rate ×
+   * AudioContext.currentTime` over steady playback (detrended). The audio clock moves in
+   * callback-sized jumps (2.7–11.6 ms measured) against the element clock, so this spread is
+   * the width of the uncertainty, measured on this machine at runtime; where that window sits
+   * differs by platform (measured: audio entering the graph −2.6..0 ms from currentTime on
+   * macOS, spread ~2.8; −1.2..+3.4 ms on Linux headless with a null sink). So each guard
+   * allows a whole spread on its own side. Until measured, a conservative default.
+   */
+  private clockSpreadMs(): number {
+    const live = this.decks.map((d) => fitSpread(d.fit)).filter((x): x is number => x !== null);
+    const known = [...this.clockSpreads, ...live];
+    return known.length === 0 ? this.config.defaultClockSpreadMs : Math.max(...known);
+  }
+
+  /**
+   * One (audio ms, element ms − rate × audio ms) sample per playing deck per tick. A fit through
+   * them predicts each deck's position (`predictedPos`), so one stale currentTime reading
+   * can't move a fade; a pause, seek, rate change or jump starts a new fit.
+   */
+  private sampleClocks(): void {
+    if (this.graph === null) return;
+    const t = this.audioNow() * 1000;
+    for (const deck of this.decks) {
+      const steady = !deck.media.paused && deck.advancing && !deck.seekPending;
+      const d = this.posMs(deck) - deck.rate * t;
+      const last = deck.fit.samples.at(-1);
+      if (!steady || deck.fit.rate !== deck.rate || (last !== undefined && Math.abs(d - last[1]) > 30)) this.closeFit(deck);
+      if (!steady) continue;
+      deck.fit.rate = deck.rate;
+      deck.fit.samples.push([t, d]);
+      if (deck.fit.samples.length > 120) deck.fit.samples.shift();
+    }
+  }
+
+  private closeFit(deck: Deck): void {
+    const spread = fitSpread(deck.fit);
+    if (spread !== null) this.clockSpreads = [...this.clockSpreads, spread].slice(-8);
+    deck.fit = { rate: deck.rate, samples: [] };
+  }
+
+  /** Where `deck` is now (source ms): from its fit when it has one, else its currentTime. */
+  private predictedPos(deck: Deck): number {
+    const line = fitLine(deck.fit);
+    if (line === null) return this.posMs(deck);
+    const t = this.audioNow() * 1000;
+    return line.at(t) + deck.rate * t;
   }
 
   /** When `deck`, playing kept range `range`, must be silent (audio clock, s). */
@@ -711,7 +803,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
 
   /** Audio-clock time at which `deck` reaches source time `ms` (now if it already has). */
   private arrivalAt(deck: Deck, ms: number): number {
-    const wallMs = Math.max(0, (ms - this.posMs(deck)) / this.controlsState.rate);
+    const wallMs = Math.max(0, (ms - this.predictedPos(deck)) / this.controlsState.rate);
     return this.audioNow() + wallMs / 1000 + this.config.pipelineLatencyS;
   }
 
@@ -903,6 +995,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     const now = this.audioNow();
     if (this.graph === null) for (const deck of this.decks) deck.soft.apply(now);
     for (const deck of this.decks) this.observe(deck);
+    this.sampleClocks();
 
     this.runTransition(now);
 
@@ -927,7 +1020,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       for (const action of decide({
         kept: this.playTimeline.kept,
         rate: this.controlsState.rate,
-        active: { range: this.activeRange, posMs: this.posMs(this.active) },
+        active: { range: this.activeRange, posMs: this.predictedPos(this.active) },
         standby: this.standbyView(),
         config: { ...this.config, startLeadMs: this.startLeadMs, guardMs: this.outGuardMs(), guardInMs: this.inGuardMs() },
       })) {
@@ -966,7 +1059,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     if (s.target === null || s.phase === "idle") return { phase: "idle" };
     if (s.phase === "seeking") return { phase: "seeking", target: s.target };
     if (s.phase === "ready") return { phase: "ready", target: s.target };
-    return { phase: "prerolling", target: s.target, posMs: this.posMs(s), advancing: s.advancing, rate: s.rate };
+    return { phase: "prerolling", target: s.target, posMs: this.predictedPos(s), advancing: s.advancing, rate: s.rate };
   }
 
   private apply(action: Action): void {
@@ -1077,6 +1170,10 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           gapMs: (t.inAt - t.outAt) * 1000,
           predictedErrorMs: t.predictedErrorMs,
           startLeadMs: this.startLeadMs,
+          outGuardMs: this.outGuardMs(),
+          inGuardMs: this.inGuardMs(),
+          clockStepMs: (this.graph?.clockStep() ?? 0) * 1000,
+          clockSpreadMs: this.clockSpreadMs(),
           fromDeck: from.index,
           toDeck: t.to.index,
           outAt: t.outAt,
@@ -1111,6 +1208,10 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           gapMs: 0,
           predictedErrorMs: null,
           startLeadMs: this.startLeadMs,
+          outGuardMs: this.outGuardMs(),
+          inGuardMs: this.inGuardMs(),
+          clockStepMs: (this.graph?.clockStep() ?? 0) * 1000,
+          clockSpreadMs: this.clockSpreadMs(),
           fromDeck: this.active.index,
           toDeck: this.active.index,
           outAt: null,
@@ -1133,6 +1234,10 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           gapMs: 0,
           predictedErrorMs: null,
           startLeadMs: this.startLeadMs,
+          outGuardMs: this.outGuardMs(),
+          inGuardMs: this.inGuardMs(),
+          clockStepMs: (this.graph?.clockStep() ?? 0) * 1000,
+          clockSpreadMs: this.clockSpreadMs(),
           fromDeck: this.active.index,
           toDeck: this.active.index,
           outAt: null,

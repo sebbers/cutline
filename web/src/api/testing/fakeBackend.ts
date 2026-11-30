@@ -1,11 +1,12 @@
 /**
  * An in-memory api for tests: the auth, projects, media, jobs and upload routes the web
- * shell uses, plus a fake object store for the presigned part PUTs. Every handler is typed
- * against the contract through `contractHttp`.
+ * shell uses, the transcript and edit routes the editor uses (with the C6 revision check
+ * and its 409), plus a fake object store for the presigned part PUTs and peaks files.
+ * Every api handler is typed against the contract through `contractHttp`.
  */
 import { http, HttpResponse } from "msw/http";
 
-import type { Job, Media, Project, User } from "../types";
+import type { Edit, EditSaveRequest, Job, Media, Project, Transcript, User } from "../types";
 import { contractHttp, errorBody, serverError } from "./contractHttp";
 
 export const STORAGE_ORIGIN = "https://storage.test";
@@ -63,6 +64,24 @@ export function makeJob(overrides: Partial<Job> = {}): Job {
   };
 }
 
+export function makeTranscript(overrides: Partial<Transcript> = {}): Transcript {
+  return {
+    id: uuid(),
+    media_id: uuid(),
+    model: "small.en",
+    language: "en",
+    version: 1,
+    created_at: NOW,
+    words: [],
+    ...overrides,
+  };
+}
+
+/** The edit GET returns before the first save. */
+export function emptyEdit(projectId: string): Edit {
+  return { project_id: projectId, revision: 0, cuts: [], base_transcript_version: null, transcript_id: null };
+}
+
 export interface FakeUpload {
   mediaId: string;
   projectId: string;
@@ -109,6 +128,18 @@ export interface FakeState {
   onPut?: (partNumber: number, attempt: number) => void;
   /** Count of requests per "METHOD path-template" for assertions. */
   calls: Map<string, number>;
+  /** media id → its latest transcript (GET /transcript is a 404 no_transcript without one). */
+  transcripts: Map<string, Transcript>;
+  /** project id → its current edit (absent: revision 0, no cuts). */
+  edits: Map<string, Edit>;
+  /** Every PUT /edit body, in arrival order (including rejected ones). */
+  editSaves: EditSaveRequest[];
+  /** Delay before each PUT /edit answers, in ms. */
+  saveDelayMs: number;
+  /** How many of the next PUT /edit requests fail with a 503. */
+  failSaves: number;
+  /** media id → peaks file bytes, served at `${STORAGE_ORIGIN}/peaks/<media id>`. */
+  peaks: Map<string, ArrayBuffer>;
 }
 
 /** Resolve after `ms`, or as soon as the request is aborted. */
@@ -146,7 +177,35 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
     failUrls: new Map(),
     urlExpiresAt: "2099-01-01T00:00:00Z",
     calls: new Map(),
+    transcripts: new Map(),
+    edits: new Map(),
+    editSaves: [],
+    saveDelayMs: 0,
+    failSaves: 0,
+    peaks: new Map(),
     ...initial,
+  };
+
+  const projectEdit = (projectId: string): Edit => state.edits.get(projectId) ?? emptyEdit(projectId);
+
+  /**
+   * Save like the api would, as if from another tab: bumps the revision and returns the new
+   * edit. Tests use it to set up a 409.
+   */
+  const saveAsAnotherTab = (projectId: string, cuts: Edit["cuts"]): Edit => {
+    const current = projectEdit(projectId);
+    const project = state.projects.find((p) => p.id === projectId);
+    const transcript = project?.media_id ? state.transcripts.get(project.media_id) : undefined;
+    const next: Edit = {
+      project_id: projectId,
+      revision: current.revision + 1,
+      cuts,
+      base_transcript_version: transcript?.version ?? 1,
+      transcript_id: transcript?.id ?? null,
+      created_at: NOW,
+    };
+    state.edits.set(projectId, next);
+    return next;
   };
 
   let urlSeq = 0;
@@ -233,6 +292,58 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       const media = state.media.get(params.media_id);
       return media ? reply(200, media) : reply(404, notFound());
     }),
+    contractHttp("get", "/v1/media/{media_id}/transcript", ({ params, reply }) => {
+      count("GET /v1/media/{media_id}/transcript");
+      if (!state.signedIn) return reply(401, unauthorized());
+      if (!state.media.has(params.media_id)) return reply(404, notFound());
+      const transcript = state.transcripts.get(params.media_id);
+      return transcript
+        ? reply(200, transcript)
+        : reply(404, errorBody("no_transcript", "This media has no transcript yet"));
+    }),
+
+    contractHttp("get", "/v1/projects/{project_id}/edit", ({ params, reply }) => {
+      count("GET /v1/projects/{project_id}/edit");
+      if (!state.signedIn) return reply(401, unauthorized());
+      if (!state.projects.some((p) => p.id === params.project_id)) return reply(404, notFound());
+      return reply(200, projectEdit(params.project_id));
+    }),
+    // Like the api: base_revision must be the current revision (else 409 with the current
+    // edit, C6), and base_transcript_version must be the project's transcript.
+    contractHttp("put", "/v1/projects/{project_id}/edit", async ({ request, params, body, reply }) => {
+      count("PUT /v1/projects/{project_id}/edit");
+      state.editSaves.push(body);
+      if (state.saveDelayMs > 0) await wait(state.saveDelayMs, request.signal);
+      if (!state.signedIn) return reply(401, unauthorized());
+      const project = state.projects.find((p) => p.id === params.project_id);
+      if (!project) return reply(404, notFound());
+      if (state.failSaves > 0) {
+        state.failSaves -= 1;
+        return serverError(503, "Database unavailable");
+      }
+      const current = projectEdit(project.id);
+      if (body.base_revision !== current.revision) {
+        return reply(409, {
+          error: { code: "stale_revision", message: `The edit is at revision ${current.revision}` },
+          current,
+        });
+      }
+      const transcript = project.media_id ? state.transcripts.get(project.media_id) : undefined;
+      if (transcript?.version !== body.base_transcript_version) {
+        return reply(400, errorBody("invalid_transcript_version", "No such transcript version"));
+      }
+      const next: Edit = {
+        project_id: project.id,
+        revision: current.revision + 1,
+        cuts: body.cuts,
+        base_transcript_version: body.base_transcript_version,
+        transcript_id: transcript.id,
+        created_at: NOW,
+      };
+      state.edits.set(project.id, next);
+      return reply(200, next);
+    }),
+
     contractHttp("get", "/v1/jobs/{job_id}", ({ params, reply }) => {
       count("GET /v1/jobs/{job_id}");
       if (!state.signedIn) return reply(401, unauthorized());
@@ -330,6 +441,14 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       return reply(204);
     }),
 
+    // Peaks files (media.peaks_url points here in editor tests).
+    http.get(`${STORAGE_ORIGIN}/peaks/:mediaId`, ({ params }) => {
+      const bytes = state.peaks.get(String(params.mediaId));
+      return bytes
+        ? new HttpResponse(bytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } })
+        : new HttpResponse(null, { status: 404 });
+    }),
+
     // The object store: presigned part PUTs, with the CORS rules the real bucket needs
     // (allow the app's origin, allow PUT, expose ETag). ETag is quoted, as S3 sends it.
     http.options(`${STORAGE_ORIGIN}/bucket/:mediaId`, () => new HttpResponse(null, { status: 204, headers: cors })),
@@ -363,5 +482,5 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
     }),
   ];
 
-  return { state, handlers };
+  return { state, handlers, saveAsAnotherTab };
 }

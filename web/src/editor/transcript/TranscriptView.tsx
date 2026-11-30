@@ -92,6 +92,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
   const followRef = useRef(true);
   const activeRef = useRef(-1);
   const wasPlayingRef = useRef(false);
+  const playBlockRef = useRef(-1);
   const programmaticUntil = useRef(0);
   const clickSelect = useRef(false);
   const drag = useRef<{ last: number; moved: boolean } | null>(null);
@@ -152,15 +153,24 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
 
   useClockFrame(clock, ({ sourceMs, playing: isPlaying }) => {
     // Starting playback again resumes following.
-    if (isPlaying && !wasPlayingRef.current && !followRef.current) setFollowing(true);
+    const started = isPlaying && !wasPlayingRef.current;
+    if (started && !followRef.current) setFollowing(true);
     wasPlayingRef.current = isPlaying;
     const i = wordIndexAt(words, sourceMs);
-    if (i === activeRef.current) return;
-    setActive(i);
+    const changed = i !== activeRef.current;
+    if (changed) setActive(i);
     if (i < 0 || !isPlaying || !followRef.current || drag.current !== null) return;
     const el = byId(i);
-    if (el !== null) keepInView(el);
-    else setPlayBlock(layout.blockOf[i] ?? -1); // mount it; the layout effect below scrolls
+    if (el !== null) {
+      if (changed || started) keepInView(el);
+      return;
+    }
+    // Not mounted: mount its block (one render per block); the layout effect below scrolls.
+    const b = layout.blockOf[i] ?? -1;
+    if (b !== playBlockRef.current) {
+      playBlockRef.current = b;
+      setPlayBlock(b);
+    }
   });
 
   // After any commit, re-apply the highlight (a block may have remounted).
@@ -397,7 +407,10 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
               const i = activeRef.current >= 0 ? activeRef.current : wordIndexAt(words, clock.state.sourceMs);
               const el = byId(i);
               if (el !== null) scrollTo(el, "center");
-              else if (i >= 0) setPlayBlock(layout.blockOf[i] ?? -1);
+              else if (i >= 0) {
+                playBlockRef.current = layout.blockOf[i] ?? -1;
+                setPlayBlock(playBlockRef.current);
+              }
             }}
           >
             Follow playback

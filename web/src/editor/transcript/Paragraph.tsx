@@ -94,9 +94,10 @@ function ParagraphImpl(props: ParagraphProps) {
   const { block, words, layout, cutMask, pauseCut, selLo, selHi, focus, hideCut, expanded, canCutPause, wordId } = props;
   const out: ReactNode[] = [];
   let i = block.start;
+  let shownUntil = -1; // end of an expanded cut run being rendered
   while (i < block.end) {
     // Hide-cut mode: a run of cut words becomes one ⋯ marker unless expanded or selected.
-    if (hideCut && cutMask[i] === 1) {
+    if (hideCut && cutMask[i] === 1 && i >= shownUntil) {
       let runEnd = i;
       while (runEnd < block.end && cutMask[runEnd] === 1) runEnd += 1;
       const touchesSelection = selLo !== -1 && selLo < runEnd && selHi >= i;
@@ -117,6 +118,7 @@ function ParagraphImpl(props: ParagraphProps) {
         i = runEnd;
         continue;
       }
+      shownUntil = runEnd;
     }
     const w = words[i] as TranscriptWord;
     const cut = cutMask[i] === 1;

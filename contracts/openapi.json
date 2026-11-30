@@ -206,6 +206,7 @@
       },
       "Export": {
         "additionalProperties": false,
+        "description": "An export as the owner sees it. The file facts are null until it is ready.\n\nThe internal `vtt_key` (the WebVTT of the edit the share page plays) is never exposed\nhere; neither are storage keys. Downloads go through ExportDownload.",
         "properties": {
           "aspect": {
             "enum": [
@@ -240,6 +241,7 @@
                 "type": "null"
               }
             ],
+            "description": "Duration of the rendered file",
             "title": "Duration Ms"
           },
           "error": {
@@ -261,6 +263,18 @@
             "title": "Format",
             "type": "string"
           },
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Rendered picture height (mp4 only)",
+            "title": "Height"
+          },
           "id": {
             "format": "uuid",
             "title": "Id",
@@ -274,6 +288,18 @@
           "revision": {
             "title": "Revision",
             "type": "integer"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Size of the rendered file",
+            "title": "Size Bytes"
           },
           "state": {
             "enum": [
@@ -289,6 +315,18 @@
             "format": "date-time",
             "title": "Updated At",
             "type": "string"
+          },
+          "width": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Rendered picture width (mp4 only)",
+            "title": "Width"
           }
         },
         "required": [
@@ -1011,8 +1049,11 @@
       },
       "PublicMedia": {
         "additionalProperties": false,
+        "description": "The rendered export file. Never the source media.",
         "properties": {
           "duration_ms": {
+            "description": "Duration of the export file (= the edited duration)",
+            "minimum": 0.0,
             "title": "Duration Ms",
             "type": "integer"
           },
@@ -1032,21 +1073,12 @@
             "title": "Height"
           },
           "mime": {
+            "description": "video/mp4 or audio/mp4",
             "title": "Mime",
             "type": "string"
           },
-          "peaks_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Peaks Url"
-          },
           "playback_url": {
+            "description": "Presigned GET URL of the export file",
             "title": "Playback Url",
             "type": "string"
           },
@@ -1073,29 +1105,25 @@
       },
       "PublicShare": {
         "additionalProperties": false,
-        "description": "What an anonymous viewer gets: only the edited version.\n\nThe server computes the kept ranges with cutline_core.timeline, and `words` holds\nonly the words that survive the edit (source times, original indices), so the text\nof cut words never reaches a viewer. Captions come from the kept words.",
+        "description": "What an anonymous viewer gets: only the rendered export and the words it contains.\n\n`words` are the kept words only (cutline_core.captions.edited_words), in order, with\ntimes in edited time, so the page can highlight the transcript in sync with the\nfile. The text of a cut word never appears here, nor in the captions file.",
         "properties": {
-          "kept": {
-            "description": "Kept source ranges [start_ms, end_ms), sorted",
-            "items": {
-              "maxItems": 2,
-              "minItems": 2,
-              "prefixItems": [
-                {
-                  "description": "Integer milliseconds",
-                  "minimum": 0.0,
-                  "type": "integer"
-                },
-                {
-                  "description": "Integer milliseconds",
-                  "minimum": 0.0,
-                  "type": "integer"
-                }
-              ],
-              "type": "array"
-            },
-            "title": "Kept",
-            "type": "array"
+          "captions_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Presigned GET URL of the WebVTT of the edit; null if it has no words",
+            "title": "Captions Url"
+          },
+          "expires_at": {
+            "description": "When the presigned URLs expire; refetch before then",
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
           },
           "media": {
             "$ref": "#/components/schemas/PublicMedia"
@@ -1108,15 +1136,9 @@
             "title": "Title",
             "type": "string"
           },
-          "total_ms": {
-            "description": "Integer milliseconds",
-            "minimum": 0.0,
-            "title": "Total Ms",
-            "type": "integer"
-          },
           "words": {
             "items": {
-              "$ref": "#/components/schemas/TranscriptWord"
+              "$ref": "#/components/schemas/PublicWord"
             },
             "title": "Words",
             "type": "array"
@@ -1126,11 +1148,39 @@
           "title",
           "revision",
           "media",
-          "kept",
-          "total_ms",
-          "words"
+          "words",
+          "expires_at"
         ],
         "title": "PublicShare",
+        "type": "object"
+      },
+      "PublicWord": {
+        "additionalProperties": false,
+        "description": "A kept word in EDITED time (milliseconds into the export file). No index, by design.",
+        "properties": {
+          "end_ms": {
+            "description": "Integer milliseconds",
+            "minimum": 0.0,
+            "title": "End Ms",
+            "type": "integer"
+          },
+          "start_ms": {
+            "description": "Integer milliseconds",
+            "minimum": 0.0,
+            "title": "Start Ms",
+            "type": "integer"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "start_ms",
+          "end_ms"
+        ],
+        "title": "PublicWord",
         "type": "object"
       },
       "ServerEvent": {
@@ -1184,6 +1234,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "export_id": {
+            "format": "uuid",
+            "title": "Export Id",
+            "type": "string"
+          },
           "id": {
             "format": "uuid",
             "title": "Id",
@@ -1195,6 +1250,7 @@
             "type": "string"
           },
           "revision": {
+            "description": "The edit revision of the export (derived, for display)",
             "title": "Revision",
             "type": "integer"
           },
@@ -1215,6 +1271,7 @@
             "type": "string"
           },
           "url": {
+            "description": "The public page URL for this link",
             "title": "Url",
             "type": "string"
           }
@@ -1222,6 +1279,7 @@
         "required": [
           "id",
           "project_id",
+          "export_id",
           "revision",
           "token",
           "url",
@@ -1233,15 +1291,15 @@
       "ShareLinkCreate": {
         "additionalProperties": false,
         "properties": {
-          "revision": {
-            "description": "A saved edit revision (>= 1)",
-            "minimum": 1.0,
-            "title": "Revision",
-            "type": "integer"
+          "export_id": {
+            "description": "A ready export of this project; the link plays only that file",
+            "format": "uuid",
+            "title": "Export Id",
+            "type": "string"
           }
         },
         "required": [
-          "revision"
+          "export_id"
         ],
         "title": "ShareLinkCreate",
         "type": "object"
@@ -3094,6 +3152,7 @@
     },
     "/v1/projects/{project_id}/exports": {
       "post": {
+        "description": "Inserts a queued export and enqueues one `export` job with payload `{\"export_id\": ...}` (cutline_core.models.exports.ExportJobPayload).",
         "operationId": "create_export",
         "parameters": [
           {
@@ -3156,7 +3215,7 @@
                 }
               }
             },
-            "description": "Media not ready, or the revision does not exist"
+            "description": "Media not ready, the revision does not exist, or an mp4 of media with no video"
           },
           "413": {
             "content": {
@@ -3387,6 +3446,7 @@
         ]
       },
       "post": {
+        "description": "The export must belong to this project and be ready; otherwise 409. The link's revision is the export's.",
         "operationId": "create_share_link",
         "parameters": [
           {
@@ -3449,7 +3509,7 @@
                 }
               }
             },
-            "description": "The revision does not exist"
+            "description": "The export is not in this project, or is not ready"
           },
           "413": {
             "content": {
@@ -3487,7 +3547,7 @@
             "APIKeyCookie": []
           }
         ],
-        "summary": "Create a share link for a saved edit revision",
+        "summary": "Create a share link that plays one ready export",
         "tags": [
           "share"
         ]
@@ -3495,7 +3555,7 @@
     },
     "/v1/public/share/{token}": {
       "get": {
-        "description": "Unknown and revoked tokens both return 404 (C8).",
+        "description": "Unauthenticated. Returns only the rendered export, its WebVTT and the kept words in edited time; never the source media or a cut word. Unknown and revoked tokens both return 404 (C8).",
         "operationId": "get_public_share",
         "parameters": [
           {

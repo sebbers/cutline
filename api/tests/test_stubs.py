@@ -77,7 +77,7 @@ ROUTES: list[tuple[str, str, str, dict[str, Any] | None]] = [
     ),
     ("GET", "/v1/exports/{export_id}", f"/v1/exports/{U}", None),
     ("GET", "/v1/exports/{export_id}/download", f"/v1/exports/{U}/download", None),
-    ("POST", "/v1/projects/{project_id}/share-links", f"/v1/projects/{U}/share-links", {"revision": 1}),
+    ("POST", "/v1/projects/{project_id}/share-links", f"/v1/projects/{U}/share-links", {"export_id": U}),
     ("GET", "/v1/projects/{project_id}/share-links", f"/v1/projects/{U}/share-links", None),
     ("POST", "/v1/share-links/{share_link_id}/revoke", f"/v1/share-links/{U}/revoke", None),
     ("GET", "/v1/public/share/{token}", f"/v1/public/share/{TOKEN}", None),

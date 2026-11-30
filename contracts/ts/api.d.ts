@@ -333,7 +333,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Queue an export of a saved edit revision */
+        /**
+         * Queue an export of a saved edit revision
+         * @description Inserts a queued export and enqueues one `export` job with payload `{"export_id": ...}` (cutline_core.models.exports.ExportJobPayload).
+         */
         post: operations["create_export"];
         delete?: never;
         options?: never;
@@ -371,7 +374,10 @@ export interface paths {
         /** The project's share links */
         get: operations["list_share_links"];
         put?: never;
-        /** Create a share link for a saved edit revision */
+        /**
+         * Create a share link that plays one ready export
+         * @description The export must belong to this project and be ready; otherwise 409. The link's revision is the export's.
+         */
         post: operations["create_share_link"];
         delete?: never;
         options?: never;
@@ -388,7 +394,7 @@ export interface paths {
         };
         /**
          * Public view of a share link (no session needed)
-         * @description Unknown and revoked tokens both return 404 (C8).
+         * @description Unauthenticated. Returns only the rendered export, its WebVTT and the kept words in edited time; never the source media or a cut word. Unknown and revoked tokens both return 404 (C8).
          */
         get: operations["get_public_share"];
         put?: never;
@@ -497,7 +503,13 @@ export interface components {
         ErrorResponse: {
             error: components["schemas"]["ErrorBody"];
         };
-        /** Export */
+        /**
+         * Export
+         * @description An export as the owner sees it. The file facts are null until it is ready.
+         *
+         *     The internal `vtt_key` (the WebVTT of the edit the share page plays) is never exposed
+         *     here; neither are storage keys. Downloads go through ExportDownload.
+         */
         Export: {
             /**
              * Aspect
@@ -514,7 +526,10 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
-            /** Duration Ms */
+            /**
+             * Duration Ms
+             * @description Duration of the rendered file
+             */
             duration_ms?: number | null;
             /** Error */
             error?: string | null;
@@ -523,6 +538,11 @@ export interface components {
              * @enum {string}
              */
             format: "mp4" | "m4a";
+            /**
+             * Height
+             * @description Rendered picture height (mp4 only)
+             */
+            height?: number | null;
             /**
              * Id
              * Format: uuid
@@ -536,6 +556,11 @@ export interface components {
             /** Revision */
             revision: number;
             /**
+             * Size Bytes
+             * @description Size of the rendered file
+             */
+            size_bytes?: number | null;
+            /**
              * State
              * @enum {string}
              */
@@ -545,6 +570,11 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /**
+             * Width
+             * @description Rendered picture width (mp4 only)
+             */
+            width?: number | null;
         };
         /** ExportCreate */
         ExportCreate: {
@@ -834,52 +864,78 @@ export interface components {
             /** Title */
             title?: string | null;
         };
-        /** PublicMedia */
+        /**
+         * PublicMedia
+         * @description The rendered export file. Never the source media.
+         */
         PublicMedia: {
-            /** Duration Ms */
+            /**
+             * Duration Ms
+             * @description Duration of the export file (= the edited duration)
+             */
             duration_ms: number;
             /** Has Video */
             has_video: boolean;
             /** Height */
             height?: number | null;
-            /** Mime */
+            /**
+             * Mime
+             * @description video/mp4 or audio/mp4
+             */
             mime: string;
-            /** Peaks Url */
-            peaks_url?: string | null;
-            /** Playback Url */
+            /**
+             * Playback Url
+             * @description Presigned GET URL of the export file
+             */
             playback_url: string;
             /** Width */
             width?: number | null;
         };
         /**
          * PublicShare
-         * @description What an anonymous viewer gets: only the edited version.
+         * @description What an anonymous viewer gets: only the rendered export and the words it contains.
          *
-         *     The server computes the kept ranges with cutline_core.timeline, and `words` holds
-         *     only the words that survive the edit (source times, original indices), so the text
-         *     of cut words never reaches a viewer. Captions come from the kept words.
+         *     `words` are the kept words only (cutline_core.captions.edited_words), in order, with
+         *     times in edited time, so the page can highlight the transcript in sync with the
+         *     file. The text of a cut word never appears here, nor in the captions file.
          */
         PublicShare: {
             /**
-             * Kept
-             * @description Kept source ranges [start_ms, end_ms), sorted
+             * Captions Url
+             * @description Presigned GET URL of the WebVTT of the edit; null if it has no words
              */
-            kept: [
-                number,
-                number
-            ][];
+            captions_url?: string | null;
+            /**
+             * Expires At
+             * Format: date-time
+             * @description When the presigned URLs expire; refetch before then
+             */
+            expires_at: string;
             media: components["schemas"]["PublicMedia"];
             /** Revision */
             revision: number;
             /** Title */
             title: string;
+            /** Words */
+            words: components["schemas"]["PublicWord"][];
+        };
+        /**
+         * PublicWord
+         * @description A kept word in EDITED time (milliseconds into the export file). No index, by design.
+         */
+        PublicWord: {
             /**
-             * Total Ms
+             * End Ms
              * @description Integer milliseconds
              */
-            total_ms: number;
-            /** Words */
-            words: components["schemas"]["TranscriptWord"][];
+            end_ms: number;
+            /**
+             * Start Ms
+             * @description Integer milliseconds
+             */
+            start_ms: number;
+            /** Text */
+            text: string;
         };
         /**
          * ServerEvent
@@ -906,6 +962,11 @@ export interface components {
              */
             created_at: string;
             /**
+             * Export Id
+             * Format: uuid
+             */
+            export_id: string;
+            /**
              * Id
              * Format: uuid
              */
@@ -915,22 +976,29 @@ export interface components {
              * Format: uuid
              */
             project_id: string;
-            /** Revision */
+            /**
+             * Revision
+             * @description The edit revision of the export (derived, for display)
+             */
             revision: number;
             /** Revoked At */
             revoked_at?: string | null;
             /** Token */
             token: string;
-            /** Url */
+            /**
+             * Url
+             * @description The public page URL for this link
+             */
             url: string;
         };
         /** ShareLinkCreate */
         ShareLinkCreate: {
             /**
-             * Revision
-             * @description A saved edit revision (>= 1)
+             * Export Id
+             * Format: uuid
+             * @description A ready export of this project; the link plays only that file
              */
-            revision: number;
+            export_id: string;
         };
         /** ShareLinkList */
         ShareLinkList: {
@@ -2244,7 +2312,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Media not ready, or the revision does not exist */
+            /** @description Media not ready, the revision does not exist, or an mp4 of media with no video */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2462,7 +2530,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The revision does not exist */
+            /** @description The export is not in this project, or is not ready */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -17,7 +17,14 @@ router = APIRouter(prefix="/v1", tags=["exports"], responses=NOT_IMPLEMENTED)
     "/projects/{project_id}/exports",
     status_code=status.HTTP_201_CREATED,
     summary="Queue an export of a saved edit revision",
-    responses={**OWNED, 409: _error("Media not ready, or the revision does not exist")},
+    description=(
+        "Inserts a queued export and enqueues one `export` job with payload "
+        '`{"export_id": ...}` (cutline_core.models.exports.ExportJobPayload).'
+    ),
+    responses={
+        **OWNED,
+        409: _error("Media not ready, the revision does not exist, or an mp4 of media with no video"),
+    },
 )
 async def create_export(user: CurrentUser, project_id: UUID, body: ExportCreate) -> Export:
     del user, project_id, body

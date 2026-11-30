@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import importlib
+from uuid import uuid4
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from cutline_core.models import EditSaveRequest, ExportCreate, PublicShare, ServerEvent
+from cutline_core.models import (
+    EditSaveRequest,
+    ExportCreate,
+    ExportJobPayload,
+    PublicMedia,
+    PublicShare,
+    PublicWord,
+    ServerEvent,
+    ShareLinkCreate,
+)
 from cutline_core.models.edits import Cut
+from cutline_core.models.exports import export_job_dedupe_key
 from cutline_core.settings import Settings
 from cutline_core.timeline import PauseCut, WordCut, compute_timeline
 
@@ -50,9 +61,45 @@ def test_audio_export_cannot_burn_in_or_crop() -> None:
     assert ExportCreate(revision=1, format="m4a", captions="srt").captions == "srt"
 
 
-def test_public_share_carries_no_cuts() -> None:
-    assert "cuts" not in PublicShare.model_fields
-    assert {"kept", "total_ms", "words"} <= set(PublicShare.model_fields)
+def test_public_share_carries_only_the_rendered_export() -> None:
+    # The privacy rule (models/share.py): nothing that could reveal the source or a cut word.
+    assert set(PublicShare.model_fields) == {
+        "title",
+        "revision",
+        "media",
+        "captions_url",
+        "words",
+        "expires_at",
+    }
+    assert set(PublicMedia.model_fields) == {
+        "playback_url",
+        "mime",
+        "duration_ms",
+        "has_video",
+        "width",
+        "height",
+    }
+    assert set(PublicWord.model_fields) == {"text", "start_ms", "end_ms"}  # no index: gaps would show cuts
+
+
+def test_share_link_create_takes_an_export_not_a_revision() -> None:
+    eid = uuid4()
+    assert ShareLinkCreate.model_validate({"export_id": str(eid)}).export_id == eid
+    with pytest.raises(ValidationError):
+        ShareLinkCreate.model_validate({"revision": 1})
+    with pytest.raises(ValidationError):
+        ShareLinkCreate.model_validate({"export_id": str(eid), "revision": 1})
+
+
+def test_export_job_payload_is_exactly_the_export_id() -> None:
+    eid = uuid4()
+    payload = ExportJobPayload(export_id=eid).to_payload()
+    assert payload == {"export_id": str(eid)}
+    assert ExportJobPayload.model_validate(payload).export_id == eid
+    for bad in ({}, {"export_id": "nope"}, {"export_id": str(eid), "revision": 1}):
+        with pytest.raises(ValidationError):
+            ExportJobPayload.model_validate(bad)
+    assert export_job_dedupe_key(eid) == f"export:{eid}"
 
 
 def test_server_event_is_discriminated_by_type() -> None:

@@ -1,0 +1,208 @@
+"""ffprobe parsing and the C7 checks (Track C). Uses the real ffprobe on generated clips."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cutline_core.media import (
+    MediaCheckError,
+    ProbeResult,
+    check_limits,
+    parse_ffprobe,
+    probe_and_check,
+    probe_file,
+)
+from cutline_core.settings import Settings
+
+
+def ffmpeg(*args: str) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, timeout=60)
+
+
+@pytest.fixture(scope="module")
+def clips(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    d = tmp_path_factory.mktemp("clips")
+    out = {
+        "m4a": d / "tone.m4a",
+        "wav": d / "tone.wav",
+        "mp3": d / "tone.mp3",
+        "mp4": d / "video.mp4",
+        "silent_mp4": d / "silent.mp4",
+        "ogg": d / "tone.ogg",
+        "png": d / "image.png",
+    }
+    ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", str(out["m4a"]))
+    ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1.5:sample_rate=22050", str(out["wav"]))
+    ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(out["mp3"]))
+    ffmpeg(
+        "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(out["mp4"]),
+    )  # fmt: skip
+    ffmpeg(
+        "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out["silent_mp4"]),
+    )  # fmt: skip
+    ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "libvorbis", str(out["ogg"]))
+    ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x64:duration=1", "-frames:v", "1", str(out["png"]))
+    return out
+
+
+def settings(**kw: Any) -> Settings:
+    return Settings(**kw)
+
+
+async def test_probe_audio_only_m4a(clips: dict[str, Path]) -> None:
+    r = await probe_and_check(clips["m4a"], settings())
+    assert r.has_audio and not r.has_video
+    assert r.width is None and r.height is None
+    assert r.sample_rate == 44100
+    assert abs(r.duration_ms - 2000) <= 50
+    assert r.size_bytes == clips["m4a"].stat().st_size
+
+
+async def test_probe_video(clips: dict[str, Path]) -> None:
+    r = await probe_and_check(clips["mp4"], settings())
+    assert r.has_video and r.has_audio
+    assert (r.width, r.height) == (320, 240)
+    assert abs(r.duration_ms - 2000) <= 100
+
+
+async def test_probe_wav_and_mp3(clips: dict[str, Path]) -> None:
+    wav = await probe_and_check(clips["wav"], settings())
+    assert wav.format_name == "wav" and wav.sample_rate == 22050 and wav.duration_ms == 1500
+    mp3 = await probe_and_check(clips["mp3"], settings())
+    assert mp3.format_name == "mp3" and not mp3.has_video
+
+
+async def test_video_without_audio_is_rejected(clips: dict[str, Path]) -> None:
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(clips["silent_mp4"], settings())
+    assert e.value.code == "no_audio"
+
+
+async def test_text_file_named_mp4_is_not_media(tmp_path: Path) -> None:
+    # The name and whatever mime the client claimed are irrelevant: ffprobe decides.
+    fake = tmp_path / "movie.mp4"
+    fake.write_bytes(b"this is not a video\n" * 100)
+    with pytest.raises(MediaCheckError) as e:
+        await probe_file(fake)
+    assert e.value.code == "not_media"
+    assert e.value.message == "This file isn't a media file we can read."
+
+
+async def test_empty_file_is_not_media(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.wav"
+    empty.write_bytes(b"")
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(empty, settings())
+    assert e.value.code == "not_media"
+
+
+async def test_playlist_cannot_reach_the_network(tmp_path: Path) -> None:
+    playlist = tmp_path / "list.m3u8"
+    playlist.write_text("#EXTM3U\n#EXTINF:10,\nhttp://127.0.0.1:1/a.mp3\n#EXT-X-ENDLIST\n")
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(playlist, settings())
+    assert e.value.code in ("not_media", "unsupported_format")
+
+
+@pytest.mark.parametrize("name", ["ogg", "png"])
+async def test_other_formats_are_unsupported(clips: dict[str, Path], name: str) -> None:
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(clips[name], settings())
+    assert e.value.code == "unsupported_format"
+
+
+async def test_size_limit_uses_the_real_file_size(clips: dict[str, Path]) -> None:
+    size = clips["m4a"].stat().st_size
+    await probe_and_check(clips["m4a"], settings(max_upload_bytes=size))
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(clips["m4a"], settings(max_upload_bytes=size - 1))
+    assert e.value.code == "too_large"
+
+
+async def test_duration_limit(clips: dict[str, Path]) -> None:
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(clips["m4a"], settings(max_duration_ms=1000))
+    assert e.value.code == "too_long"
+    assert "limit" in e.value.message
+
+
+async def test_probe_timeout_is_a_check_error(clips: dict[str, Path]) -> None:
+    with pytest.raises(MediaCheckError) as e:
+        await probe_file(clips["m4a"], timeout_s=0)
+    assert e.value.code == "probe_timeout"
+
+
+def _probe(**kw: Any) -> ProbeResult:
+    base: dict[str, Any] = {
+        "format_name": "mp3",
+        "size_bytes": 10,
+        "duration_ms": 1000,
+        "has_audio": True,
+        "audio_codec": "mp3",
+        "sample_rate": 44100,
+        "channels": 2,
+        "has_video": False,
+        "video_codec": None,
+        "width": None,
+        "height": None,
+    }
+    base.update(kw)
+    return ProbeResult(**base)
+
+
+def test_check_limits_boundaries() -> None:
+    s = settings(max_upload_bytes=100, max_duration_ms=5000)
+    check_limits(_probe(size_bytes=100, duration_ms=5000), s)
+    for probe, code in [
+        (_probe(size_bytes=101), "too_large"),
+        (_probe(duration_ms=5001), "too_long"),
+        (_probe(duration_ms=0), "no_duration"),
+        (_probe(has_audio=False), "no_audio"),
+        (_probe(format_name="matroska,webm"), "unsupported_format"),
+    ]:
+        with pytest.raises(MediaCheckError) as e:
+            check_limits(probe, s)
+        assert e.value.code == code
+
+
+def test_parse_ignores_cover_art_and_falls_back_to_stream_duration() -> None:
+    data = {
+        "format": {"format_name": "mp3"},
+        "streams": [
+            {"codec_type": "audio", "codec_name": "mp3", "sample_rate": "48000", "duration": "3.2505"},
+            {
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "width": 500,
+                "height": 500,
+                "disposition": {"attached_pic": 1},
+            },
+        ],
+    }
+    r = parse_ffprobe(data, size_bytes=5)
+    assert r.duration_ms == 3250 or r.duration_ms == 3251
+    assert not r.has_video and r.width is None
+    assert r.sample_rate == 48000
+
+
+@pytest.mark.parametrize("data", [{}, {"format": {}}, {"streams": []}, {"format": [], "streams": []}])
+def test_parse_rejects_malformed_output(data: dict[str, Any]) -> None:
+    with pytest.raises(MediaCheckError) as e:
+        parse_ffprobe(data, size_bytes=1)
+    assert e.value.code == "not_media"
+
+
+def test_parse_handles_junk_numbers() -> None:
+    data = {
+        "format": {"format_name": "wav", "duration": "N/A"},
+        "streams": [{"codec_type": "audio", "sample_rate": "nan", "duration": "inf"}],
+    }
+    r = parse_ffprobe(data, size_bytes=1)
+    assert r.duration_ms == 0 and r.sample_rate is None and r.has_audio

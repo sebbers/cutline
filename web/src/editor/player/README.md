@@ -86,14 +86,26 @@ probe to start at 0, so it can't reach the player.
     and is kept silent if it is shorter than the guards.
   - **Checked.** `playerInvariant.test.ts` checks this every millisecond over 36 randomised
     runs.
-- **The guards come from measurements in Chrome** (harness probes, Chrome on macOS, 48 kHz):
-  - **"Now" is plain `AudioContext.currentTime`.** That's the start of the next render
-    block. The audio for an element's reported `currentTime` enters the graph between one
-    clock step before it and `currentTime` itself (p01 −2.6 ms, p99 +0.03 ms at 1×).
-    Wall-clock extrapolation and `getOutputTimestamp` + `outputLatency` were both worse:
-    the reported `outputLatency` doesn't match the real gap.
-  - **At 1×:** fade-out guard = 1.5 ms + the clock step, which is observed at runtime from
-    `currentTime`'s increments (`clockStepFrom`; 2.67 ms here). Fade-in guard = 1.5 ms.
+- **The guards are measured at runtime, on the machine that plays.**
+  - **"Now" is plain `AudioContext.currentTime`.** Wall-clock extrapolation and
+    `getOutputTimestamp` + `outputLatency` were both worse: the reported `outputLatency`
+    doesn't match the real gap.
+  - **The uncertainty is platform-specific.** Where a media element's audio enters the graph,
+    relative to `currentTime`, differs by platform (harness probes):
+    - macOS Chrome: the clock moves in 2.67–5.33 ms steps; the audio is −2.6..0 ms from it.
+    - Linux headless Chrome (null audio sink, 44.1 kHz): the clock moves in 8.7–11.6 ms
+      jumps; the audio is −1.2..+3.4 ms from it.
+
+    A fixed fade-in guard of 1.5 ms, sized on macOS, leaked about 1 ms of cut audio per join
+    on Linux.
+  - **What is measured.** The width of that window shows in something observable without
+    knowing the content: the spread of `element.currentTime − rate × currentTime` over steady
+    playback. Its p02..p98 range is taken from a least-squares fit per deck over recent
+    ticks: ~2.8 ms on macOS. Each guard allows a whole spread on its own side.
+  - **At 1×:** fade-in guard = 2 ms + spread; fade-out guard = 2 ms + max(spread, the
+    observed clock step). A conservative 12 ms spread is assumed until it is measured.
+  - **Positions come from the fit, not a single reading.** Each deck's position comes from
+    its fit, so one stale `currentTime` reading can't move a fade.
   - **At other rates:** Chrome's time-stretcher puts the graph audio from ~42 ms ahead
     (0.75×) to ~10 ms behind (2×) the element clock, and splices content in ~7 ms jumps.
     So off 1× the guards grow by 70 ms (fade-out) and 20 ms (fade-in). Joins at speed are

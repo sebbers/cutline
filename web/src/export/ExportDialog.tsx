@@ -6,6 +6,7 @@
  * Owned by Track I. EditorPage renders it with the session's store and autosave.
  */
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 
 import { describeError } from "../api/errors";
 import type { Export, Project, ShareLink } from "../api/types";
@@ -105,12 +106,32 @@ export function ExportDialog({
     onCloseRef.current = onClose;
   });
 
-  // Pause editor shortcuts; focus the dialog; give focus back on close.
+  // While open: editor shortcuts paused (Escape, on this scope, closes), everything behind
+  // the dialog inert, focus inside; on close, focus goes back where it was.
   useEffect(() => {
     const returnTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const popScope = registry?.pushScope(EXPORT_SCOPE);
+    const offEscape = registry?.register({
+      id: "export.close",
+      keys: ["Escape"],
+      description: "Close the export dialog",
+      group: "Export",
+      scope: EXPORT_SCOPE,
+      allowInInputs: true,
+      run: () => {
+        onCloseRef.current();
+        return true;
+      },
+    });
+    const layer = dialogRef.current?.closest("[data-export-layer]");
+    const madeInert = [...document.body.children].filter(
+      (el) => el !== layer && el.tagName !== "SCRIPT" && !el.hasAttribute("inert"),
+    );
+    for (const el of madeInert) el.setAttribute("inert", "");
     dialogRef.current?.querySelector<HTMLElement>(FOCUSABLE)?.focus();
     return () => {
+      for (const el of madeInert) el.removeAttribute("inert");
+      offEscape?.();
       popScope?.();
       returnTo?.focus();
     };
@@ -144,6 +165,13 @@ export function ExportDialog({
     if (s.save.status === "conflict") {
       throw new ExportBlocked(CHANGED_ELSEWHERE);
     }
+    if (s.save.status === "error") {
+      // The flush itself failed: saying "try again" would be wrong if the save can't succeed.
+      throw new ExportBlocked(
+        `Your latest changes couldn't be saved (${s.save.error ?? "unknown error"}), so they can't be exported. ` +
+          "Fix the save problem shown above the toolbar, then export.",
+      );
+    }
     if (s.save.dirty) throw new ExportBlocked("Your latest changes aren't saved yet. Try again in a moment.");
     if (s.save.revision > 0) return s.save.revision;
     const result = await api.saveEdit(project.id, {
@@ -175,7 +203,8 @@ export function ExportDialog({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
+    // With a registry, Escape is the binding on the dialog's scope (registered above).
+    if (event.key === "Escape" && registry === undefined) {
       event.stopPropagation();
       onCloseRef.current();
       return;
@@ -197,8 +226,9 @@ export function ExportDialog({
   const isMp4 = options.format === "mp4";
   const nextRevision = save.dirty ? "your latest changes (saved first)" : `revision ${String(Math.max(1, save.revision))}`;
 
-  return (
-    <div className={styles.backdrop} onClick={onClose} role="presentation">
+  // In a layer of its own at the end of <body>, so everything else can be made inert.
+  return createPortal(
+    <div className={styles.backdrop} onClick={onClose} role="presentation" data-export-layer="">
       <div
         ref={dialogRef}
         className={styles.dialog}
@@ -326,7 +356,8 @@ export function ExportDialog({
           </ul>
         </section>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

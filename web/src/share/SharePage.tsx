@@ -34,6 +34,11 @@ export function SharePage() {
   const [attempt, setAttempt] = useState(0);
   const ready = load.status === "ready" ? load.share : null;
   const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Whether something is already playing, read by the fetch's error handler.
+  const hasShare = useRef(false);
+  useEffect(() => {
+    hasShare.current = ready !== null;
+  });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -43,19 +48,20 @@ export function SharePage() {
       },
       (error: unknown) => {
         if (controller.signal.aborted) return;
-        if (error instanceof ApiError && error.status === 404) {
+        // 422 is a token that can't exist (wrong length): the same dead link as an unknown one.
+        if (error instanceof ApiError && (error.status === 404 || error.status === 422)) {
           setLoad({ status: "notFound" });
           return;
         }
+        if (!hasShare.current) {
+          setLoad({ status: "error", message: describeError(error) });
+          return;
+        }
         // A failed refresh keeps playing what it has and tries again later.
-        setLoad((current) => {
-          if (current.status !== "ready") return { status: "error", message: describeError(error) };
-          clearTimeout(retryTimer.current);
-          retryTimer.current = setTimeout(() => {
-            setAttempt((n) => n + 1);
-          }, RETRY_MS);
-          return current;
-        });
+        clearTimeout(retryTimer.current);
+        retryTimer.current = setTimeout(() => {
+          setAttempt((n) => n + 1);
+        }, RETRY_MS);
       },
     );
     return () => {
@@ -69,6 +75,17 @@ export function SharePage() {
     },
     [],
   );
+
+  // Don't tell the hosts this page loads from (the bucket) its URL, which holds the token.
+  useEffect(() => {
+    const meta = document.createElement("meta");
+    meta.name = "referrer";
+    meta.content = "no-referrer";
+    document.head.appendChild(meta);
+    return () => {
+      meta.remove();
+    };
+  }, []);
 
   // Refetch before the presigned URLs expire.
   const expiresAt = ready?.expires_at;
@@ -226,7 +243,7 @@ function ShareView({ share }: { share: PublicShare }) {
   };
   const track =
     share.captions_url != null ? (
-      <track kind="captions" src={share.captions_url} srcLang="en" label="Captions" default />
+      <track kind="captions" src={share.captions_url} srcLang={share.language ?? "en"} label="Captions" default />
     ) : null;
   const ratio = media.width != null && media.height != null ? `${String(media.width)} / ${String(media.height)}` : undefined;
 

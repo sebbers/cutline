@@ -104,11 +104,14 @@ export class ExportFeed {
     let next = [...this.snapshot.exports];
     let progress = this.snapshot.progress;
     let changed = false;
-    for (const e of exports) {
-      if (e.project_id !== this.options.projectId) continue;
-      const i = next.findIndex((x) => x.id === e.id);
+    for (const incoming of exports) {
+      if (incoming.project_id !== this.options.projectId) continue;
+      const i = next.findIndex((x) => x.id === incoming.id);
       const current = i >= 0 ? next[i] : undefined;
-      if (current !== undefined && (current === e || !isFresh(e, current))) continue;
+      // Some publishers leave job_id out; keep the one we know so JobEvent progress still matches.
+      const e: Export =
+        incoming.job_id == null && current?.job_id != null ? { ...incoming, job_id: current.job_id } : incoming;
+      if (current !== undefined && (current === incoming || !isFresh(e, current))) continue;
       if (current !== undefined && current.updated_at === e.updated_at && current.state === e.state) continue;
       changed = true;
       if (i >= 0) next[i] = e;

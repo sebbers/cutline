@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Link, Route, Routes } from "react-router";
+import { Link, Outlet, Route, Routes } from "react-router";
 
 import { AuthProvider } from "../auth/AuthProvider";
 import { RequireAuth } from "../auth/RequireAuth";
@@ -26,12 +26,12 @@ export function App({ services }: { services: Services }) {
   return (
     <ErrorBoundary>
       <ServicesProvider services={services}>
-        <AuthProvider>
-          <Routes>
+        <Routes>
+          {/* Public and outside AuthProvider: a share page never asks who the viewer is. */}
+          <Route path="/s/:token" element={<SharePage />} />
+          <Route element={<WithAuth />}>
             <Route path="/signin" element={<SignInPage />} />
             <Route path="/auth/verify" element={<VerifyPage />} />
-            {/* Public: a share link plays only its rendered export, no sign-in needed. */}
-            <Route path="/s/:token" element={<SharePage />} />
             {PlayerHarness !== null && (
               <Route
                 path="/__dev/player"
@@ -49,10 +49,19 @@ export function App({ services }: { services: Services }) {
                 <Route path="*" element={<NotFound />} />
               </Route>
             </Route>
-          </Routes>
-        </AuthProvider>
+          </Route>
+        </Routes>
       </ServicesProvider>
     </ErrorBoundary>
+  );
+}
+
+/** Every route but the public share page: they know who is signed in. */
+function WithAuth() {
+  return (
+    <AuthProvider>
+      <Outlet />
+    </AuthProvider>
   );
 }
 

@@ -37,7 +37,10 @@ function job(overrides: Partial<Job> = {}): Job {
   };
 }
 
-function setup(fetchExport = vi.fn<(id: string, signal: AbortSignal) => Promise<Export>>()) {
+/** By default a fetch never answers, so only the events drive the feed. */
+function setup(
+  fetchExport = vi.fn<(id: string, signal: AbortSignal) => Promise<Export>>(() => new Promise<Export>(() => undefined)),
+) {
   const sources = fakeEventSources();
   const feed = new ExportFeed({
     projectId: P,
@@ -94,6 +97,19 @@ describe("ExportFeed", () => {
 
     sources.latest.send({ type: "export", export: exp({ state: "ready", updated_at: "2026-11-30T10:00:09Z" }) });
     expect(feed.getSnapshot().progress.has("e1")).toBe(false);
+  });
+
+  it("keeps the known job_id when an export event has none, so progress still shows", () => {
+    const { feed, sources } = setup();
+    feed.upsert([exp()]);
+    sources.latest.open();
+    sources.latest.send({
+      type: "export",
+      export: exp({ state: "rendering", job_id: null, updated_at: "2026-11-30T10:00:05Z" }),
+    });
+    expect(feed.getSnapshot().exports[0]?.job_id).toBe("j1");
+    sources.latest.send({ type: "job", job: job({ progress: 0.25 }) });
+    expect(feed.getSnapshot().progress.get("e1")).toBe(0.25);
   });
 
   it("polls until the stream opens, and when it fails, then reconnects", async () => {

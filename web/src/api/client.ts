@@ -273,9 +273,17 @@ export function createApi(options: ApiOptions = {}) {
           params: { path: { share_link_id: shareLinkId } },
         }),
       ),
-    /** The public share page's data. No session; its 401 can't happen, so nobody is signed out. */
+    /** The public share page's data. Sent without cookies: the viewer's session is none of its business. */
     getPublicShare: (token: string, opts?: CallOptions): Promise<PublicShare> =>
-      call(() => client.GET("/v1/public/share/{token}", { ...init(opts), params: { path: { token } } }), false),
+      call(
+        () =>
+          client.GET("/v1/public/share/{token}", {
+            ...init(opts),
+            credentials: "omit",
+            params: { path: { token } },
+          }),
+        false,
+      ),
   };
 }
 

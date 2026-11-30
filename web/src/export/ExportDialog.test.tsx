@@ -111,6 +111,37 @@ describe("ExportDialog", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("makes the editor inert while open, and pauses its shortcuts", async () => {
+    const { user, container } = open();
+    const dialog = await openDialog(user);
+    expect(container.hasAttribute("inert")).toBe(true);
+    expect(dialog.closest("[inert]")).toBeNull();
+    // Space would toggle playback in the editor; behind the dialog it does nothing.
+    await user.click(within(dialog).getByText("Format"));
+    await user.keyboard(" ");
+    expect(screen.getByRole("dialog", { name: "Export" })).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(container.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Export" }));
+  });
+
+  it("says why when the pending edit can't be saved", async () => {
+    const { user, state } = open({}, {}, 60_000);
+    fake.server.use(
+      contractHttp("put", "/v1/projects/{project_id}/edit", ({ reply }) =>
+        reply(400, errorBody("invalid_cut", "A cut does not fit the transcript")),
+      ),
+    );
+    await screen.findByRole("region", { name: "Transcript" });
+    await user.click(screen.getByRole("button", { name: "Remove filler words" }));
+    const dialog = await openDialog(user);
+    await user.click(within(dialog).getByRole("button", { name: "Export" }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toContain("couldn't be saved (A cut does not fit the transcript)");
+    expect(alert.textContent).not.toContain("Try again in a moment");
+    expect(state.exportRequests).toHaveLength(0);
+  });
+
   it("saves pending edits before exporting, then exports the saved revision", async () => {
     // A long debounce: only the dialog's flush can have sent the save.
     const { user, state } = open({}, {}, 60_000);
@@ -158,7 +189,8 @@ describe("ExportDialog", () => {
     });
     const rendering = setExportState(state, created.id, "rendering");
     act(() => {
-      source.send({ type: "export", export: rendering });
+      // As Track H's worker publishes it: without the job id.
+      source.send({ type: "export", export: { ...rendering, job_id: null } });
       source.send({
         type: "job",
         job: {

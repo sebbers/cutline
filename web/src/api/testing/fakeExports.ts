@@ -173,6 +173,12 @@ export function exportHandlers(state: FakeState, { count, projectEdit, uuid, now
 
     contractHttp("get", "/v1/public/share/{token}", ({ params, reply }) => {
       count("GET /v1/public/share/{token}");
+      // Like the api's path check: a token can't be shorter than 16 characters.
+      if (params.token.length < 16) {
+        return reply(422, {
+          detail: [{ loc: ["path", "token"], msg: "String should have at least 16 characters", type: "string_too_short" }],
+        });
+      }
       const share: PublicShare | undefined = state.publicShares.get(params.token);
       const revoked = state.shareLinks.some((l) => l.token === params.token && l.revoked_at != null);
       if (share === undefined || revoked) return reply(404, errorBody("not_found", "Share link not found"));

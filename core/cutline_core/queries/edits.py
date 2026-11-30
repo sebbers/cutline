@@ -25,6 +25,7 @@ def _edit(r: asyncpg.Record) -> Edit:
         project_id=r["project_id"],
         revision=r["revision"],
         base_transcript_version=r["base_transcript_version"],
+        transcript_id=r["transcript_id"],
         cuts=_CUTS.validate_json(r["cuts"]),
         created_at=r["created_at"],
     )
@@ -32,12 +33,20 @@ def _edit(r: asyncpg.Record) -> Edit:
 
 def empty_edit(project_id: UUID) -> Edit:
     """What a project with no saved edit reports: revision 0, no cuts."""
-    return Edit(project_id=project_id, revision=0, base_transcript_version=None, cuts=[], created_at=None)
+    return Edit(
+        project_id=project_id,
+        revision=0,
+        base_transcript_version=None,
+        transcript_id=None,
+        cuts=[],
+        created_at=None,
+    )
 
 
 async def current_edit(conn: Executor, project_id: UUID) -> Edit:
     r = await conn.fetchrow(
-        """SELECT project_id, revision, base_transcript_version, cuts::text AS cuts, created_at
+        """SELECT project_id, revision, base_transcript_version, transcript_id, cuts::text AS cuts,
+                  created_at
            FROM edits WHERE project_id = $1 ORDER BY revision DESC LIMIT 1""",
         project_id,
     )
@@ -55,17 +64,20 @@ async def insert_revision(
     project_id: UUID,
     revision: int,
     base_transcript_version: int,
+    transcript_id: UUID,
     cuts: Sequence[Cut],
 ) -> Edit | None:
-    """Insert `revision`. None if that revision already exists (another save won)."""
+    """Insert `revision`, pinned to `transcript_id`. None if that revision already exists."""
     r = await conn.fetchrow(
-        """INSERT INTO edits (project_id, revision, base_transcript_version, cuts)
-           VALUES ($1, $2, $3, $4::jsonb)
+        """INSERT INTO edits (project_id, revision, base_transcript_version, transcript_id, cuts)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
            ON CONFLICT (project_id, revision) DO NOTHING
-           RETURNING project_id, revision, base_transcript_version, cuts::text AS cuts, created_at""",
+           RETURNING project_id, revision, base_transcript_version, transcript_id, cuts::text AS cuts,
+                     created_at""",
         project_id,
         revision,
         base_transcript_version,
+        transcript_id,
         json.dumps([c.model_dump(mode="json") for c in cuts]),
     )
     return _edit(r) if r is not None else None

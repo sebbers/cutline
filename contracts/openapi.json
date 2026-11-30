@@ -83,6 +83,19 @@
             "minimum": 0.0,
             "title": "Revision",
             "type": "integer"
+          },
+          "transcript_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The transcript the cuts index into. Null at revision 0",
+            "title": "Transcript Id"
           }
         },
         "required": [
@@ -482,6 +495,20 @@
             "title": "Max Attempts",
             "type": "integer"
           },
+          "progress": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "0..1 while a long job (transcribe) runs; null if unknown",
+            "title": "Progress"
+          },
           "project_id": {
             "anyOf": [
               {
@@ -684,6 +711,7 @@
           "state": {
             "enum": [
               "uploading",
+              "completing",
               "uploaded",
               "probing",
               "transcribing",
@@ -883,6 +911,7 @@
               {
                 "enum": [
                   "uploading",
+                  "completing",
                   "uploaded",
                   "probing",
                   "transcribing",

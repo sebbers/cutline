@@ -9,10 +9,10 @@ order as deleting a project (project, then the media through the cascade). Other
 delete racing an upload completion deadlocks.
 
 Completing an upload runs S3 calls, so it never holds a transaction open across them.
-Instead it claims the row: with no 'completing' state in the schema, the claim is the
-`error` column set to `completing:<token>` while the state stays 'uploading'. The token
-makes every later transition conditional on still holding the claim, and `updated_at`
-(set by the trigger) dates it, so a claim whose request died can be taken over.
+Instead it claims the row: state 'uploading' -> 'completing' with `claim_token` set to
+the request's token (migration 0002). The token makes every later transition
+conditional on still holding the claim, and `updated_at` (set by the trigger) dates it,
+so a claim whose request died can be taken over.
 """
 
 from __future__ import annotations
@@ -30,7 +30,8 @@ from cutline_core.timeline import Word
 _COLUMNS = """
     m.id, m.project_id, p.owner_id, m.state, m.storage_key, m.upload_id, m.original_filename,
     m.mime, m.size_bytes, m.duration_ms, m.sample_rate, m.has_video, m.width, m.height,
-    m.peaks_key, m.error, m.created_at, m.updated_at, now() AS db_now
+    m.peaks_key, m.error, m.claim_token, m.part_size_bytes, m.created_at, m.updated_at,
+    now() AS db_now
 """
 _FROM = "FROM media m JOIN projects p ON p.id = m.project_id"
 
@@ -55,25 +56,15 @@ class MediaRow:
     height: int | None
     peaks_key: str | None
     error: str | None
+    claim_token: str | None
+    part_size_bytes: int | None  # None only for rows created before migration 0002
     created_at: datetime
     updated_at: datetime
     db_now: datetime  # the database's clock when read, so deadlines never mix two clocks
 
-    @property
-    def public_error(self) -> str | None:
-        """`error` without the internal completion claim marker."""
-        return None if is_claim(self.error) else self.error
-
     def claimed_within(self, ttl_s: int) -> bool:
         """A completion claim taken less than `ttl_s` ago is still held."""
-        return is_claim(self.error) and (self.db_now - self.updated_at).total_seconds() < ttl_s
-
-
-CLAIM_PREFIX = "completing:"
-
-
-def is_claim(error: str | None) -> bool:
-    return error is not None and error.startswith(CLAIM_PREFIX)
+        return self.state == "completing" and (self.db_now - self.updated_at).total_seconds() < ttl_s
 
 
 def _row(r: asyncpg.Record) -> MediaRow:
@@ -116,13 +107,14 @@ async def insert_uploading_media(
     original_filename: str,
     mime: str,
     size_bytes: int,
+    part_size_bytes: int,
 ) -> MediaRow | None:
     """Insert media in state 'uploading'. None if the project already has media."""
     r = await conn.fetchrow(
         f"""WITH m AS (
                 INSERT INTO media (id, project_id, state, storage_key, upload_id, original_filename,
-                                   mime, size_bytes)
-                VALUES ($1, $2, 'uploading', $3, $4, $5, $6, $7)
+                                   mime, size_bytes, part_size_bytes)
+                VALUES ($1, $2, 'uploading', $3, $4, $5, $6, $7, $8)
                 ON CONFLICT (project_id) DO NOTHING
                 RETURNING *
             )
@@ -134,6 +126,7 @@ async def insert_uploading_media(
         original_filename,
         mime,
         size_bytes,
+        part_size_bytes,
     )
     return _row(r) if r is not None else None
 
@@ -141,45 +134,50 @@ async def insert_uploading_media(
 async def claim_completion(
     conn: Executor, *, owner_id: UUID, media_id: UUID, token: str, ttl_s: int
 ) -> MediaRow | None:
-    """Claim an uploading media for completion. None if it isn't claimable.
+    """uploading -> completing with `token`. None if it isn't claimable.
 
     One autocommitted UPDATE: it locks the media row only for the statement, so it can't
-    take part in a lock cycle. A claim older than `ttl_s` is taken over.
+    take part in a lock cycle. A 'completing' claim older than `ttl_s` is taken over.
     """
     r = await conn.fetchrow(
         f"""WITH m AS (
-                UPDATE media m SET error = $3
+                UPDATE media m SET state = 'completing', claim_token = $3
                 FROM projects p
                 WHERE m.id = $1 AND p.id = m.project_id AND p.owner_id = $2
-                  AND m.state = 'uploading' AND m.upload_id IS NOT NULL
-                  AND (m.error IS NULL OR m.error NOT LIKE '{CLAIM_PREFIX}%'
-                       OR m.updated_at < now() - make_interval(secs => $4))
+                  AND m.upload_id IS NOT NULL
+                  AND (m.state = 'uploading'
+                       OR (m.state = 'completing'
+                           AND m.updated_at < now() - make_interval(secs => $4)))
                 RETURNING m.*
             )
             SELECT {_COLUMNS} FROM m JOIN projects p ON p.id = m.project_id""",
         media_id,
         owner_id,
-        CLAIM_PREFIX + token,
+        token,
         float(ttl_s),
     )
     return _row(r) if r is not None else None
 
 
 async def release_claim(conn: Executor, *, media_id: UUID, token: str) -> None:
-    """Give the claim back (the upload stays 'uploading', so the client can retry)."""
+    """completing -> uploading, if `token` still holds the claim, so the client can retry."""
     await conn.execute(
-        "UPDATE media SET error = NULL WHERE id = $1 AND error = $2", media_id, CLAIM_PREFIX + token
+        """UPDATE media SET state = 'uploading', claim_token = NULL
+           WHERE id = $1 AND state = 'completing' AND claim_token = $2""",
+        media_id,
+        token,
     )
 
 
 async def mark_uploaded(conn: Conn, *, media_id: UUID, size_bytes: int, token: str) -> MediaRow | None:
-    """uploading -> uploaded with the real size, if `token` still holds the claim."""
+    """completing -> uploaded with the real size, if `token` still holds the claim."""
     updated = await conn.fetchval(
-        """UPDATE media SET state = 'uploaded', upload_id = NULL, size_bytes = $2, error = NULL
-           WHERE id = $1 AND state = 'uploading' AND error = $3 RETURNING id""",
+        """UPDATE media SET state = 'uploaded', upload_id = NULL, size_bytes = $2, error = NULL,
+                            claim_token = NULL
+           WHERE id = $1 AND state = 'completing' AND claim_token = $3 RETURNING id""",
         media_id,
         size_bytes,
-        CLAIM_PREFIX + token,
+        token,
     )
     if updated is None:
         return None
@@ -189,13 +187,13 @@ async def mark_uploaded(conn: Conn, *, media_id: UUID, size_bytes: int, token: s
 
 
 async def mark_upload_failed(conn: Executor, *, media_id: UUID, error: str, token: str) -> bool:
-    """uploading -> failed, if `token` still holds the claim."""
+    """completing -> failed, if `token` still holds the claim."""
     status: str = await conn.execute(
-        """UPDATE media SET state = 'failed', upload_id = NULL, error = $2
-           WHERE id = $1 AND state = 'uploading' AND error = $3""",
+        """UPDATE media SET state = 'failed', upload_id = NULL, error = $2, claim_token = NULL
+           WHERE id = $1 AND state = 'completing' AND claim_token = $3""",
         media_id,
         error,
-        CLAIM_PREFIX + token,
+        token,
     )
     return status != "UPDATE 0"
 
@@ -239,6 +237,7 @@ async def latest_transcript(conn: Executor, media_id: UUID) -> Transcript | None
 class TimedTranscript:
     """What the timeline function needs from one transcript version."""
 
+    transcript_id: UUID
     duration_ms: int | None
     words: list[Word]
 
@@ -257,6 +256,7 @@ async def transcript_timing(conn: Executor, *, project_id: UUID, version: int) -
         "SELECT idx, start_ms, end_ms FROM words WHERE transcript_id = $1 ORDER BY idx", t["id"]
     )
     return TimedTranscript(
+        transcript_id=t["id"],
         duration_ms=t["duration_ms"],
         words=[Word(index=r["idx"], start_ms=r["start_ms"], end_ms=r["end_ms"]) for r in rows],
     )

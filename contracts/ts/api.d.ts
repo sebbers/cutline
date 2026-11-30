@@ -434,6 +434,11 @@ export interface components {
              * @description Only goes up. 0 means no edit saved yet.
              */
             revision: number;
+            /**
+             * Transcript Id
+             * @description The transcript the cuts index into. Null at revision 0
+             */
+            transcript_id?: string | null;
         };
         /**
          * EditConflictResponse
@@ -610,6 +615,11 @@ export interface components {
             last_error?: string | null;
             /** Max Attempts */
             max_attempts: number;
+            /**
+             * Progress
+             * @description 0..1 while a long job (transcribe) runs; null if unknown
+             */
+            progress?: number | null;
             /** Project Id */
             project_id?: string | null;
             /**
@@ -692,7 +702,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "uploading" | "uploaded" | "probing" | "transcribing" | "ready" | "failed";
+            state: "uploading" | "completing" | "uploaded" | "probing" | "transcribing" | "ready" | "failed";
             /**
              * Updated At
              * Format: date-time
@@ -778,7 +788,7 @@ export interface components {
             /** Media Id */
             media_id?: string | null;
             /** Media State */
-            media_state?: ("uploading" | "uploaded" | "probing" | "transcribing" | "ready" | "failed") | null;
+            media_state?: ("uploading" | "completing" | "uploaded" | "probing" | "transcribing" | "ready" | "failed") | null;
             /** Title */
             title: string;
             /**

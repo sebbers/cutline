@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -131,7 +132,7 @@ _DEAD_LETTER_BATCH = 50
 
 # Columns for building a models.Job, plus the owning user for job events.
 _JOB_COLUMNS = """
-    j.id, j.kind, j.state, j.attempts, j.max_attempts, j.project_id, j.last_error,
+    j.id, j.kind, j.state, j.attempts, j.max_attempts, j.project_id, j.last_error, j.progress,
     j.created_at, j.updated_at, j.finished_at,
     (SELECT p.owner_id FROM projects p WHERE p.id = j.project_id) AS owner_id
 """
@@ -164,6 +165,7 @@ def _job_from_row(row: asyncpg.Record, *, event: bool = False) -> Job:
         max_attempts=row["max_attempts"],
         project_id=row["project_id"],
         last_error=last_error,
+        progress=row["progress"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         finished_at=row["finished_at"],
@@ -329,7 +331,8 @@ async def claim(
                     locked_by = $2,
                     lease_until = now() + make_interval(secs => $3::float8),
                     heartbeat_at = now(),
-                    finished_at = NULL
+                    finished_at = NULL,
+                    progress = NULL
                 FROM candidate
                 WHERE j.id = candidate.id
                 RETURNING {_JOB_COLUMNS}, j.payload::text AS payload_text
@@ -391,6 +394,46 @@ async def assert_held(conn: Conn, job_id: UUID, *, worker_id: str) -> None:
     )
     if held is not True:
         raise LeaseLostError(f"worker {worker_id} no longer holds job {job_id}")
+
+
+# set_progress writes at most once per this many seconds per job (per process), plus
+# always the final value 1.0, so a fast chunk loop can't flood NOTIFY or the jobs row.
+PROGRESS_MIN_INTERVAL_S = 1.0
+_progress_sent: dict[tuple[UUID, str], float] = {}
+
+
+async def set_progress(conn: Conn, job_id: UUID, *, worker_id: str, progress: float) -> bool:
+    """Record a running job's progress (clamped to 0..1) and publish a JobEvent.
+
+    Fenced: raises LeaseLostError if this worker no longer holds the job. Throttled to
+    about once a second per job; returns False when the update was skipped.
+    """
+    value = min(1.0, max(0.0, float(progress)))
+    key = (job_id, worker_id)
+    now = time.monotonic()
+    last = _progress_sent.get(key)
+    if value < 1.0 and last is not None and now - last < PROGRESS_MIN_INTERVAL_S:
+        return False
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            f"""
+            UPDATE jobs AS j SET progress = $3
+            WHERE j.id = $1 AND j.state = 'running' AND j.locked_by = $2
+            RETURNING {_JOB_COLUMNS}
+            """,
+            job_id,
+            worker_id,
+            value,
+        )
+        if row is None:
+            _progress_sent.pop(key, None)
+            raise LeaseLostError(f"worker {worker_id} no longer holds job {job_id}")
+        await _emit_job_event(conn, row)
+    if len(_progress_sent) > 10_000:  # one entry per running job; drop the stale ones
+        for k in [k for k, t in _progress_sent.items() if now - t > 60]:
+            del _progress_sent[k]
+    _progress_sent[key] = now
+    return True
 
 
 async def complete(conn: Conn, job_id: UUID, *, worker_id: str) -> bool:

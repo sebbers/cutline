@@ -200,3 +200,73 @@ async def _check_constraints(conn: asyncpg.Connection) -> None:
     await conn.execute("DELETE FROM users WHERE id = $1", user_id)
     for table in sorted(TABLES):
         assert await conn.fetchval(f"SELECT count(*) FROM {table}") == 0, table
+
+
+async def test_0002_migrates_claims_and_pins_edits_both_ways(scratch_dsn: str) -> None:
+    _alembic(scratch_dsn, "upgrade", "0001")
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        user_id = await conn.fetchval("INSERT INTO users (email) VALUES ('m@example.com') RETURNING id")
+        project_id = await conn.fetchval(
+            "INSERT INTO projects (owner_id, title) VALUES ($1, 'P') RETURNING id", user_id
+        )
+        claimed = await conn.fetchval(
+            """INSERT INTO media (project_id, state, storage_key, upload_id, original_filename, mime,
+                                  size_bytes, error)
+               VALUES ($1, 'uploading', 'k/1', 'u1', 'a.mp3', 'audio/mpeg', 10, 'completing:tok123')
+               RETURNING id""",
+            project_id,
+        )
+        tid = await conn.fetchval(
+            "INSERT INTO transcripts (media_id, version, model) VALUES ($1, 1, 'm') RETURNING id", claimed
+        )
+        await conn.execute(
+            "INSERT INTO edits (project_id, revision, base_transcript_version) VALUES ($1, 1, 1)", project_id
+        )
+    finally:
+        await conn.close()
+
+    _alembic(scratch_dsn, "upgrade", "head")
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        row = await conn.fetchrow("SELECT state, claim_token, error FROM media WHERE id = $1", claimed)
+        assert row is not None and tuple(row) == ("completing", "tok123", None)
+        assert await conn.fetchval("SELECT transcript_id FROM edits WHERE project_id = $1", project_id) == tid
+        with pytest.raises(asyncpg.CheckViolationError):  # completing needs its token
+            await conn.execute("UPDATE media SET claim_token = NULL WHERE id = $1", claimed)
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute("INSERT INTO jobs (kind, progress) VALUES ('probe', 1.5)")
+        with pytest.raises(asyncpg.ForeignKeyViolationError):  # pinned transcripts can't go alone
+            await conn.execute("DELETE FROM transcripts WHERE id = $1", tid)
+        # ...but deleting the owner cascades through media, transcripts and pinned edits.
+        u2 = await conn.fetchval("INSERT INTO users (email) VALUES ('n@example.com') RETURNING id")
+        p2 = await conn.fetchval("INSERT INTO projects (owner_id, title) VALUES ($1, 'Q') RETURNING id", u2)
+        m2 = await conn.fetchval(
+            """INSERT INTO media (project_id, storage_key, original_filename, mime, size_bytes)
+               VALUES ($1, 'k/2', 'b.mp3', 'audio/mpeg', 10) RETURNING id""",
+            p2,
+        )
+        t2 = await conn.fetchval(
+            "INSERT INTO transcripts (media_id, version, model) VALUES ($1, 1, 'm') RETURNING id", m2
+        )
+        await conn.execute(
+            """INSERT INTO edits (project_id, revision, base_transcript_version, transcript_id)
+               VALUES ($1, 1, 1, $2)""",
+            p2,
+            t2,
+        )
+        await conn.execute("DELETE FROM users WHERE id = $1", u2)
+        assert await conn.fetchval("SELECT count(*) FROM edits WHERE project_id = $1", p2) == 0
+    finally:
+        await conn.close()
+
+    _alembic(scratch_dsn, "downgrade", "0001")
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        row = await conn.fetchrow("SELECT state, error FROM media WHERE id = $1", claimed)
+        assert row is not None and tuple(row) == ("uploading", "completing:tok123")
+        # Deleting the project still cascades through everything.
+        await conn.execute("DELETE FROM users WHERE id = $1", user_id)
+    finally:
+        await conn.close()
+    _alembic(scratch_dsn, "upgrade", "head")

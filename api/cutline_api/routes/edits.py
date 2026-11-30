@@ -101,6 +101,7 @@ async def save_edit(
                     project_id=project_id,
                     revision=body.base_revision + 1,
                     base_transcript_version=body.base_transcript_version,
+                    transcript_id=timing.transcript_id,
                     cuts=body.cuts,
                 )
                 if saved is None:

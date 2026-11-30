@@ -60,8 +60,9 @@ _CONFLICT: dict[int | str, dict[str, Any]] = {
 }
 # Media past this point has a complete object in the bucket.
 _PLAYABLE = {"uploaded", "probing", "transcribing", "ready"}
-# An existing media row in one of these states may be replaced by a new upload.
-_REPLACEABLE = {"uploading", "failed"}
+# An existing media row in one of these states may be replaced by a new upload or
+# aborted ("completing" only once its claim has gone stale).
+_REPLACEABLE = {"uploading", "completing", "failed"}
 
 
 def media_not_found() -> ApiError:
@@ -73,8 +74,13 @@ def storage_key_for(project_id: UUID) -> str:
     return f"media/{project_id}/{uuid.uuid4()}"
 
 
-def part_count(size_bytes: int, settings: Settings) -> int:
-    return max(1, math.ceil(size_bytes / settings.upload_part_size_bytes))
+def part_count(size_bytes: int, part_size_bytes: int) -> int:
+    return max(1, math.ceil(size_bytes / part_size_bytes))
+
+
+def row_part_count(row: MediaRow, settings: Settings) -> int:
+    """The part count from the part size stored at init (rows before 0002: the setting)."""
+    return part_count(row.size_bytes, row.part_size_bytes or settings.upload_part_size_bytes)
 
 
 def upload_deadline(row: MediaRow, settings: Settings) -> datetime:
@@ -102,7 +108,7 @@ async def to_api_media(row: MediaRow, storage: Storage, settings: Settings, *, u
         height=row.height,
         playback_url=playback_url,
         peaks_url=peaks_url,
-        error=row.public_error,
+        error=row.error,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -154,7 +160,8 @@ async def init_upload(
         raise ApiError(415, "unsupported_media_type", f"{body.mime} is not accepted")
     if body.size_bytes > settings.max_upload_bytes:
         raise ApiError(413, "too_large", f"Uploads are limited to {settings.max_upload_bytes} bytes")
-    count = part_count(body.size_bytes, settings)
+    part_size = settings.upload_part_size_bytes
+    count = part_count(body.size_bytes, part_size)
     if count > 10000:
         raise ApiError(413, "too_large", "Too many upload parts for this size")
 
@@ -195,6 +202,7 @@ async def init_upload(
                 original_filename=body.filename,
                 mime=body.mime,
                 size_bytes=body.size_bytes,
+                part_size_bytes=part_size,
             )
             if row is None:  # a concurrent init won the unique (project_id)
                 raise ApiError(409, "media_exists", "This project already has media")
@@ -209,14 +217,15 @@ async def init_upload(
     return UploadInitResponse(
         media_id=row.id,
         upload_id=upload_id,
-        part_size_bytes=settings.upload_part_size_bytes,
+        part_size_bytes=part_size,
         part_count=count,
         expires_at=upload_deadline(row, settings),
     )
 
 
-def _check_uploading(row: MediaRow, settings: Settings) -> None:
-    if row.state != "uploading" or row.upload_id is None:
+def _check_uploading(row: MediaRow, settings: Settings, *, completing_ok: bool = False) -> None:
+    states = ("uploading", "completing") if completing_ok else ("uploading",)
+    if row.state not in states or row.upload_id is None:
         raise ApiError(409, "not_uploading", f"The upload is not in progress (media is {row.state})")
     if row.db_now > upload_deadline(row, settings):
         raise ApiError(409, "upload_expired", "The upload took too long; start a new one")
@@ -240,7 +249,7 @@ async def upload_part_urls(
         raise media_not_found()
     _check_uploading(row, settings)
     assert row.upload_id is not None
-    count = part_count(row.size_bytes, settings)
+    count = row_part_count(row, settings)
     bad = [n for n in body.part_numbers if n > count]
     if bad:
         raise ApiError(400, "invalid_part", f"Part {bad[0]} is beyond this upload's {count} parts")
@@ -289,7 +298,8 @@ async def complete_upload(
     current = await media_q.get_owned_media(pool, owner_id=user.id, media_id=media_id)
     if current is None:
         raise media_not_found()
-    _check_uploading(current, settings)
+    # A stale 'completing' claim may be taken over; claim_completion decides.
+    _check_uploading(current, settings, completing_ok=True)
     token = uuid.uuid4().hex
     row = await media_q.claim_completion(
         pool, owner_id=user.id, media_id=media_id, token=token, ttl_s=settings.upload_complete_claim_ttl_s

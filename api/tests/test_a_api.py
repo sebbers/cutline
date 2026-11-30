@@ -39,6 +39,7 @@ from cutline_core.email import (
 )
 from cutline_core.models import ServerEvent
 from cutline_core.queries import edits as edits_q
+from cutline_core.queries import media as media_q
 from cutline_core.queries import users as users_q
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage
@@ -878,6 +879,50 @@ async def test_replacing_media_deletes_its_peaks(env: Env) -> None:
     assert "peaks/old" not in env.storage.objects
 
 
+async def test_completing_is_a_real_state_and_a_stale_claim_is_taken_over(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"], size=3)).json()
+    media_id = UUID(init["media_id"])
+    etag = env.storage.put_part(init["upload_id"], 1, b"abc")
+    # A request claimed the completion and died (its claim is older than the TTL).
+    await env.pool.execute(
+        "UPDATE media SET state = 'completing', claim_token = 'dead-request' WHERE id = $1", media_id
+    )
+    media = (await c.get(f"/v1/media/{media_id}")).json()
+    assert media["state"] == "completing" and media["error"] is None
+    url = f"/v1/media/{media_id}/upload/complete"
+    body = {"parts": [{"part_number": 1, "etag": etag}]}
+    assert (await c.post(url, json=body)).status_code == 409  # the claim is still fresh
+
+    env.configure(upload_complete_claim_ttl_s=0)
+    r = await c.post(url, json=body)
+    assert r.status_code == 200, r.text
+    row = await env.pool.fetchrow("SELECT state, claim_token FROM media WHERE id = $1", media_id)
+    assert row is not None
+    assert (row["state"], row["claim_token"]) == ("uploaded", None)
+    # The dead request can no longer move the row: its token is gone.
+    async with env.pool.acquire() as conn:
+        assert (
+            await media_q.mark_uploaded(conn, media_id=media_id, size_bytes=3, token="dead-request") is None
+        )
+
+
+async def test_part_count_uses_the_part_size_stored_at_init(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    env.configure(upload_part_size_bytes=5 * MiB)
+    init = (await init_upload(c, p["id"], size=12 * MiB)).json()
+    assert (init["part_size_bytes"], init["part_count"]) == (5 * MiB, 3)
+    stored = await env.pool.fetchval(
+        "SELECT part_size_bytes FROM media WHERE id = $1", UUID(init["media_id"])
+    )
+    assert stored == 5 * MiB
+    env.configure(upload_part_size_bytes=16 * MiB)  # a deploy changes the setting mid-upload
+    r = await c.post(f"/v1/media/{init['media_id']}/upload/parts", json={"part_numbers": [3]})
+    assert r.status_code == 200, r.text  # still 3 parts, not 1
+
+
 async def test_transcript_of_someone_elses_media_is_404(env: Env) -> None:
     a, _ = await env.sign_in()
     b, _ = await env.sign_in()
@@ -954,6 +999,7 @@ async def test_edit_starts_at_revision_zero(env: Env) -> None:
         "project_id": p["id"],
         "revision": 0,
         "base_transcript_version": None,
+        "transcript_id": None,
         "cuts": [],
         "created_at": None,
     }
@@ -994,6 +1040,14 @@ async def test_edit_save_is_append_only_and_stale_revision_is_409(env: Env) -> N
     )
     assert [r["revision"] for r in rows] == [1, 2]
     assert json.loads(rows[0]["cuts"]) == [cut]
+    # Each saved revision is pinned to the exact transcript its word indices refer to.
+    tid = await env.pool.fetchval(
+        "SELECT t.id FROM transcripts t JOIN media m ON m.id = t.media_id WHERE m.project_id = $1",
+        UUID(p["id"]),
+    )
+    pinned = await env.pool.fetch("SELECT transcript_id FROM edits WHERE project_id = $1", UUID(p["id"]))
+    assert {r["transcript_id"] for r in pinned} == {tid}
+    assert r.json()["transcript_id"] == str(tid)
 
 
 async def test_out_of_range_cuts_are_kept_as_sent(env: Env) -> None:
@@ -1048,14 +1102,22 @@ async def test_insert_revision_race_on_two_open_transactions(env: Env) -> None:
     c, _ = await env.sign_in()
     p = await new_project(c)
     pid = UUID(p["id"])
+    await seed_transcript(env.pool, p["id"], WORDS, 2000)
+    tid = await env.pool.fetchval(
+        "SELECT t.id FROM transcripts t JOIN media m ON m.id = t.media_id WHERE m.project_id = $1", pid
+    )
+    kw: dict[str, Any] = {
+        "project_id": pid,
+        "revision": 1,
+        "base_transcript_version": 1,
+        "transcript_id": tid,
+    }
     async with env.pool.acquire() as a, env.pool.acquire() as b:
         tx_a = a.transaction()
         await tx_a.start()
-        won = await edits_q.insert_revision(a, project_id=pid, revision=1, base_transcript_version=1, cuts=[])
+        won = await edits_q.insert_revision(a, cuts=[], **kw)
         assert won is not None
-        b_task = asyncio.create_task(
-            edits_q.insert_revision(b, project_id=pid, revision=1, base_transcript_version=1, cuts=[])
-        )
+        b_task = asyncio.create_task(edits_q.insert_revision(b, cuts=[], **kw))
         await asyncio.sleep(0.2)
         assert not b_task.done()  # waiting on A's uncommitted key
         await tx_a.commit()

@@ -19,7 +19,7 @@ function fakeServer(projectId: string, startRevision = 0) {
     base_transcript_version: startRevision === 0 ? null : 1,
   };
   const requests: { body: EditSaveRequest; opts: SaveOptions | undefined }[] = [];
-  let failNext: unknown[] = [];
+  let failNext: Error[] = [];
   let hold: Promise<void> | null = null;
   const save = vi.fn(async (_id: string, body: EditSaveRequest, opts?: SaveOptions): Promise<SaveEditResult> => {
     requests.push({ body, opts });
@@ -40,7 +40,7 @@ function fakeServer(projectId: string, startRevision = 0) {
     saveElsewhere(cuts: Cut[]) {
       current = { ...current, revision: current.revision + 1, cuts, base_transcript_version: 1 };
     },
-    failWith(...errors: unknown[]) {
+    failWith(...errors: Error[]) {
       failNext = errors;
     },
     /** Hold every request until the returned function is called. */
@@ -59,11 +59,9 @@ function fakeServer(projectId: string, startRevision = 0) {
 
 function fakePage() {
   const win = new EventTarget();
-  const doc = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
-  const page: PageEvents = {
-    window: win as unknown as PageEvents["window"],
-    document: doc as unknown as PageEvents["document"],
-  };
+  const visibility: { visibilityState: DocumentVisibilityState } = { visibilityState: "visible" };
+  const doc = Object.assign(new EventTarget(), visibility);
+  const page: PageEvents = { window: win, document: doc };
   return { page, win, doc };
 }
 

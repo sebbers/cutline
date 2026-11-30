@@ -3,15 +3,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createTestStore } from "../testing/storeFactory";
 import { registerEditorShortcuts } from "./editorShortcuts";
-import { createShortcutRegistry as createRegistry, formatCombo, isTypingTarget, parseCombo } from "./shortcuts";
+import {
+  createShortcutRegistry as createRegistry,
+  formatCombo,
+  isTypingTarget,
+  parseCombo,
+  type ShortcutRegistry,
+} from "./shortcuts";
 
 const detach: (() => void)[] = [];
 /** A registry whose window listener is removed after each test. */
-function createShortcutRegistry() {
+function createShortcutRegistry(): ShortcutRegistry {
   const registry = createRegistry();
   return {
     ...registry,
-    attach: (target: Window) => {
+    attach: (target: Parameters<ShortcutRegistry["attach"]>[0]) => {
       const off = registry.attach(target);
       detach.push(off);
       return off;

@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import { FIXTURE, FIXTURE_FILLERS } from "../testing/fixtures";
-import { DEFAULT_FILLERS, findFillers, normalizeWordText } from "./fillers";
+import { DEFAULT_FILLERS, findFillers, normalizeWordText, type FillerSpec } from "./fillers";
 
 const w = (...texts: string[]) => texts.map((text) => ({ text }));
-const ranges = (texts: string[], fillers = DEFAULT_FILLERS) =>
+const ranges = (texts: string[], fillers: readonly FillerSpec[] = DEFAULT_FILLERS) =>
   findFillers(w(...texts), fillers).map((m) => [m.start, m.end, m.phrase]);
 
 describe("normalizeWordText", () => {

@@ -27,10 +27,16 @@ Built by coding agents in phases, following the agent-workflow rules ([agent-wor
 | G. Waveform | `web/src/editor/waveform` | Canvas peaks with zoom and scroll, cut regions shaded, click to seek, drag to select |
 
 ## Phase 3: Export and share
+The foundation (alone, first) fixed the contract: migration 0003, the export and share
+models, the export job payload, the storage key layout (`core/cutline_core/storage_keys.py`)
+and the caption helpers (`core/cutline_core/captions.py`). See
+[export-and-share.md](export-and-share.md). Product decision: a share link plays only a
+rendered export, never the source, and never shows a cut word.
+
 | Track | Owns | Delivers |
 |---|---|---|
-| H. Export worker | `worker/cutline_worker/export.py`, `core/cutline_core/captions.py` | ffmpeg render of the kept ranges, re-timed VTT/SRT, burn-in, 9:16 crop (C4, C5) |
-| I. Export and share UI and API | `api/cutline_api/routes/{exports,share}.py`, `core/cutline_core/queries/{exports,share}.py`, `web/src/{export,share}` | Export dialog, download, share page that only plays the edit |
+| H. Export worker | `worker/cutline_worker/export.py`, `core/cutline_core/captions.py`, `core/cutline_core/queries/exports_worker.py` | The `export` job handler (heavy lane): ffmpeg render of the kept ranges, `edit.vtt` always, the VTT/SRT sidecar, burn-in, 16:9 / 9:16 crop, ready only when every file is written (C4, C5, C10) |
+| I. Export and share UI and API | `api/cutline_api/routes/{exports,share}.py`, `core/cutline_core/queries/{exports,share}.py`, `web/src/{export,share}` | Export routes and dialog, download, share links for ready exports, the public share page that plays the export with a synced transcript (C8) |
 | J. E2E | `e2e/` | Playwright: upload → transcribe → cut → preview → export → share, on a 20 s fixture clip |
 
 ## Phase 4: Agents (core project 2)

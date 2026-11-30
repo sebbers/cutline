@@ -15,7 +15,7 @@ One kind of user: someone cutting a podcast, interview or talk down to a clip.
 5. Select words and delete them, or use the shortcuts: remove filler words ("um", "uh", "you know") and remove pauses longer than N ms. Undo and redo.
 6. Play back the edited version. Playback skips the cut ranges without a gap you can hear.
 7. Export an mp4 or m4a of the edit, with captions as a VTT/SRT sidecar or burned into the video. Choose 16:9 or 9:16 crop for video.
-8. Share a link that only plays the edited version.
+8. Share a link that only plays the edited version: a rendered export, never the source (see docs/export-and-share.md).
 
 ## Architecture
 
@@ -49,8 +49,8 @@ evals/    (phase 4) Eval cases for agent edits.
 - `words`: transcript, index, text, start_ms, end_ms, confidence, speaker (nullable); unique on (transcript, index)
 - `edits`: project, revision (an integer that only goes up), a list of cut ranges given as word-index spans, and the base transcript version
 - `jobs`: kind (probe | transcribe | peaks | export), payload, state, attempts, lease_until, last_error
-- `exports`: project, edit revision, format, options, storage key, state
-- `share_links`: project, edit revision, token, revoked_at
+- `exports`: project, edit revision, format, options, state, storage keys (file, captions sidecar, the edit's WebVTT), duration, size, width/height
+- `share_links`: project, export (a ready one; its edit revision), token, revoked_at
 
 The edit is stored as **cuts over word indices**, never as a modified copy of the transcript. Times are derived from the words.
 

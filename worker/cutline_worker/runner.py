@@ -495,7 +495,7 @@ async def serve(
 
         handlers = media.HANDLERS
         on_dead = on_dead or media.on_dead
-        maintenance = maintenance or media.fail_stuck_media
+        maintenance = maintenance or media.media_upkeep(s)
     try:
         storage = (storage_factory or s3_storage)(s)
     except Exception as exc:

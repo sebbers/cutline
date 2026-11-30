@@ -466,6 +466,10 @@ async def transcribe_file(
 TranscriberFactory = Callable[[Settings], Transcriber]
 
 
+# Per-chunk progress stops here; 1.0 is written only once the transcript has committed.
+CHUNK_PROGRESS_CAP = 0.95
+
+
 def _report_progress(ctx: JobContext, media_id: object) -> ProgressCallback:
     """Per chunk: Job.progress through queue.set_progress (fenced, throttled, JobEvent).
 
@@ -477,7 +481,9 @@ def _report_progress(ctx: JobContext, media_id: object) -> ProgressCallback:
         log.info("transcribe: media %s chunk %d/%d", media_id, done, total)
         try:
             async with ctx.pool.acquire() as conn:
-                await queue.set_progress(conn, ctx.job.id, worker_id=ctx.worker_id, progress=done / total)
+                await queue.set_progress(
+                    conn, ctx.job.id, worker_id=ctx.worker_id, progress=min(done / total, CHUNK_PROGRESS_CAP)
+                )
         except queue.LeaseLostError:
             raise
         except Exception as exc:
@@ -565,6 +571,12 @@ async def _transcribe_and_store(
         ready = await media_worker.mark_ready(conn, media.id)
         if ready is not None:
             await publish_media(conn, ctx.storage, ready)
+    # The words are committed: only now is the job's progress complete.
+    try:
+        async with ctx.pool.acquire() as conn:
+            await queue.set_progress(conn, ctx.job.id, worker_id=ctx.worker_id, progress=1.0)
+    except Exception as exc:  # cosmetic; the job completes either way
+        log.warning("transcribe: could not record final progress for job %s: %s", ctx.job.id, exc)
     log.info(
         "transcribe: media %s -> transcript %s v%d, %d words in %d chunks%s",
         media.id,

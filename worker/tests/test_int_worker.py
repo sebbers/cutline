@@ -29,12 +29,14 @@ import pytest
 
 from cutline_core import queue
 from cutline_core.models.jobs import Job
+from cutline_core.queries import media_worker
 from cutline_core.queue import JobContext
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage, ObjectInfo
-from cutline_worker.handlers import HANDLERS, fail_stuck_media, on_dead
+from cutline_worker import transcribe as transcribe_module
+from cutline_worker.handlers import HANDLERS, fail_stuck_media, on_dead, revert_stale_completions
 from cutline_worker.probe import PROBE_FAILED_MESSAGE
-from cutline_worker.runner import Worker, s3_storage
+from cutline_worker.runner import Worker, WorkerSettings, s3_storage, serve
 from cutline_worker.transcribe import FAILED_MESSAGE as TRANSCRIBE_FAILED_MESSAGE
 from cutline_worker.transcribe import ChunkTranscript, RawWord, make_transcribe_handler
 
@@ -585,3 +587,170 @@ async def test_the_transcribe_handler_reports_progress(
         return any(e["type"] == "job" and e["job"]["progress"] == 1.0 for _, e in listener.events)
 
     await eventually(published, 5, "a JobEvent carrying the progress")
+
+
+# --- review fixes: stale completion claims, mark_failed, progress, production wiring -------
+
+
+async def test_backstop_reverts_a_stale_completing_claim(pool: asyncpg.Pool, listener: Listener) -> None:
+    user_id, _, media_id = await uploaded_media(pool, "uploading")
+    await pool.execute(
+        "UPDATE media SET state = 'completing', claim_token = 'dead-request' WHERE id = $1", media_id
+    )
+    assert await revert_stale_completions(pool, ttl_s=3600) == 0  # still fresh: left alone
+    assert (await media_row(pool, media_id))["state"] == "completing"
+
+    assert await revert_stale_completions(pool, ttl_s=0) == 1
+    row = await pool.fetchrow("SELECT state, claim_token FROM media WHERE id = $1", media_id)
+    assert row is not None and tuple(row) == ("uploading", None)
+
+    async def event() -> bool:
+        return listener.media_states(media_id) == ["uploading"]
+
+    await eventually(event, 5, "the reverted MediaEvent")
+    assert {u for u, _ in listener.events} == {str(user_id)}
+
+
+async def test_mark_failed_leaves_a_completing_upload_alone(pool: asyncpg.Pool) -> None:
+    _, _, media_id = await uploaded_media(pool, "uploading")
+    await pool.execute("UPDATE media SET state = 'completing', claim_token = 't' WHERE id = $1", media_id)
+    async with pool.acquire() as conn:
+        assert await media_worker.mark_failed(conn, media_id, "nope") is None
+    assert (await media_row(pool, media_id))["state"] == "completing"
+
+
+async def test_a_retry_clears_progress(pool: asyncpg.Pool) -> None:
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn, kind="transcribe", payload={"media_id": str(media_id)}, project_id=project_id
+        )
+        assert await queue.claim(conn, worker_id="w", kinds=["transcribe"]) is not None
+        await queue.set_progress(conn, job_id, worker_id="w", progress=0.5)
+        await queue.fail(conn, job_id, worker_id="w", error="flaky")
+    row = await pool.fetchrow("SELECT state, progress FROM jobs WHERE id = $1", job_id)
+    assert row is not None and (row["state"], row["progress"]) == ("queued", None)
+
+
+async def test_progress_reaches_1_only_after_the_transcript_commits(
+    pool: asyncpg.Pool, dsn: str, listener: Listener
+) -> None:
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    key = await pool.fetchval(
+        "UPDATE media SET duration_ms = 9276 WHERE id = $1 RETURNING storage_key", media_id
+    )
+    storage = InMemoryStorage()
+    await storage.put_bytes(key, FIXTURE.read_bytes(), content_type="audio/mp4")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn, kind="transcribe", payload={"media_id": str(media_id)}, project_id=project_id
+        )
+    worker = media_worker_for(pool, dsn, storage)
+    worker.handlers["transcribe"] = make_transcribe_handler(lambda s: OneWordTranscriber())
+    async with running(worker):
+
+        async def done() -> bool:
+            return bool(await pool.fetchval("SELECT state = 'succeeded' FROM jobs WHERE id = $1", job_id))
+
+        await eventually(done, 30, "the transcribe job")
+
+    def progress_events() -> list[tuple[str, float | None]]:
+        out: list[tuple[str, float | None]] = []
+        for _, e in listener.events:
+            if e["type"] == "job" and e["job"]["id"] == str(job_id) and e["job"]["progress"] is not None:
+                out.append(("job", round(e["job"]["progress"], 3)))  # real: 0.95 is 0.9499...
+            elif (
+                e["type"] == "media" and e["media"]["id"] == str(media_id) and e["media"]["state"] == "ready"
+            ):
+                out.append(("ready", None))
+        return out
+
+    async def all_seen() -> bool:
+        return ("job", 1.0) in progress_events()
+
+    await eventually(all_seen, 5, "the final progress event")
+    seen = progress_events()
+    # The one chunk reports 0.95 (the cap); 1.0 comes only after ready (the commit).
+    assert seen.index(("job", 0.95)) < seen.index(("ready", None)) < seen.index(("job", 1.0)), seen
+
+
+FIXTURE = Path(__file__).parent / "fixtures" / "speech_9s.m4a"
+
+
+class SelectivelyBrokenStorage(InMemoryStorage):
+    """Reads of the keys in `broken` fail with a retryable error; everything else works."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.broken: set[str] = set()
+
+    async def head(self, key: str) -> ObjectInfo | None:
+        if key in self.broken:
+            raise ConnectionError("bucket unreachable")
+        return await super().head(key)
+
+
+async def test_serve_with_the_default_wiring(
+    pool: asyncpg.Pool, dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """serve(handlers=None): the production handlers, on_dead hook and backstop are active."""
+    settings = Settings(database_url=dsn, upload_complete_claim_ttl_s=0)
+    # The default transcriber is looked up per (model, compute type): swap in a fake.
+    monkeypatch.setitem(
+        transcribe_module._TRANSCRIBERS,
+        (settings.whisper_model, settings.whisper_compute_type),
+        OneWordTranscriber(),
+    )
+    storage = SelectivelyBrokenStorage()
+
+    async def media_with_probe(*, broken: bool) -> uuid.UUID:
+        _, project_id, media_id = await uploaded_media(pool, "uploaded")
+        key = await pool.fetchval("SELECT storage_key FROM media WHERE id = $1", media_id)
+        await storage.put_bytes(key, FIXTURE.read_bytes(), content_type="audio/mp4")
+        if broken:
+            storage.broken.add(key)
+        async with pool.acquire() as conn:
+            await queue.enqueue(
+                conn,
+                kind="probe",
+                payload={"media_id": str(media_id)},
+                project_id=project_id,
+                dedupe_key=f"probe:{media_id}",
+                max_attempts=1,
+            )
+        return media_id
+
+    dies = await media_with_probe(broken=True)  # dead-lettered on its only attempt
+    works = await media_with_probe(broken=False)  # the whole pipeline, fake transcriber
+    _, _, orphan = await uploaded_media(pool, "transcribing")  # no job at all: the backstop
+    _, _, stale = await uploaded_media(pool, "uploading")  # a dead completion claim: the backstop
+    await pool.execute("UPDATE media SET state = 'completing', claim_token = 'gone' WHERE id = $1", stale)
+
+    serving = asyncio.create_task(
+        serve(
+            settings,
+            storage_factory=lambda s: storage,
+            worker_settings=WorkerSettings(
+                idle_poll_max_seconds=0.2, maintenance_interval_seconds=0.2, grace_seconds=1
+            ),
+            install_signal_handlers=False,
+        )
+    )
+    try:
+
+        async def settled() -> bool:
+            rows = await pool.fetch(
+                "SELECT id, state FROM media WHERE id = ANY($1::uuid[])", [dies, works, orphan, stale]
+            )
+            states = {r["id"]: r["state"] for r in rows}
+            return states == {dies: "failed", works: "ready", orphan: "failed", stale: "uploading"}
+
+        await eventually(settled, 60, "the default worker to settle every media")
+    finally:
+        serving.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(serving, 20)
+    assert (await media_row(pool, dies))["error"] == PROBE_FAILED_MESSAGE  # by the default on_dead hook
+    assert (await media_row(pool, orphan))["error"] == TRANSCRIBE_FAILED_MESSAGE  # by the backstop
+    assert await pool.fetchval("SELECT count(*) FROM transcripts WHERE media_id = $1", works) == 1
+    assert await pool.fetchval("SELECT peaks_key FROM media WHERE id = $1", works) is not None

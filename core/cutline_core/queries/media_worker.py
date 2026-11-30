@@ -115,11 +115,15 @@ async def finish_probe(conn: Conn, media_id: UUID, probe: ProbeResult) -> MediaR
 
 
 async def mark_failed(conn: Conn, media_id: UUID, error: str) -> MediaRow | None:
-    """Any non-ready state -> failed, with a user-safe error. None if already ready/failed."""
+    """Any worker-side state -> failed, with a user-safe error.
+
+    None if the media is ready, failed, or 'completing' (an api request holds the upload
+    claim then; the worker never touches it).
+    """
     return await _update(
         conn,
         "state = 'failed', error = $2",
-        "id = $1 AND state NOT IN ('ready', 'failed')",
+        "id = $1 AND state NOT IN ('ready', 'failed', 'completing')",
         media_id,
         error,
     )
@@ -191,5 +195,30 @@ async def fail_stuck(conn: Conn, errors: Mapping[str, str], *, limit: int = 100)
         """,
         errors["probe"],
         errors["transcribe"],
+    )
+    return [MediaRow(**dict(r)) for r in records]
+
+
+async def revert_stale_claims(conn: Conn, *, ttl_s: int, limit: int = 100) -> list[MediaRow]:
+    """completing -> uploading for claims older than `ttl_s` (the request that held it died).
+
+    The client can then retry the completion or Start over. Clears claim_token.
+    """
+    records = await conn.fetch(
+        f"""
+        WITH stale AS (
+            SELECT id FROM media
+            WHERE state = 'completing' AND updated_at < now() - make_interval(secs => $1::float8)
+            ORDER BY updated_at
+            LIMIT {int(limit)}
+            FOR UPDATE SKIP LOCKED
+        ), m AS (
+            UPDATE media SET state = 'uploading', claim_token = NULL
+            FROM stale WHERE media.id = stale.id AND media.state = 'completing'
+            RETURNING media.*
+        )
+        SELECT {_COLUMNS} FROM m JOIN projects p ON p.id = m.project_id
+        """,
+        float(ttl_s),
     )
     return [MediaRow(**dict(r)) for r in records]

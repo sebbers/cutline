@@ -525,7 +525,7 @@ async def fail(
                 f"""
                 UPDATE jobs AS j
                 SET state = 'queued', lease_until = NULL, locked_by = NULL, last_error = $2,
-                    run_after = now() + make_interval(secs => $3::float8)
+                    progress = NULL, run_after = now() + make_interval(secs => $3::float8)
                 WHERE j.id = $1
                 RETURNING {_JOB_COLUMNS}
                 """,

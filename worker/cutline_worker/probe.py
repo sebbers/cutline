@@ -72,7 +72,7 @@ async def fail_media(conn: Conn, storage: Storage, media_id: UUID, message: str)
 
 
 async def publish_failed(conn: Conn, media: MediaRow) -> None:
-    """A MediaEvent for failed media, without URLs (the on_dead hooks have no storage)."""
+    """A MediaEvent without URLs, for the hooks and backstops (they have no storage)."""
     event = MediaEvent(type="media", media=media.to_model(playback_url=None, peaks_url=None))
     await queue.publish_event(conn, media.owner_id, ServerEvent(event))
 

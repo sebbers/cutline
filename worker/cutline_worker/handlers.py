@@ -7,13 +7,15 @@ A kind with no handler fails permanently.
 probe or transcribe job goes to "dead", by fail() or by claim()'s sweep of a lease
 that expired on the final attempt, it marks the media failed in the same transaction
 and publishes a MediaEvent. A dead peaks job never fails the media: the transcript
-is still usable without a waveform. `fail_stuck_media` is the periodic backstop for
-anything the hook missed (a hook error, or media whose job is missing).
+is still usable without a waveform. `media_upkeep` is the periodic backstop: it fails
+media the hook missed (a hook error, or media whose job is missing) and reverts upload
+completion claims whose api request died (completing -> uploading).
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 
 import asyncpg
 
@@ -21,6 +23,7 @@ from cutline_core.db import Conn
 from cutline_core.models.jobs import Job, JobKind
 from cutline_core.queries import media_worker
 from cutline_core.queue import Handler, OnDead
+from cutline_core.settings import Settings
 from cutline_worker.peaks import peaks_handler
 from cutline_worker.probe import PROBE_FAILED_MESSAGE, on_probe_dead, probe_handler, publish_failed
 from cutline_worker.transcribe import FAILED_MESSAGE, on_transcribe_dead, transcribe_handler
@@ -66,3 +69,31 @@ async def fail_stuck_media(pool: asyncpg.Pool) -> int:
             log.warning("backstop: media %s was stuck with no live job; marked failed", media.id)
         if len(failed) < _STUCK_BATCH:
             return total
+
+
+async def revert_stale_completions(pool: asyncpg.Pool, *, ttl_s: int) -> int:
+    """Backstop for a dead upload-complete request: completing -> uploading after the claim TTL.
+
+    Publishes a MediaEvent per row, so an open project page offers Start over.
+    """
+    total = 0
+    while True:
+        async with pool.acquire() as conn, conn.transaction():
+            reverted = await media_worker.revert_stale_claims(conn, ttl_s=ttl_s, limit=_STUCK_BATCH)
+            for media in reverted:
+                await publish_failed(conn, media)  # no URLs: the same small event shape
+        total += len(reverted)
+        for media in reverted:
+            log.warning("backstop: media %s had a stale completion claim; back to uploading", media.id)
+        if len(reverted) < _STUCK_BATCH:
+            return total
+
+
+def media_upkeep(settings: Settings) -> Callable[[asyncpg.Pool], Awaitable[int]]:
+    """The worker's periodic backstop: revert stale completion claims, fail stuck media."""
+
+    async def upkeep(pool: asyncpg.Pool) -> int:
+        reverted = await revert_stale_completions(pool, ttl_s=settings.upload_complete_claim_ttl_s)
+        return reverted + await fail_stuck_media(pool)
+
+    return upkeep

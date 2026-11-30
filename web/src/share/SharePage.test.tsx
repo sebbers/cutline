@@ -192,6 +192,11 @@ describe("SharePage", () => {
     await screen.findByTestId("share-media");
     const buttons = within(screen.getByRole("group", { name: "Words" })).getAllByRole("button");
     expect(buttons.map((b) => b.tabIndex)).toEqual([0, -1, -1]);
+    // The page moves focus to its heading on mount; on a slow machine that can land after
+    // our own focus() below, so wait for it first.
+    await waitFor(() => {
+      expect(document.activeElement?.tagName).toBe("H1");
+    });
     buttons[0]?.focus();
     await user.keyboard("{ArrowRight}");
     expect(document.activeElement).toBe(buttons[1]);

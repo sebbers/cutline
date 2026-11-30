@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib
 import logging
 import os
 import signal
@@ -51,7 +50,6 @@ import socket
 import sys
 import uuid
 from collections.abc import Callable, Mapping
-from typing import cast
 
 import asyncpg
 from pydantic import Field
@@ -103,13 +101,18 @@ class WorkerSettings(BaseSettings):
 
 
 def s3_storage(settings: Settings) -> Storage:
-    """The default storage factory: Track A's S3Storage, imported only at startup."""
-    module = importlib.import_module("cutline_core.storage_s3")
-    name = "S3Storage"
-    cls = getattr(module, name, None)
-    if cls is None:
-        raise RuntimeError("cutline_core.storage_s3.S3Storage is not available")
-    return cast(Storage, cls(settings))
+    """The default storage factory: Track A's S3Storage, built from the settings.
+
+    Building the client makes no network call, so the worker starts even when the
+    bucket is unreachable. Storage is checked lazily: the first handler that needs it
+    fails with the S3 error, which is an ordinary retryable job failure (backoff, then
+    dead letter and the media marked failed through the on_dead hook). There is no
+    startup preflight, so a bucket outage never stops the worker from draining jobs
+    that don't need storage or from recording failures.
+    """
+    from cutline_core.storage_s3 import S3Storage  # boto3 loads only when the worker starts
+
+    return S3Storage.from_settings(settings)
 
 
 class Worker:
@@ -448,6 +451,12 @@ async def serve(
     except Exception as exc:
         log.error("cannot set up storage: %s", exc)
         return 1
+    if storage_factory is None:
+        log.info(
+            "storage: bucket %s at %s (not contacted until a job needs it)",
+            s.s3_bucket,
+            s.s3_endpoint_url or "the default AWS endpoint",
+        )
     try:
         # Each running job may hold one connection for its handler and one for a
         # heartbeat, plus one for the claimer.

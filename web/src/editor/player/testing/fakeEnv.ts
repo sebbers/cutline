@@ -34,6 +34,18 @@ export interface FakeEnvOptions {
   quantumMs?: number;
   /** The element clock runs this much fast (+) or slow (-) against the audio clock. */
   drift?: number;
+  /**
+   * The audio clock's step (ms). Like Chrome's currentTime, `graph.now()` is then the start of
+   * the NEXT block: up to one step ahead of the audio entering the graph (measured in Chrome:
+   * 128 frames, 2.67 ms at 48 kHz). 0: exact.
+   */
+  audioStepMs?: number;
+  /**
+   * At rates other than 1 (time-stretched), how far the audio entering the graph lags the
+   * element's own clock, in wall ms (negative: it runs ahead). Drawn at each rate change.
+   * Measured in Chrome: from about -42 (0.75×) to +10 (2×).
+   */
+  stretchLagMs?: () => number;
 }
 
 interface Pending {
@@ -90,17 +102,22 @@ export class FakeParam implements ParamLike {
     this.events = this.events.filter((e) => e.time < time);
     return this;
   }
+  /**
+   * As the spec (and Chrome) do it: a ramp in progress at `time` is cut to end there at its
+   * current value, a curve in progress is truncated, and every later event is removed. When
+   * nothing is in progress NO event is inserted: a ramp scheduled next starts from the
+   * previous event, however long ago.
+   */
   cancelAndHoldAtTime(time: number): this {
     const held = this.valueAt(time);
-    const next = this.events.find((e) => e.time >= time);
-    this.events = this.events.filter((e) => e.time < time);
-    // Inside a curve: truncate it to end at `time`, holding its value.
-    const last = this.events.at(-1);
+    const next = this.events.find((e) => e.time > time);
+    const last = this.events.filter((e) => e.time <= time).at(-1);
+    this.events = this.events.filter((e) => e.time <= time);
     if (last?.type === "curve" && last.time + last.duration > time) {
       this.events[this.events.length - 1] = { ...last, duration: Math.max(1e-9, time - last.time) };
       this.events.push({ type: "set", value: held, time });
-    } else {
-      this.events.push({ type: next?.type === "ramp" ? "ramp" : "set", value: held, time });
+    } else if (next?.type === "ramp") {
+      this.events.push({ type: "ramp", value: held, time });
     }
     return this;
   }
@@ -167,6 +184,7 @@ export class FakeMedia implements MediaLike {
   private seekingUntil = -Infinity;
   private starvedUntil = -Infinity;
   private endedFired = false;
+  private stretchLag = 0;
   volume = 1;
   muted = false;
   preload = "";
@@ -218,14 +236,15 @@ export class FakeMedia implements MediaLike {
       this.dispatch("seeked");
     });
   }
-  /** Where the element really is (what reaches the audio graph now), ms. */
+  /** What is really entering the audio graph now (source ms). */
   get truePositionMs(): number {
-    return this.position;
+    return this.rateValue === 1 ? this.position : this.position - this.stretchLag * this.rateValue;
   }
   get playbackRate(): number {
     return this.rateValue;
   }
   set playbackRate(r: number) {
+    if (r !== this.rateValue && r !== 1) this.stretchLag = this.env.options.stretchLagMs();
     this.rateValue = r;
   }
   get paused(): boolean {
@@ -326,7 +345,12 @@ export class FakeGraph implements AudioGraph {
     this.master = new FakeParam(() => this.now(), 1);
   }
   now(): number {
-    return this.env.time / 1000;
+    const step = this.env.options.audioStepMs;
+    if (step <= 0) return this.env.time / 1000;
+    return (Math.floor(this.env.time / step) + 1) * step / 1000;
+  }
+  clockStep(): number {
+    return this.env.options.audioStepMs / 1000;
   }
   attach(): ParamLike {
     const gain = new FakeParam(() => this.now(), 1);
@@ -385,6 +409,8 @@ export class FakeEnv implements PlayerEnv {
       readyStateAfterSeek: 4,
       quantumMs: 0,
       drift: 0,
+      audioStepMs: 0,
+      stretchLagMs: () => 0,
       ...options,
     };
   }

@@ -197,6 +197,8 @@ function HarnessSession({
   const session = useSyncExternalStore(slot.subscribe, slot.get, slot.get);
 
   useEffect(() => {
+    const guardParam = new URLSearchParams(window.location.search).get("guardMs");
+    const guardOverride = guardParam === null ? null : Number(guardParam);
     const url = signal === "file" ? new URL(file, window.location.href).href : URL.createObjectURL(synthesizeWav(signal, DURATION_MS / 1000));
     const isVideo = signal === "file" && /\.(mp4|webm|mov)$/i.test(file);
     const now = new Date().toISOString();
@@ -243,6 +245,9 @@ function HarnessSession({
       timeline: store.getState().timeline,
       getPlaybackUrl: () => Promise.resolve(url),
       env,
+      // `?guardMs=-8` (a positive control): fade-outs end 8 ms INTO each cut, which the leak
+      // tap must report. Never use outside this harness.
+      ...(guardOverride === null ? {} : { config: { guardMs: guardOverride } }),
       onBoundary: (event) => {
         const i = index++;
         const at = audio?.currentTime ?? 0;

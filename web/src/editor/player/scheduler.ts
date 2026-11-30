@@ -38,11 +38,20 @@ export interface SchedulerConfig {
   /** Wall ms before a boundary at which the join is committed to the audio clock. */
   commitMs: number;
   /**
-   * Wall ms of safety between a fade and a cut: a fade-out ends this long before the range
-   * end, a fade-in starts this long after the range start. Covers currentTime quantisation
-   * and clock drift.
+   * Wall ms of safety between a fade-out's end and the cut. The engine adds the audio clock's
+   * step (its "now" may be up to one step ahead of the audio entering the graph).
    */
   guardMs: number;
+  /** Wall ms between the range start and the start of a fade-in. */
+  guardInMs: number;
+  /**
+   * Extra guards (wall ms) at rates other than 1, where Chrome's time-stretcher puts the audio
+   * entering the graph anywhere from ~42 ms ahead of to ~10 ms behind the element's
+   * currentTime, and splices content in ~7 ms jumps (measured in the harness). Audio running
+   * ahead is what a fade-out must beat; audio running behind, what a fade-in must wait for.
+   */
+  stretchGuardOutMs: number;
+  stretchGuardInMs: number;
   /** Fade length at a join (each side), wall ms. */
   fadeMs: number;
   /** Fade out / fade in length around a jump, a seek, a pause, the end. */
@@ -74,7 +83,10 @@ export const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
   startLeadMs: 5,
   prerollLookaheadMs: 15,
   commitMs: 25,
-  guardMs: 2,
+  guardMs: 1.5,
+  guardInMs: 1.5,
+  stretchGuardOutMs: 70,
+  stretchGuardInMs: 20,
   fadeMs: 6,
   dipMs: 8,
   reprepareMs: 8,
@@ -148,7 +160,7 @@ export type Action =
   /** The last range ends: the fade-out ends `inMs` from now, then stop. */
   | { readonly type: "end"; readonly inMs: number };
 
-export type JumpReason = "not-ready" | "busy" | "too-late" | "too-early" | "not-started";
+export type JumpReason = "not-ready" | "busy" | "too-late" | "too-early" | "not-started" | "short";
 
 /**
  * The least preroll (content ms) at `rate`: the standby must be seen moving (one tick)
@@ -197,6 +209,12 @@ export function decide(input: TickInput): Action[] {
   const due = remaining <= config.commitMs;
   const prepare = (): Action => ({ type: "prepare", target: standbyTarget(next[0], remaining, rate, config) });
 
+  // A kept range too short to fade in and back out inside it (with the guards) can't be
+  // joined by a crossfade: jump to it (the engine keeps it silent if it is too short to hear).
+  const nextWall = (next[1] - next[0]) / rate;
+  if (nextWall < config.guardInMs + config.guardMs + 2 * config.fadeMs + config.prerollLookaheadMs) {
+    return due ? [jump("short")] : [];
+  }
   if (standby.phase === "busy") return due ? [jump("busy")] : [];
   if (standby.phase === "idle" || standby.target.startMs !== next[0]) {
     // Too late to prepare: jump. Otherwise point the standby at the next range.
@@ -222,7 +240,7 @@ export function decide(input: TickInput): Action[] {
       if (due) {
         if (late > config.maxLateMs) return [jump("too-late")];
         if (late < -config.maxEarlyMs) return [jump("too-early")];
-        const inStart = Math.max(0, standbyArrives + config.guardMs);
+        const inStart = Math.max(0, standbyArrives + config.guardInMs);
         return [{ type: "crossfade", range, outEndInMs: outEnd, inStartInMs: inStart, errorMs: late * rate }];
       }
       // Well off (a bad start-latency estimate, or the range changed with an edit): start the

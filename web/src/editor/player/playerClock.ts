@@ -53,7 +53,7 @@ export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 /** One join, as it happened: for the dev harness and for debugging. */
 export interface BoundaryEvent {
   readonly kind: "crossfade" | "jump" | "end";
-  readonly reason?: JumpReason | "seek" | "timeline";
+  readonly reason?: JumpReason | "seek" | "timeline" | "rate";
   /** The kept range left and the one joined (-1 for none). */
   readonly fromRange: number;
   readonly toRange: number;
@@ -426,23 +426,44 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
 
   setRate(rate: number): void {
     if (!(rate > 0) || rate === this.controlsState.rate || this.disposed) return;
-    this.updateControls({ rate });
-    for (const deck of this.decks) this.setDeckRate(deck, rate);
-    if (this.mode !== "playing") return;
-    // Every planned fade was timed for the old rate: re-time them so each still ends before
-    // its cut (or begins after its range start) at the new rate.
-    const t = this.transition;
-    if (t?.kind === "switch") {
-      const now = this.audioNow();
-      if (now < t.inAt) {
-        t.to.plan.set(0);
-        t.inAt = this.arrivalAt(t.to, t.plannedStartMs) + this.config.guardMs / 1000;
-        t.to.plan.fadeIn(t.inAt, this.fadeInSeconds(t.range, t.plannedStartMs));
-      }
-    } else if (t?.kind === "jump" || t?.kind === "end") {
-      if (t.kind === "end" || t.phase === "fading") t.at = this.fadeOutActive(t.at, this.config.dipMs);
+    if (this.mode !== "playing" || this.transition?.kind === "end" || this.transition?.kind === "pause") {
+      this.updateControls({ rate });
+      for (const deck of this.decks) this.setDeckRate(deck, rate);
+      return;
     }
-    this.armSafety();
+    // Playing. Changing a playing element's rate makes Chrome's time-stretcher jump its output
+    // (measured: ~12 ms forward or ~26 ms back, at once), which no guard can predict. So a rate
+    // change is a jump to where playback is: fade out at the old rate, apply the new rate while
+    // silent, re-seek the deck to its own position (realigning the stretcher), fade back in.
+    const oldRate = this.controlsState.rate;
+    const t = this.transition;
+    let toMs: number;
+    if (t?.kind === "jump") {
+      toMs = t.toMs;
+    } else {
+      this.cancelTransition();
+      toMs = this.posMs(this.active) + this.config.dipMs * oldRate;
+    }
+    const at = t?.kind === "jump" && t.phase === "fading" ? t.at : this.audioNow() + this.config.dipMs / 1000;
+    const loc = locate(this.playTimeline.kept, toMs);
+    if (loc.kind === "end") {
+      this.releaseStandby();
+      const silentAt = this.fadeOutActive(at, this.config.dipMs);
+      this.transition = { kind: "end", at: silentAt, fromRange: this.activeRange, plannedEndMs: toMs };
+      this.updateControls({ rate });
+      return;
+    }
+    if (loc.kind === "cut") toMs = (this.playTimeline.kept[loc.range] as Range)[0];
+    if (t?.kind === "jump" && t.phase === "seeking") {
+      // Already silent and seeking: apply the rate and seek again.
+      this.updateControls({ rate });
+      for (const deck of this.decks) this.setDeckRate(deck, rate);
+      this.seekDeck(this.active, t.toMs);
+      return;
+    }
+    // Planned at the old rate (the decks still run at it until the jump's seek).
+    this.beginJump(at, this.config.dipMs, loc.range, toMs, "rate", this.posMs(this.active));
+    this.updateControls({ rate });
   }
 
   setVolume(volume: number): void {
@@ -667,6 +688,27 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     return this.graph !== null ? this.graph.now() : this.env.now() / 1000;
   }
 
+  /**
+   * The fade-out guard (wall ms): the configured margin, plus the audio clock's step, plus
+   * the time-stretch margin at rates other than 1.
+   */
+  private outGuardMs(): number {
+    const stretch = this.controlsState.rate === 1 ? 0 : this.config.stretchGuardOutMs;
+    return this.config.guardMs + (this.graph?.clockStep() ?? 0) * 1000 + stretch;
+  }
+
+  /** The fade-in guard (wall ms). */
+  private inGuardMs(): number {
+    return this.config.guardInMs + (this.controlsState.rate === 1 ? 0 : this.config.stretchGuardInMs);
+  }
+
+  /** When `deck`, playing kept range `range`, must be silent (audio clock, s). */
+  private silentBy(deck: Deck, range: number): number {
+    const r = this.playTimeline.kept[range];
+    if (r === undefined) return this.audioNow();
+    return this.arrivalAt(deck, r[1]) - this.outGuardMs() / 1000;
+  }
+
   /** Audio-clock time at which `deck` reaches source time `ms` (now if it already has). */
   private arrivalAt(deck: Deck, ms: number): number {
     const wallMs = Math.max(0, (ms - this.posMs(deck)) / this.controlsState.rate);
@@ -680,7 +722,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   private safetyEnd(): number {
     const range = this.playTimeline.kept[this.activeRange];
     if (range === undefined) return this.audioNow();
-    return this.arrivalAt(this.active, range[1]) - this.config.guardMs / 1000;
+    return this.arrivalAt(this.active, range[1]) - this.outGuardMs() / 1000;
   }
 
   /**
@@ -694,7 +736,12 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     if (t !== null && t.kind !== "switch") return;
     const end = this.safetyEnd();
     this.active.plan.fadeOutBy(end, this.config.fadeMs / 1000);
-    if (t?.kind === "switch") t.outAt = this.active.plan.silentFrom ?? end;
+    if (t?.kind === "switch") {
+      t.outAt = this.active.plan.silentFrom ?? end;
+      // The joining deck is armed too: a stall right after the commit must not let it play
+      // on past its own (possibly very short) range.
+      t.to.plan.fadeOutBy(this.silentBy(t.to, t.range), this.config.fadeMs / 1000);
+    }
   }
 
   /** Fade the active deck out by `at` (never later than its safety end); returns when it is silent. */
@@ -707,14 +754,20 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   /** A fade-in length (s) that fits well inside the range being joined. */
   private fadeInSeconds(range: number, fromMs: number, durMs = this.config.fadeMs): number {
     const r = this.playTimeline.kept[range];
-    const room = r === undefined ? durMs : (r[1] - fromMs) / this.controlsState.rate / 3;
+    // Leave room in the range for the guard and a fade-out of the same length.
+    const room = r === undefined ? durMs : ((r[1] - fromMs) / this.controlsState.rate - this.outGuardMs()) / 2;
     return Math.max(0.0005, Math.min(durMs, room) / 1000);
   }
 
   /** Fade the active deck in from now (it is moving, inside its kept range), and arm its fade-out. */
   private fadeInActive(): void {
     const pos = this.posMs(this.active);
-    this.active.plan.fadeIn(this.audioNow(), this.fadeInSeconds(this.activeRange, pos, this.config.dipMs));
+    const range = this.playTimeline.kept[this.activeRange];
+    // Too close to the range end to fade in and out again safely: stay silent (the scheduler
+    // moves on to the next range).
+    if (range === undefined || (range[1] - pos) / this.controlsState.rate <= this.outGuardMs() + 1) return;
+    // The audio entering the graph may lag the element (time-stretch): wait the in-guard.
+    this.active.plan.fadeIn(this.audioNow() + this.inGuardMs() / 1000, this.fadeInSeconds(this.activeRange, pos, this.config.dipMs));
     this.armSafety();
   }
 
@@ -876,7 +929,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         rate: this.controlsState.rate,
         active: { range: this.activeRange, posMs: this.posMs(this.active) },
         standby: this.standbyView(),
-        config: { ...this.config, startLeadMs: this.startLeadMs },
+        config: { ...this.config, startLeadMs: this.startLeadMs, guardMs: this.outGuardMs(), guardInMs: this.inGuardMs() },
       })) {
         this.apply(action);
       }
@@ -958,6 +1011,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
         const next = this.playTimeline.kept[action.range] as Range;
         const inAt = now + action.inStartInMs / 1000 + lat;
         standby.plan.fadeIn(inAt, this.fadeInSeconds(action.range, next[0]));
+        standby.plan.fadeOutBy(this.silentBy(standby, action.range), this.config.fadeMs / 1000);
         this.transition = {
           kind: "switch",
           to: standby,
@@ -1035,6 +1089,8 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
           if (now < t.at) return;
           t.phase = "seeking";
           this.activeRange = t.range;
+          // A rate change waits for this silent moment (see setRate).
+          for (const deck of this.decks) if (deck.rate !== this.controlsState.rate) this.setDeckRate(deck, this.controlsState.rate);
           this.seekDeck(this.active, t.toMs);
           if (this.mode === "playing" && this.active.media.paused) this.playMedia(this.active);
           return;

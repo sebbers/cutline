@@ -131,18 +131,24 @@ export class GainPlan {
     return this.points.at(-1)?.time ?? -Infinity;
   }
 
-  /** Cancel everything from `time` on, holding the planned level there. */
+  /**
+   * Cancel everything from `time` on, holding the planned level there, and ALWAYS end with an
+   * explicit event at `time`: `cancelAndHoldAtTime` inserts one only when an automation is in
+   * progress at `time`, and a ramp scheduled next would otherwise start from the previous
+   * event, however long ago (a fade-in would then rise across the whole preroll, through the
+   * cut: found in real Chrome).
+   */
   private cutAt(time: number): void {
     const held = this.valueAt(time);
     const spansRamp = this.points.some((p) => p.time >= time && p.ramp);
-    if (this.param.cancelAndHoldAtTime) {
-      this.param.cancelAndHoldAtTime(time);
-    } else {
-      this.param.cancelScheduledValues(time);
-      this.param.setValueAtTime(held, time);
-    }
+    if (this.param.cancelAndHoldAtTime) this.param.cancelAndHoldAtTime(time);
+    else this.param.cancelScheduledValues(time);
+    this.param.setValueAtTime(held, time);
     this.points = this.points.filter((p) => p.time < time);
-    this.points.push({ time, value: held, ramp: spansRamp && this.param.cancelAndHoldAtTime !== undefined });
+    // With cancel-and-hold a ramp in progress is kept up to `time`; without it, it's dropped
+    // and the level steps there (the model follows whichever happened).
+    if (spansRamp && this.param.cancelAndHoldAtTime) this.points.push({ time, value: held, ramp: true });
+    this.points.push({ time, value: held, ramp: false });
   }
 
   /** Hold the current planned level until `time`. */

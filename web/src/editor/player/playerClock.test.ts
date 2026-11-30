@@ -244,8 +244,9 @@ describe("the player clock: joins", () => {
       [3, 4],
       [4, 5],
     ]);
-    // The first join (a long range ahead of it) and the last two are warm crossfades.
-    expect(joins[0]?.kind).toBe("crossfade");
+    // Ranges too short to fade in and out inside (20 and 40 ms) are reached by a jump; the
+    // last join (into a long range) is a crossfade. Every range is visited in order.
+    expect(joins[0]).toMatchObject({ kind: "jump", reason: "short" });
     expect(joins[4]?.kind).toBe("crossfade");
     expect(boundaries.at(-1)?.kind).toBe("end");
     expect(clock.state).toMatchObject({ playing: false, editedMs: timeline.total_ms, sourceMs: 4000 });
@@ -261,13 +262,24 @@ describe("the player clock: joins", () => {
     clock.play();
     expect(media[0].playbackRate).toBe(2);
     env.advance(2000);
+    // While playing, a rate change is a jump to where playback is: the old rate holds until
+    // the deck is silent, then the new one applies and the deck re-seeks to its own position.
+    const before = clock.state.sourceMs;
     clock.setRate(0.75);
-    expect(media.every((m) => m.playbackRate === 0.75 || m.paused)).toBe(true);
+    expect(clock.controls.rate).toBe(0.75);
+    expect(media[0].playbackRate).toBe(2);
+    env.advance(60);
+    expect(boundaries.at(-1)).toMatchObject({ kind: "jump", reason: "rate" });
+    expect(media[0].playbackRate).toBe(0.75);
+    expect(clock.state.sourceMs).toBeGreaterThanOrEqual(before);
     env.advance(12_000);
     const joins = boundaries.filter((b) => b.kind === "crossfade");
     expect(joins).toHaveLength(2);
-    expectCleanJoin(joins[0], 2, 1.5);
-    expectCleanJoin(joins[1], 0.75, 1.5);
+    // Off 1×, the guards include the time-stretch margins: both fades inside kept audio.
+    for (const join of joins) {
+      expect(join.outErrorMs).toBeLessThanOrEqual(0);
+      expect(join.inErrorMs).toBeGreaterThanOrEqual(0);
+    }
   });
 
   it("stops at the end of the edit, and plays again from the start", () => {

@@ -66,12 +66,35 @@ expiry), call `getPlaybackUrl()`, set the new URL, and restore the position.
 ```
 
 - **The rule above all: no deck is ever heard inside a cut** (C9's worst failure is a cut
-  word heard). Every fade lies inside kept audio. The active deck's fade-out *ends* a guard
-  (2 ms) before the end of its kept range, and it stays armed on the AudioContext clock:
-  it is re-planned on every 10 ms tick and whenever the range, position or rate changes. A
-  stalled main thread therefore gives a short silence, never cut audio. The joining deck's
-  fade-in *starts* a guard after it reaches its range start.
-  `playerInvariant.test.ts` checks this every millisecond over randomised runs.
+  word heard). Every fade lies inside kept audio.
+  - **Fade-outs.** A deck's fade-out *ends* a guard before the end of its kept range, and
+    stays armed on the AudioContext clock. It is re-planned on every 10 ms tick, and
+    whenever the range, position or rate changes. Both decks are armed during a join. A
+    stalled main thread therefore gives a short silence, never cut audio.
+  - **Fade-ins.** A deck's fade-in *starts* a guard after it reaches its range start.
+  - **Short ranges.** A kept range too short to fade in and out inside is reached by a jump,
+    and is kept silent if it is shorter than the guards.
+  - **Checked.** `playerInvariant.test.ts` checks this every millisecond over 36 randomised
+    runs.
+- **The guards come from measurements in Chrome** (harness probes, Chrome on macOS, 48 kHz):
+  - **"Now" is plain `AudioContext.currentTime`.** That's the start of the next render
+    block. The audio for an element's reported `currentTime` enters the graph between one
+    clock step before it and `currentTime` itself (p01 −2.6 ms, p99 +0.03 ms at 1×).
+    Wall-clock extrapolation and `getOutputTimestamp` + `outputLatency` were both worse:
+    the reported `outputLatency` doesn't match the real gap.
+  - **At 1×:** fade-out guard = 1.5 ms + the clock step, which is observed at runtime from
+    `currentTime`'s increments (`clockStepFrom`; 2.67 ms here). Fade-in guard = 1.5 ms.
+  - **At other rates:** Chrome's time-stretcher puts the graph audio from ~42 ms ahead
+    (0.75×) to ~10 ms behind (2×) the element clock, and splices content in ~7 ms jumps.
+    So off 1× the guards grow by 70 ms (fade-out) and 20 ms (fade-in). Joins at speed are
+    therefore longer dips (about 40–170 ms), never cut audio.
+  - **A rate change during playback is a jump to where playback is.** Changing a playing
+    element's rate makes the stretcher's output jump at once (measured: ~12 ms forward or
+    ~26 ms back). So the deck fades out at the old rate, takes the new rate while silent,
+    re-seeks to its own position, and fades back in.
+  - **`cancelAndHoldAtTime` inserts no event when nothing is in progress.** The next ramp
+    would then start from the previous event, however long ago. `GainPlan` always adds an
+    explicit `setValueAtTime` (this caused the 15–70 ms leaks found in Chrome).
 - **Two decks, ping-pong.** The active deck plays kept range i. The standby is pre-seeked
   shortly before range i+1 (the *preroll point*: 250 ms before, less when the active range
   is short), paused and silent. It is started muted so that it reaches the start of range
@@ -82,19 +105,21 @@ expiry), call `getPlaybackUrl()`, set the new URL, and restore the position.
   still fits.
 - **The join.** 25 ms before the boundary the fade-in is committed. Fades are 6 ms,
   equal-power shaped, built from linear ramps (`gainPlan.ts`), so they can be re-planned at
-  any moment, which `setValueCurveAtTime` doesn't allow. On time, the join is a dip of about
-  6 + 4 + 6 ms; a late standby adds a short silence; an early one briefly overlaps two
-  pieces of kept audio. No kept audio is skipped, and both sides of a join are mid-gap
-  silence by construction (docs/timeline.md).
+  any moment, which `setValueCurveAtTime` doesn't allow. Measured in Chrome at 1×, the
+  silence between the two fades is about 2–15 ms. A late standby adds to it; an early one
+  briefly overlaps two pieces of kept audio. No kept audio is skipped, and both sides of a
+  join are mid-gap silence by construction (docs/timeline.md).
 - **Fallback: the jump.** When a join can't be prepared (the standby is still busy or
   seeking, a kept range is very short, or the standby is far off), the same fade-out runs,
   then the active deck seeks and fades back in. The same path serves seeks during playback,
   and edits that cut the playing position (with a 2 ms fade: that audio is already cut).
 - **Never `timeupdate`.** The lookahead loop reads `currentTime` from both decks every 10 ms;
   nothing is driven by media events except loading, seeking, buffering, the end and errors.
-- **Edits and rate changes while playing.** `setTimeline` drops a committed join that was
-  planned on the old ranges, re-aims a jump, re-arms the fade-out for the new range end,
-  and jumps out of a now-cut position. `setRate` re-times every planned fade for the new rate.
+- **Edits while playing.** `setTimeline` drops a committed join that was planned on the old
+  ranges, re-aims a jump, re-arms the fade-out for the new range end, and jumps out of a
+  now-cut position. An edit that cuts the audio within the protection lead (guard + clock
+  step + fade) can't be faded out before it is heard: the player fades out within that
+  lead (2 ms fade).
 - **Buffering.** `waiting` (or `stalled` without data) on the active deck shows "Buffering…"
   and lets the standby go, so it can't run ahead. The scheduler resumes when the deck moves.
 - **Video.** Both decks are `<video>`. `PlayerVideo` stacks them and shows the active one
@@ -146,8 +171,20 @@ Files:
   (with autoplay allowed). `dev/run-headless.mjs` runs that in headless Chrome through an
   existing playwright-core install and prints the joins and any cut audio heard.
 
-Earlier measurements (before the fades were moved inside kept audio) are superseded. This
-version has not yet been measured in a real browser.
+**Measured in real Chrome (macOS):** "Cut audio heard: none" in all 24 runs (each scenario 3
+times):
+- mixed, cut at start and many short at 1×;
+- mixed at 1.5×, 2× and 0.75×;
+- mixed with "Cut 300 ms just ahead" during play;
+- mixed with a 1× → 2× change during play.
+
+At 1×, the fade-outs ended 1.5–6.8 ms before the cut and the fade-ins began 1.5–4.1 ms after
+the range start.
+
+**Controls:**
+- `?guardMs=-8` (fade-outs deliberately ending 8 ms into each cut) is reported as ~5 ms of
+  cut audio per join.
+- "Play original" through all the cuts reports none.
 
 ## What you must not touch
 

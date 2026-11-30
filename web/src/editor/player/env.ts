@@ -43,6 +43,11 @@ export interface ParamLike {
 export interface AudioGraph {
   /** The audio clock, in seconds (what gain automation is scheduled against). */
   now(): number;
+  /**
+   * How far `now()` may run ahead of the audio entering the graph (s): the size of the audio
+   * clock's steps, observed at runtime. Fade-outs end this much earlier.
+   */
+  clockStep(): number;
   /** Route a deck's element through its own gain; returns that gain. Once per element. */
   attach(media: MediaLike): ParamLike;
   /** The master (volume) gain. */
@@ -71,6 +76,23 @@ export interface PlayerEnv {
   /** Animation frames (for onFrame). */
   requestFrame(callback: () => void): number;
   cancelFrame(handle: number): void;
+}
+
+/**
+ * The audio clock's update step (s), from increments of currentTime seen between reads. The
+ * reads are ~10 ms apart, so an increment spans several updates; every increment is a
+ * multiple of the true step (a 128-frame render block, or a larger callback buffer). Pick
+ * the largest block multiple that divides them all. Until there are enough increments, a
+ * conservative 1024 frames.
+ */
+export function clockStepFrom(increments: readonly number[], sampleRate: number): number {
+  const block = 128 / sampleRate;
+  if (increments.length < 8) return 8 * block;
+  for (let k = 16; k >= 1; k -= 1) {
+    const step = k * block;
+    if (increments.every((d) => Math.abs(d / step - Math.round(d / step)) < 0.02)) return step;
+  }
+  return block;
 }
 
 type AudioContextCtor = new (options?: AudioContextOptions) => AudioContext;
@@ -102,26 +124,27 @@ export function createBrowserAudioGraph(hooks: GraphHooks = {}): AudioGraph | nu
   let lastContextTime = -1;
   // Safari has no outputLatency.
   const outputLatency = () => ("outputLatency" in context ? context.outputLatency : 0) + context.baseLatency;
-  let lastWall = 0;
+  const steps: number[] = [];
   return {
     now() {
-      // The audio clock between its steps. getOutputTimestamp pairs the time being heard with
-      // performance.now(), so it extrapolates smoothly; adding the output latency brings it
-      // to the rendering time the automation is scheduled against. Kept within one step of
-      // currentTime in case a browser misreports either.
+      // Plain currentTime: the start of the next render block. Measured in Chrome (harness
+      // probe), the audio for a media element's reported currentTime enters the graph between
+      // one block before currentTime and currentTime itself, never meaningfully after. Wall-
+      // clock extrapolation and getOutputTimestamp + outputLatency both made it worse (the
+      // reported outputLatency doesn't match the real gap), so neither is used.
       const t = context.currentTime;
-      const stamp = typeof context.getOutputTimestamp === "function" ? context.getOutputTimestamp() : null;
-      if (stamp?.contextTime !== undefined && stamp.performanceTime !== undefined && stamp.performanceTime > 0 && stamp.contextTime > 0) {
-        const heard = stamp.contextTime + (performance.now() - stamp.performanceTime) / 1000;
-        const rendering = heard + outputLatency();
-        return Math.min(t + 0.025, Math.max(t - 0.003, rendering));
-      }
-      const wall = performance.now();
       if (t !== lastContextTime) {
+        const step = t - lastContextTime;
+        if (lastContextTime >= 0 && step > 0 && step < 0.2) {
+          steps.push(step);
+          if (steps.length > 64) steps.shift();
+        }
         lastContextTime = t;
-        lastWall = wall;
       }
-      return t + Math.min((wall - lastWall) / 1000, 0.025);
+      return t;
+    },
+    clockStep() {
+      return clockStepFrom(steps, context.sampleRate);
     },
     attach(media) {
       if (!(media instanceof HTMLMediaElement)) throw new Error("attach needs a media element");

@@ -9,15 +9,18 @@
  * variable play() start latency, a quantised and drifting currentTime, rate changes, edits
  * during playback, seeks, and main-thread stalls.
  *
- * Exemption: when an edit cuts the audio that is playing right now (or a few ms ahead), the
- * playing audio is already inside the new cut at the instant of the edit; the player then
- * fades out within EDIT_GRACE_MS. That is the only exemption.
+ * Exemption: when an edit cuts the audio playing right now, or so close ahead that no fade can
+ * finish first (closer than the player's own protection lead: guard + clock step + fade, plus
+ * the time-stretch guard off 1×), that audio is inside the new cut by the user's own edit.
+ * The player then fades out within the lead time plus EDIT_GRACE_MS. That is the only
+ * exemption.
  */
 import { describe, expect, it } from "vitest";
 
 import { computeTimeline, type Range, type Timeline } from "../../timeline/timeline";
 import { fixtureMedia } from "../testing/fixtures";
 import { createPlayerClock } from "./createPlayerClock";
+import { DEFAULT_PLAYER_CONFIG as C } from "./playerClock";
 import type { BoundaryEvent } from "./playerClock";
 import { FakeEnv, seeded, type FakeMedia } from "./testing/fakeEnv";
 
@@ -36,14 +39,18 @@ function inKept(kept: readonly Range[], pos: number): boolean {
   return kept.some(([s, e]) => pos >= s && pos < e);
 }
 
-/** Random cuts: kept ranges of 40..1500 ms, cuts of 1..900 ms (a third of them under 6 ms). */
+/**
+ * Random cuts: kept ranges of 2..8 ms (1 in 10), 40..160 ms (1 in 5) or 200..1500 ms; cuts of
+ * 1..900 ms (a third of them under 6 ms).
+ */
 function randomCuts(rnd: () => number, duration: number, from = 300): [number, number][] {
   const removed: [number, number][] = [];
   let t = from + Math.floor(rnd() * 400);
   while (t < duration - 2000) {
     const cut = rnd() < 0.33 ? 1 + Math.floor(rnd() * 5) : 10 + Math.floor(rnd() * 890);
     removed.push([t, t + cut]);
-    const kept = rnd() < 0.2 ? 40 + Math.floor(rnd() * 120) : 200 + Math.floor(rnd() * 1300);
+    const r = rnd();
+    const kept = r < 0.1 ? 2 + Math.floor(rnd() * 7) : r < 0.3 ? 40 + Math.floor(rnd() * 120) : 200 + Math.floor(rnd() * 1300);
     t += cut + kept;
   }
   removed.push([t, duration]); // a cut at the end
@@ -64,16 +71,24 @@ interface Run {
   playingMs: number;
 }
 
-function scenario(seed: number, options: { edits?: boolean; rates?: boolean; stalls?: boolean; seeks?: boolean } = {}): Run {
+function scenario(
+  seed: number,
+  options: { edits?: boolean; rates?: boolean; stalls?: boolean; seeks?: boolean; joinStalls?: boolean } = {},
+): Run {
   const rnd = seeded(seed);
   const D = 30_000;
   let timeline = timelineWithout(randomCuts(rnd, D), D);
+  const audioStepMs = rnd() < 0.5 ? 2.667 : 10.667;
   const env = new FakeEnv({
     durationMs: D,
     startLatencyMs: () => 1 + rnd() * 40,
     seekLatencyMs: 5 + Math.floor(rnd() * 40),
     quantumMs: 0.25 + rnd() * 0.75,
     drift: (rnd() - 0.5) * 0.001,
+    // Chrome's currentTime runs up to one render block ahead of the audio entering the graph
+    // (measured: 128 frames); sometimes a whole callback buffer.
+    audioStepMs,
+    stretchLagMs: () => -42 + rnd() * 52,
   });
   const boundaries: BoundaryEvent[] = [];
   const clock = createPlayerClock({
@@ -130,12 +145,16 @@ function scenario(seed: number, options: { edits?: boolean; rates?: boolean; sta
         if (rnd() < 0.4) removed.push([Math.max(0, Math.round(pos) - 50), Math.round(pos) + 300]);
         removed.sort((a, b) => a[0] - b[0]);
         const next = timelineWithout(removed, D);
-        // Grace only for audio the edit cut while it was playing (or about to, within 5 ms).
+        // Grace only for audio the edit cut inside the protection lead (wall ms).
+        const rate = clock.controls.rate;
+        const leadWall = C.guardMs + audioStepMs + C.fadeMs + (rate === 1 ? 0 : C.stretchGuardOutMs);
         for (const m of env.media) {
           if (m.paused) continue;
           const p = m.truePositionMs;
-          const soon = [p, p + 2.5, p + 5].some((x) => !inKept(next.kept, x));
-          if (soon && inKept(timeline.kept, p)) graceUntil = env.time + EDIT_GRACE_MS;
+          const steps = Array.from({ length: 21 }, (_, k) => p + (k / 20) * leadWall * rate);
+          if (steps.some((x) => !inKept(next.kept, x)) && inKept(timeline.kept, p)) {
+            graceUntil = env.time + leadWall + EDIT_GRACE_MS;
+          }
         }
         timeline = next;
         clock.setTimeline(next);
@@ -146,6 +165,17 @@ function scenario(seed: number, options: { edits?: boolean; rates?: boolean; sta
     for (let k = 0; k < 6; k += 1) {
       at(400 + rnd() * 12_000, () => {
         env.stall(80 + Math.floor(rnd() * 60));
+      });
+    }
+  }
+  if (options.joinStalls === true) {
+    // Stall the main thread 0..20 ms after each commit: watch the clock's join events and
+    // stall when a fade-in is planned but the swap hasn't happened. Approximated by stalling
+    // shortly before each planned range end (the commit window is 25 ms).
+    const ends = timeline.kept.map(([, e]) => e);
+    for (const end of ends.slice(0, 12)) {
+      at(end - 25 + rnd() * 20, () => {
+        env.stall(80 + Math.floor(rnd() * 40));
       });
     }
   }
@@ -208,6 +238,12 @@ describe("the no-cut-audio invariant", () => {
     const run = scenario(300 + seed, { stalls: true });
     expect(describeRun(run)).toBe("");
     expect(run.audibleMs).toBeGreaterThan(0.6 * run.playingMs);
+  });
+
+  it.each(seeds)("with stalls right at the joins (seed %i)", (seed) => {
+    const run = scenario(500 + seed, { joinStalls: true });
+    expect(describeRun(run)).toBe("");
+    expect(run.audibleMs).toBeGreaterThan(0.5 * run.playingMs);
   });
 
   it.each(seeds)("with everything at once, and seeks (seed %i)", (seed) => {

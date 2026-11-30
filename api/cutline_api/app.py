@@ -9,7 +9,9 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
-from cutline_api.errors import install_error_handlers
+from cutline_api.deps import BodySizeLimit
+from cutline_api.errors import BODY_TOO_LARGE, install_error_handlers
+from cutline_api.events_hub import EventsHub
 from cutline_api.routes import auth, edits, events, exports, health, media, projects, share
 from cutline_core.db import create_pool
 from cutline_core.settings import Settings, get_settings
@@ -23,9 +25,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pool = await create_pool(s)
+        app.state.events_hub = EventsHub(s.database_url)
+        await app.state.events_hub.start()
         try:
             yield
         finally:
+            await app.state.events_hub.stop()
             await app.state.pool.close()
 
     app = FastAPI(
@@ -38,6 +43,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         generate_unique_id_function=_operation_id,
     )
     install_error_handlers(app)
+    # Uploads go browser -> bucket, so no api request needs a large body.
+    app.add_middleware(BodySizeLimit, max_bytes=s.max_request_body_bytes)
     for module in (health, auth, projects, media, edits, events, exports, share):
         app.include_router(module.router)
 
@@ -45,6 +52,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if app.openapi_schema is None:
             schema = FastAPI.openapi(app)
             _fix_event_stream_schema(schema)
+            _document_body_size_limit(schema)
             app.openapi_schema = schema
         return app.openapi_schema
 
@@ -54,6 +62,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 def _operation_id(route: APIRoute) -> str:
     return route.name
+
+
+def _document_body_size_limit(schema: dict[str, Any]) -> None:
+    """Every operation with a request body can get BodySizeLimit's 413 (an ErrorResponse)."""
+    ref = {"$ref": "#/components/schemas/ErrorResponse"}
+    for path in schema.get("paths", {}).values():
+        for op in path.values():
+            if "requestBody" in op and "413" not in op["responses"]:
+                op["responses"]["413"] = {
+                    "description": BODY_TOO_LARGE[413]["description"],
+                    "content": {"application/json": {"schema": ref}},
+                }
 
 
 def _fix_event_stream_schema(schema: dict[str, Any]) -> None:

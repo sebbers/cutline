@@ -13,6 +13,8 @@ dev = [
   "ruff>=0.8",
   "mypy>=1.13",
   "asyncpg-stubs>=0.30",
+  "moto[s3]>=5.0",
+  "boto3-stubs[s3]>=1.35",
 ]
 
 [tool.uv]
@@ -40,7 +42,7 @@ known-first-party = ["cutline_core", "cutline_api", "cutline_worker"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["core", "api", "worker", "scripts"]
+files = ["core", "api", "worker", "scripts", "tests"]
 mypy_path = ["core", "api", "worker"]
 explicit_package_bases = true
 plugins = ["pydantic.mypy"]
@@ -50,7 +52,7 @@ module = ["faster_whisper.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-testpaths = ["core/tests", "api/tests", "worker/tests"]
+testpaths = ["core/tests", "api/tests", "worker/tests", "tests/e2e"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"

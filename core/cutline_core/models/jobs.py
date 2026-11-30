@@ -4,6 +4,8 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from pydantic import Field
+
 from cutline_core.models.common import ApiModel
 
 JobKind = Literal["probe", "transcribe", "peaks", "export"]
@@ -19,6 +21,9 @@ class Job(ApiModel):
     max_attempts: int
     project_id: UUID | None = None
     last_error: str | None = None
+    progress: float | None = Field(
+        default=None, ge=0, le=1, description="0..1 while a long job (transcribe) runs; null if unknown"
+    )
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None = None

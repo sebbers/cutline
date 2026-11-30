@@ -83,6 +83,19 @@
             "minimum": 0.0,
             "title": "Revision",
             "type": "integer"
+          },
+          "transcript_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The transcript the cuts index into. Null at revision 0",
+            "title": "Transcript Id"
           }
         },
         "required": [
@@ -482,6 +495,20 @@
             "title": "Max Attempts",
             "type": "integer"
           },
+          "progress": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "0..1 while a long job (transcribe) runs; null if unknown",
+            "title": "Progress"
+          },
           "project_id": {
             "anyOf": [
               {
@@ -684,6 +711,7 @@
           "state": {
             "enum": [
               "uploading",
+              "completing",
               "uploaded",
               "probing",
               "transcribing",
@@ -883,6 +911,7 @@
               {
                 "enum": [
                   "uploading",
+                  "completing",
                   "uploaded",
                   "probing",
                   "transcribing",
@@ -1601,6 +1630,7 @@
     },
     "/v1/auth/logout": {
       "post": {
+        "description": "Revokes the session if there is one, and always clears the cookie.",
         "operationId": "logout",
         "responses": {
           "200": {
@@ -1612,26 +1642,6 @@
               }
             },
             "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "No valid session cookie"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -1647,7 +1657,7 @@
     },
     "/v1/auth/magic-link": {
       "post": {
-        "description": "Always 202, whether or not the address has an account.",
+        "description": "202 whether or not the address has an account, and also when the address (or the whole service) has asked for too many links recently, in which case no email is sent. Too many requests from one IP get 429.",
         "operationId": "request_magic_link",
         "requestBody": {
           "content": {
@@ -1670,6 +1680,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -1680,7 +1700,7 @@
             },
             "description": "Validation Error"
           },
-          "501": {
+          "429": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1688,7 +1708,17 @@
                 }
               }
             },
-            "description": "Not implemented yet (Phase 0 stub)"
+            "description": "Too many sign-in requests from this IP"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No email provider is configured"
           }
         },
         "summary": "Email a sign-in link",
@@ -1720,16 +1750,6 @@
               }
             },
             "description": "No valid session cookie"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -1745,6 +1765,7 @@
     },
     "/v1/auth/verify": {
       "post": {
+        "description": "A token works once, and using it also cancels the address's other outstanding links. The account is created on first sign-in.",
         "operationId": "verify_magic_link",
         "requestBody": {
           "content": {
@@ -1768,7 +1789,34 @@
             "description": "Successful Response"
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "Token unknown, used or expired"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A concurrent change got there first; try again"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {
@@ -1779,16 +1827,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "summary": "Exchange a magic-link token for a session cookie",
@@ -1799,7 +1837,7 @@
     },
     "/v1/events": {
       "get": {
-        "description": "A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`. Send Last-Event-ID to resume; the browser polls GET /v1/jobs/{job_id} as a fallback.",
+        "description": "A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`. After 15 s without other messages the server sends `event: ping` with `data: {}`, so a stream silent for much longer is dead. The server ends streams on purpose: every 5 minutes, at shutdown, when a client reads too slowly, and after its own database listener reconnects. Events are not replayed, so whenever the stream (re)opens, poll GET /v1/jobs/{job_id} (and the media and export routes) to catch up.",
         "operationId": "events",
         "responses": {
           "200": {
@@ -1821,16 +1859,6 @@
               }
             },
             "description": "No valid session cookie"
-          },
-          "501": {
-            "content": {
-              "text/event-stream": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -1969,6 +1997,13 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The export is not ready"
           },
           "422": {
@@ -2058,16 +2093,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2136,16 +2161,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2161,6 +2176,7 @@
     },
     "/v1/media/{media_id}/transcript": {
       "get": {
+        "description": "404 with code no_transcript until transcription has finished.",
         "operationId": "get_transcript",
         "parameters": [
           {
@@ -2214,16 +2230,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2237,8 +2243,81 @@
         ]
       }
     },
+    "/v1/media/{media_id}/upload": {
+      "delete": {
+        "description": "For media that is uploading, has failed, or whose completion claim has gone stale: aborts the multipart upload, deletes the stored object and the media row, so the project can start a new upload with POST /v1/projects/{project_id}/media. Media that is completing, uploaded, probing, transcribing or ready is a 409.",
+        "operationId": "abort_upload",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "media_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Media Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No valid session cookie"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not found, or not owned by the current user (C8)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project already has media, or the upload is not in progress"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Abort an upload and remove its media",
+        "tags": [
+          "media"
+        ]
+      }
+    },
     "/v1/media/{media_id}/upload/complete": {
       "post": {
+        "description": "Checks the stored object's real size. On any failure the object is deleted and the media is marked failed; start a new upload to retry.",
         "operationId": "complete_upload",
         "parameters": [
           {
@@ -2273,6 +2352,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The parts do not make a complete upload"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -2294,7 +2383,24 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The project already has media, or the upload is not in progress"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The stored object is larger than the upload limit"
           },
           "422": {
             "content": {
@@ -2305,16 +2411,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2364,6 +2460,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A part number is beyond the upload's part count"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -2385,7 +2491,24 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The project already has media, or the upload is not in progress"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {
@@ -2396,16 +2519,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2464,6 +2577,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The cursor is malformed"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -2483,16 +2606,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2538,6 +2651,16 @@
             },
             "description": "No valid session cookie"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2547,16 +2670,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2572,6 +2685,7 @@
     },
     "/v1/projects/{project_id}": {
       "delete": {
+        "description": "Deletes the rows, then (best effort) the stored media, peaks and exports.",
         "operationId": "delete_project",
         "parameters": [
           {
@@ -2609,6 +2723,16 @@
             },
             "description": "Not found, or not owned by the current user (C8)"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A concurrent change got there first; try again"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2618,16 +2742,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2694,16 +2808,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2771,6 +2875,26 @@
             },
             "description": "Not found, or not owned by the current user (C8)"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A concurrent change got there first; try again"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2780,16 +2904,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2858,16 +2972,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -2916,6 +3020,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "base_transcript_version does not exist, or the cuts do not fit the transcript"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -2946,6 +3060,16 @@
             },
             "description": "base_revision is stale"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2955,16 +3079,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -3035,7 +3149,24 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "Media not ready, or the revision does not exist"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {
@@ -3071,7 +3202,7 @@
     },
     "/v1/projects/{project_id}/media": {
       "post": {
-        "description": "The server generates the object key (C7). Size and duration are re-checked by ffprobe.",
+        "description": "The server generates the object key (C7). Size and duration are re-checked by ffprobe. Media that is still uploading or has failed is replaced; any other media is a 409.",
         "operationId": "init_upload",
         "parameters": [
           {
@@ -3127,10 +3258,34 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The project already has media, or the upload is not in progress"
           },
           "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "Larger than the upload limit"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not an accepted media type"
           },
           "422": {
             "content": {
@@ -3141,16 +3296,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not implemented yet (Phase 0 stub)"
           }
         },
         "security": [
@@ -3297,7 +3442,24 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The revision does not exist"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large"
           },
           "422": {
             "content": {

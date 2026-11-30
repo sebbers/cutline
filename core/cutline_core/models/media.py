@@ -8,7 +8,8 @@ from pydantic import Field
 
 from cutline_core.models.common import ApiModel, Ms, StrictNonNegInt, StrictPosInt
 
-MediaState = Literal["uploading", "uploaded", "probing", "transcribing", "ready", "failed"]
+# "completing": a request is finishing the multipart upload (the client shows "Finishing...").
+MediaState = Literal["uploading", "completing", "uploaded", "probing", "transcribing", "ready", "failed"]
 
 # What the client says it is uploading. The worker re-checks with ffprobe (C7).
 PartNumber = Annotated[int, Field(strict=True, ge=1, le=10000)]

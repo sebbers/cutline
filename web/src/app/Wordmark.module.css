@@ -1,0 +1,27 @@
+.wordmark {
+  position: relative;
+  display: inline-block;
+  padding-bottom: 0.2em;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.03em;
+  color: var(--color-text);
+}
+
+/* The dashed cut line: solid under "Cut", dashed under "line", like a marked edit. */
+.wordmark::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background:
+    linear-gradient(var(--color-text), var(--color-text)) left / 42% 100% no-repeat,
+    repeating-linear-gradient(90deg, var(--color-cut) 0 5px, transparent 5px 9px) right / 54% 100% no-repeat;
+  border-radius: 1px;
+}
+
+.cut {
+  color: var(--color-text-muted);
+}

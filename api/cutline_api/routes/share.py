@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Path, status
 
-from cutline_api.errors import NOT_FOUND, NOT_IMPLEMENTED, OWNED, not_implemented
+from cutline_api.errors import NOT_FOUND, NOT_IMPLEMENTED, OWNED, _error, not_implemented
 from cutline_api.routes.auth import CurrentUser
 from cutline_core.models import PublicShare, ShareLink, ShareLinkCreate, ShareLinkList
 
@@ -18,7 +18,7 @@ router = APIRouter(prefix="/v1", tags=["share"], responses=NOT_IMPLEMENTED)
     "/projects/{project_id}/share-links",
     status_code=status.HTTP_201_CREATED,
     summary="Create a share link for a saved edit revision",
-    responses={**OWNED, 409: {"description": "The revision does not exist"}},
+    responses={**OWNED, 409: _error("The revision does not exist")},
 )
 async def create_share_link(user: CurrentUser, project_id: UUID, body: ShareLinkCreate) -> ShareLink:
     del user, project_id, body

@@ -6,11 +6,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import asyncpg
+from asyncpg.pool import PoolConnectionProxy
 
 from cutline_core.settings import Settings, get_settings
 
 Pool = asyncpg.Pool
 Connection = asyncpg.Connection
+# What every query and queue function takes: a plain connection or one acquired from a
+# pool (asyncpg hands out a PoolConnectionProxy). No casts needed at call sites.
+Conn = asyncpg.Connection | PoolConnectionProxy
+# A connection, or the pool itself for single autocommitted statements.
+Executor = Conn | asyncpg.Pool
 
 
 async def create_pool(settings: Settings | None = None, *, dsn: str | None = None) -> asyncpg.Pool:

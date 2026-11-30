@@ -30,7 +30,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** End the current session */
+        /**
+         * End the current session
+         * @description Revokes the session if there is one, and always clears the cookie.
+         */
         post: operations["logout"];
         delete?: never;
         options?: never;
@@ -49,7 +52,7 @@ export interface paths {
         put?: never;
         /**
          * Email a sign-in link
-         * @description Always 202, whether or not the address has an account.
+         * @description 202 whether or not the address has an account, and also when the address (or the whole service) has asked for too many links recently, in which case no email is sent. Too many requests from one IP get 429.
          */
         post: operations["request_magic_link"];
         delete?: never;
@@ -84,7 +87,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Exchange a magic-link token for a session cookie */
+        /**
+         * Exchange a magic-link token for a session cookie
+         * @description A token works once, and using it also cancels the address's other outstanding links. The account is created on first sign-in.
+         */
         post: operations["verify_magic_link"];
         delete?: never;
         options?: never;
@@ -101,7 +107,7 @@ export interface paths {
         };
         /**
          * Live job, media and export updates for the signed-in user
-         * @description A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`. Send Last-Event-ID to resume; the browser polls GET /v1/jobs/{job_id} as a fallback.
+         * @description A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`. After 15 s without other messages the server sends `event: ping` with `data: {}`, so a stream silent for much longer is dead. The server ends streams on purpose: every 5 minutes, at shutdown, when a client reads too slowly, and after its own database listener reconnects. Events are not replayed, so whenever the stream (re)opens, poll GET /v1/jobs/{job_id} (and the media and export routes) to catch up.
          */
         get: operations["events"];
         put?: never;
@@ -187,11 +193,34 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The latest transcript with word timings */
+        /**
+         * The latest transcript with word timings
+         * @description 404 with code no_transcript until transcription has finished.
+         */
         get: operations["get_transcript"];
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/media/{media_id}/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Abort an upload and remove its media
+         * @description For media that is uploading, has failed, or whose completion claim has gone stale: aborts the multipart upload, deletes the stored object and the media row, so the project can start a new upload with POST /v1/projects/{project_id}/media. Media that is completing, uploaded, probing, transcribing or ready is a 409.
+         */
+        delete: operations["abort_upload"];
         options?: never;
         head?: never;
         patch?: never;
@@ -206,7 +235,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Finish the multipart upload and queue the probe job */
+        /**
+         * Finish the multipart upload and queue the probe job
+         * @description Checks the stored object's real size. On any failure the object is deleted and the media is marked failed; start a new upload to retry.
+         */
         post: operations["complete_upload"];
         delete?: never;
         options?: never;
@@ -260,7 +292,10 @@ export interface paths {
         get: operations["get_project"];
         put?: never;
         post?: never;
-        /** Delete a project and everything in it */
+        /**
+         * Delete a project and everything in it
+         * @description Deletes the rows, then (best effort) the stored media, peaks and exports.
+         */
         delete: operations["delete_project"];
         options?: never;
         head?: never;
@@ -317,7 +352,7 @@ export interface paths {
         put?: never;
         /**
          * Start a presigned multipart upload
-         * @description The server generates the object key (C7). Size and duration are re-checked by ffprobe.
+         * @description The server generates the object key (C7). Size and duration are re-checked by ffprobe. Media that is still uploading or has failed is replaced; any other media is a 409.
          */
         post: operations["init_upload"];
         delete?: never;
@@ -419,6 +454,11 @@ export interface components {
              * @description Only goes up. 0 means no edit saved yet.
              */
             revision: number;
+            /**
+             * Transcript Id
+             * @description The transcript the cuts index into. Null at revision 0
+             */
+            transcript_id?: string | null;
         };
         /**
          * EditConflictResponse
@@ -595,6 +635,11 @@ export interface components {
             last_error?: string | null;
             /** Max Attempts */
             max_attempts: number;
+            /**
+             * Progress
+             * @description 0..1 while a long job (transcribe) runs; null if unknown
+             */
+            progress?: number | null;
             /** Project Id */
             project_id?: string | null;
             /**
@@ -677,7 +722,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "uploading" | "uploaded" | "probing" | "transcribing" | "ready" | "failed";
+            state: "uploading" | "completing" | "uploaded" | "probing" | "transcribing" | "ready" | "failed";
             /**
              * Updated At
              * Format: date-time
@@ -763,7 +808,7 @@ export interface components {
             /** Media Id */
             media_id?: string | null;
             /** Media State */
-            media_state?: ("uploading" | "uploaded" | "probing" | "transcribing" | "ready" | "failed") | null;
+            media_state?: ("uploading" | "completing" | "uploaded" | "probing" | "transcribing" | "ready" | "failed") | null;
             /** Title */
             title: string;
             /**
@@ -1083,24 +1128,6 @@ export interface operations {
                     "application/json": components["schemas"]["OkResponse"];
                 };
             };
-            /** @description No valid session cookie */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     request_magic_link: {
@@ -1125,6 +1152,15 @@ export interface operations {
                     "application/json": components["schemas"]["OkResponse"];
                 };
             };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -1134,8 +1170,17 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
+            /** @description Too many sign-in requests from this IP */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No email provider is configured */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1172,15 +1217,6 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     verify_magic_link: {
@@ -1210,7 +1246,27 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A concurrent change got there first; try again */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1219,15 +1275,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1252,15 +1299,6 @@ export interface operations {
             };
             /** @description No valid session cookie */
             401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/event-stream": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1371,7 +1409,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1440,15 +1480,6 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     get_media: {
@@ -1496,15 +1527,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1556,13 +1578,60 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
+        };
+    };
+    abort_upload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                media_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No valid session cookie */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not found, or not owned by the current user (C8) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The project already has media, or the upload is not in progress */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1591,6 +1660,15 @@ export interface operations {
                     "application/json": components["schemas"]["UploadCompleteResponse"];
                 };
             };
+            /** @description The parts do not make a complete upload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description No valid session cookie */
             401: {
                 headers: {
@@ -1614,7 +1692,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The stored object is larger than the upload limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1623,15 +1712,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1660,6 +1740,15 @@ export interface operations {
                     "application/json": components["schemas"]["PartUrlsResponse"];
                 };
             };
+            /** @description A part number is beyond the upload's part count */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description No valid session cookie */
             401: {
                 headers: {
@@ -1683,7 +1772,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1692,15 +1792,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1726,6 +1817,15 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectList"];
                 };
             };
+            /** @description The cursor is malformed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description No valid session cookie */
             401: {
                 headers: {
@@ -1742,15 +1842,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1786,6 +1877,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -1793,15 +1893,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1853,15 +1944,6 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     delete_project: {
@@ -1900,6 +1982,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description A concurrent change got there first; try again */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -1907,15 +1998,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1962,6 +2044,24 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description A concurrent change got there first; try again */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -1969,15 +2069,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -2029,15 +2120,6 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
         };
     };
     save_edit: {
@@ -2062,6 +2144,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Edit"];
+                };
+            };
+            /** @description base_transcript_version does not exist, or the cuts do not fit the transcript */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description No valid session cookie */
@@ -2091,6 +2182,15 @@ export interface operations {
                     "application/json": components["schemas"]["EditConflictResponse"];
                 };
             };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -2098,15 +2198,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -2158,7 +2249,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -2227,14 +2329,27 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Larger than the upload limit */
             413: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not an accepted media type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -2243,15 +2358,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Not implemented yet (Phase 0 stub) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -2361,7 +2467,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The request body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

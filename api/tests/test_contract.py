@@ -21,12 +21,24 @@ def _ops() -> list[tuple[str, str, dict[str, Any]]]:
     return [(m, p, op) for p, item in doc["paths"].items() for m, op in item.items()]
 
 
-def test_every_v1_route_documents_its_success_body_and_the_stub() -> None:
+# Routes still stubbed (Phase 3). Only these document 501; implemented routes must not.
+STUBBED_PREFIXES = ("/v1/exports", "/v1/share-links", "/v1/public/share")
+STUBBED_SUFFIXES = ("/exports", "/share-links")
+
+
+def _stubbed(path: str) -> bool:
+    return path.startswith(STUBBED_PREFIXES) or path.endswith(STUBBED_SUFFIXES)
+
+
+def test_every_v1_route_documents_its_success_body() -> None:
     for method, path, op in _ops():
         if not path.startswith("/v1/"):
             continue
         responses = op["responses"]
-        assert "501" in responses, f"{method} {path} does not document 501"
+        if _stubbed(path):
+            assert "501" in responses, f"{method} {path} is a stub but does not document 501"
+        else:
+            assert "501" not in responses, f"{method} {path} is implemented but still documents 501"
         success = [code for code in responses if code.startswith("2")]
         assert len(success) == 1, f"{method} {path}: {success}"
         if success[0] == "204":
@@ -40,3 +52,29 @@ def test_contract_is_valid_json_with_stable_formatting() -> None:
     text = CONTRACT.read_text()
     assert json.loads(text) == openapi_document()
     assert text.endswith("}\n")
+
+
+# Error statuses the API answers with its own envelope. 422 is FastAPI's request
+# validation body (HTTPValidationError), which the contract types separately.
+ENVELOPE_STATUSES = {"400", "401", "404", "409", "413", "415", "429", "501", "503"}
+ERROR_MODELS = {"#/components/schemas/ErrorResponse", "#/components/schemas/EditConflictResponse"}
+
+
+def test_every_error_response_has_a_typed_body() -> None:
+    for method, path, op in _ops():
+        if not path.startswith("/v1/"):
+            continue  # /healthz answers 503 with its own Health body
+        for code, resp in op["responses"].items():
+            if code not in ENVELOPE_STATUSES:
+                continue
+            refs = {c.get("schema", {}).get("$ref") for c in resp.get("content", {}).values()}
+            assert refs & ERROR_MODELS, f"{method} {path} {code} has no ErrorResponse body"
+        if "422" in op["responses"]:
+            ref = op["responses"]["422"]["content"]["application/json"]["schema"]["$ref"]
+            assert ref.endswith("/HTTPValidationError"), f"{method} {path} 422"
+
+
+def test_every_operation_with_a_body_documents_413() -> None:
+    for method, path, op in _ops():
+        if "requestBody" in op:
+            assert "413" in op["responses"], f"{method} {path} can be refused by BodySizeLimit"

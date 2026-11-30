@@ -47,6 +47,9 @@ class Edit(ApiModel):
     project_id: UUID
     revision: StrictNonNegInt = Field(description="Only goes up. 0 means no edit saved yet.")
     base_transcript_version: int | None = Field(description="Null only at revision 0")
+    transcript_id: UUID | None = Field(
+        default=None, description="The transcript the cuts index into. Null at revision 0"
+    )
     cuts: list[Cut]
     created_at: datetime | None = None
 

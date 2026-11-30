@@ -62,3 +62,9 @@ OWNED: dict[int | str, dict[str, Any]] = {
     404: _error("Not found, or not owned by the current user (C8)"),
 }
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: _error("Not found")}
+# What cutline_api.deps.db_error_guard answers when a concurrent change won a lock race.
+CONFLICT_RETRY: dict[int | str, dict[str, Any]] = {
+    409: _error("A concurrent change got there first; try again")
+}
+# BodySizeLimit's answer; app.py adds it to every operation that takes a request body.
+BODY_TOO_LARGE: dict[int | str, dict[str, Any]] = {413: _error("The request body is too large")}

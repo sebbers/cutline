@@ -164,6 +164,7 @@ describe("Waveform", () => {
     await settled();
     expect(lastFrame(ctx()).texts()).toContain("0:00");
     expect(ctx().filledRects.length).toBeGreaterThan(0);
+    expect(document.body.textContent).toContain("Playhead at 0:00 of 0:14.");
     octx().reset();
     act(() => {
       clock.seekSource(3000);

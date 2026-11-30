@@ -120,6 +120,7 @@ export class WaveformController {
     this.els = els;
     this.width = 0; // measure afresh (and take the contexts) even if remounted at the same size
     this.height = 0;
+    this.ariaSecond = -1; // a new description element to fill
     this.sourceMs = this.clock.state.sourceMs;
     this.editedMs = this.clock.state.editedMs;
     const offs: Unsubscribe[] = [];

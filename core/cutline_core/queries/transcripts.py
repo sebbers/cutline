@@ -61,12 +61,14 @@ async def insert_with_words(
 ) -> tuple[TranscriptRow, bool]:
     """Insert the next transcript version and all its words. Returns (row, created).
 
-    Must run inside a transaction that already holds the media row lock (so two
-    jobs can't pick the same version). If a transcript for `job_id` exists, nothing
-    is written and that row is returned with created=False.
+    Must run inside a transaction. It locks the media row first, so two jobs for
+    the same media can't pick the same version and a rerun of the same job waits
+    for the first and then finds its row. If a transcript for `job_id` exists,
+    nothing is written and that row is returned with created=False.
     """
     if not conn.is_in_transaction():
         raise RuntimeError("insert_with_words must run inside a transaction")
+    await conn.execute("SELECT 1 FROM media WHERE id = $1 FOR UPDATE", media_id)
     existing = await get_by_job(conn, job_id)
     if existing is not None:
         return existing, False

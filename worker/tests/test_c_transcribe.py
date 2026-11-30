@@ -69,10 +69,19 @@ def test_chunks_are_contiguous_and_bounded_for_random_inputs() -> None:
         assert chunks[0][0] == 0 and chunks[-1][1] == duration
         for (_, b), (c, _) in itertools.pairwise(chunks):
             assert b == c
-        for i, (a, b) in enumerate(chunks):
+        for a, b in chunks:
             assert 0 < b - a <= CHUNK_MAX_MS
-            if i < len(chunks) - 1:
+            if len(chunks) > 1:
                 assert b - a >= CHUNK_MIN_MS
+
+
+def test_a_small_remainder_is_split_evenly_not_left_as_a_sliver() -> None:
+    assert plan_chunks(120_001, []) == [(0, 60_000), (60_000, 120_001)]
+    assert plan_chunks(140_000, []) == [(0, 70_000), (70_000, 140_000)]
+    # A silence too close to the end isn't used either: the remainder would be tiny.
+    assert plan_chunks(125_000, [(118_000, 120_000)]) == [(0, 62_500), (62_500, 125_000)]
+    # From max + min on, a hard cut at max leaves at least min.
+    assert plan_chunks(150_000, []) == [(0, 120_000), (120_000, 150_000)]
 
 
 def test_parse_silences() -> None:
@@ -115,9 +124,21 @@ def test_normalize_repairs_and_reports() -> None:
 
 def test_normalize_keeps_good_words_untouched() -> None:
     words = [TimedWord("a", 0, 100, 0.5), TimedWord("b", 100, 250, 0.7), TimedWord("c", 300, 300, None)]
-    rows, report = normalize_words(words, 300)
+    rows, report = normalize_words(words, 400)
     assert [(r.start_ms, r.end_ms) for r in rows] == [(0, 100), (100, 250), (300, 300)]
     assert not report.changed() and report.zero_length == 1
+
+
+def test_words_starting_at_or_after_the_end_are_dropped_not_squashed() -> None:
+    words = [TimedWord("in", 100, 900), TimedWord("edge", 1000, 1200), TimedWord("past", 1500, 1600)]
+    rows, report = normalize_words(words, 1000)
+    assert [(r.text, r.start_ms, r.end_ms) for r in rows] == [("in", 100, 900)]
+    assert report.dropped_out_of_range == 2 and report.zero_length == 0
+
+
+def test_nul_characters_are_removed_from_text() -> None:
+    rows, report = normalize_words([TimedWord("a\x00b", 0, 10), TimedWord("\x00", 20, 30)], 100)
+    assert [r.text for r in rows] == ["ab"] and report.dropped_empty == 1
 
 
 def test_validate_words_really_rejects_bad_words() -> None:
@@ -141,6 +162,7 @@ def test_normalized_random_garbage_always_passes_timeline_validation() -> None:
         ]
         rows, _ = normalize_words(words, duration)
         validate_words(rows, duration)
+        assert all(r.start_ms < duration for r in rows)
         for r in rows:
             assert r.confidence is None or 0.0 <= r.confidence <= 1.0
             assert r.text == r.text.strip() and r.text
@@ -215,6 +237,28 @@ async def test_short_file_skips_silence_detection(tmp_path: Path, monkeypatch: p
     result = await transcribe_file(src, duration_ms=3000, transcriber=fake, workdir=tmp_path)
     assert result.chunks == [(0, 3000)]
     assert [(w.start_ms, w.end_ms) for w in result.words] == [(1000, 1500), (2000, 3000)]
+
+
+class LateWordFake:
+    model_name = "fake"
+
+    def transcribe(self, audio: npt.NDArray[np.float32]) -> ChunkTranscript:
+        seconds = audio.size / 16000
+        return ChunkTranscript(
+            words=[
+                RawWord(" ok", 0.5, 1.0),
+                RawWord(" ghost", seconds, seconds + 1),
+                RawWord(" far", 99, 100),
+            ],
+            language=None,
+        )
+
+
+async def test_words_past_the_chunk_end_are_dropped(tmp_path: Path) -> None:
+    src = tmp_path / "short.wav"
+    ffmpeg("-f", "lavfi", "-i", "sine=frequency=300:sample_rate=16000:duration=3", str(src))
+    result = await transcribe_file(src, duration_ms=3000, transcriber=LateWordFake(), workdir=tmp_path)
+    assert [(w.text, w.start_ms, w.end_ms) for w in result.words] == [("ok", 500, 1000)]
 
 
 def test_importing_the_worker_does_not_load_faster_whisper() -> None:

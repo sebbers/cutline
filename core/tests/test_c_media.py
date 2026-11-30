@@ -9,12 +9,16 @@ from typing import Any
 import pytest
 
 from cutline_core.media import (
+    INPUT_SAFETY_ARGS,
     MediaCheckError,
     ProbeResult,
+    check_decoded_length,
     check_limits,
+    ffprobe_args,
     parse_ffprobe,
     probe_and_check,
     probe_file,
+    run_process,
 )
 from cutline_core.settings import Settings
 
@@ -103,12 +107,26 @@ async def test_empty_file_is_not_media(tmp_path: Path) -> None:
     assert e.value.code == "not_media"
 
 
-async def test_playlist_cannot_reach_the_network(tmp_path: Path) -> None:
-    playlist = tmp_path / "list.m3u8"
-    playlist.write_text("#EXTM3U\n#EXTINF:10,\nhttp://127.0.0.1:1/a.mp3\n#EXT-X-ENDLIST\n")
+async def test_format_whitelist_stops_concat_and_playlist_files(tmp_path: Path) -> None:
+    """A concat script would make ffmpeg open other files or URLs.
+
+    With our input arguments ffprobe refuses the concat demuxer outright ("not on
+    whitelist"); without them the concat demuxer runs and tries to open the entry.
+    """
+    script = tmp_path / "upload.mp4"
+    script.write_text("ffconcat version 1.0\nfile http://127.0.0.1:1/x.mp3\nfile /etc/hosts\n")
+
+    code, _, stderr = await run_process(ffprobe_args(script), timeout_s=30)
+    assert code != 0 and b"not on whitelist" in stderr
+
+    unguarded = [a for a in ffprobe_args(script) if a not in INPUT_SAFETY_ARGS]
+    assert len(unguarded) == len(ffprobe_args(script)) - len(INPUT_SAFETY_ARGS)
+    _, _, stderr = await run_process(unguarded, timeout_s=30)
+    assert b"not on whitelist" not in stderr and b"concat" in stderr  # the demuxer ran
+
     with pytest.raises(MediaCheckError) as e:
-        await probe_and_check(playlist, settings())
-    assert e.value.code in ("not_media", "unsupported_format")
+        await probe_and_check(script, settings())
+    assert e.value.code == "unsupported_format"
 
 
 @pytest.mark.parametrize("name", ["ogg", "png"])
@@ -206,3 +224,11 @@ def test_parse_handles_junk_numbers() -> None:
     }
     r = parse_ffprobe(data, size_bytes=1)
     assert r.duration_ms == 0 and r.sample_rate is None and r.has_audio
+
+
+def test_decoded_length_check() -> None:
+    check_decoded_length(10_500, 10_000)
+    check_decoded_length(9_000, 10_000)
+    with pytest.raises(MediaCheckError) as e:
+        check_decoded_length(10_501, 10_000)
+    assert e.value.code == "duration_mismatch"

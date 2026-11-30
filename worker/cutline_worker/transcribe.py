@@ -35,7 +35,15 @@ from typing import Any, Protocol
 import numpy as np
 import numpy.typing as npt
 
-from cutline_core.media import FFMPEG, INPUT_SAFETY_ARGS, ffmpeg_input_args, run_process
+from cutline_core.media import (
+    FFMPEG,
+    PROTOCOL_ARGS,
+    MediaCheckError,
+    check_decoded_length,
+    decode_limit_args,
+    ffmpeg_input_args,
+    run_process,
+)
 from cutline_core.queries import media_worker, transcripts
 from cutline_core.queries.transcripts import WordRow
 from cutline_core.queue import Handler, JobContext, PermanentJobError
@@ -142,8 +150,12 @@ def default_transcriber(settings: Settings) -> Transcriber:
 # --- Audio and chunking ----------------------------------------------------------
 
 
-async def decode_pcm(src: Path, dest: Path, *, timeout_s: float = FFMPEG_TIMEOUT_S) -> int:
-    """Decode the first audio stream to raw 16 kHz mono s16le. Returns its length in ms."""
+async def decode_pcm(src: Path, dest: Path, *, duration_ms: int, timeout_s: float = FFMPEG_TIMEOUT_S) -> int:
+    """Decode the first audio stream to raw 16 kHz mono s16le. Returns its length in ms.
+
+    The decode stops just after the probed `duration_ms`, so a container that lies
+    about its length can't fill the disk (C7); the caller checks the result.
+    """
     args = [
         FFMPEG,
         "-nostdin",
@@ -161,6 +173,7 @@ async def decode_pcm(src: Path, dest: Path, *, timeout_s: float = FFMPEG_TIMEOUT
         "s16le",
         "-acodec",
         "pcm_s16le",
+        *decode_limit_args(duration_ms),
         f"file:{dest}",
     ]
     code, _, stderr = await run_process(args, timeout_s=timeout_s)
@@ -198,7 +211,9 @@ async def detect_silences(
         "-nostdin",
         "-hide_banner",
         "-nostats",
-        *INPUT_SAFETY_ARGS,
+        *PROTOCOL_ARGS,
+        "-format_whitelist",
+        "s16le",
         "-f",
         "s16le",
         "-ar",
@@ -231,8 +246,10 @@ def plan_chunks(
 
     Each cut is the midpoint of the longest silence whose midpoint falls between
     min_ms and max_ms after the chunk start (ties go to the one nearest target_ms).
-    With no silence in that window the chunk is cut hard at max_ms. Only the last
-    chunk may be shorter than min_ms.
+    With no silence in that window the chunk is cut hard at max_ms. The window never
+    reaches closer than min_ms to the end of the file, and when what is left is
+    shorter than max_ms + min_ms a hard cut splits it in half, so no chunk is ever
+    shorter than min_ms (unless the whole file is).
     """
     if duration_ms <= 0:
         return []
@@ -240,7 +257,8 @@ def plan_chunks(
     chunks: list[tuple[int, int]] = []
     start = 0
     while duration_ms - start > max_ms:
-        lo, hi, aim = start + min_ms, start + max_ms, start + target_ms
+        left = duration_ms - start
+        lo, hi, aim = start + min_ms, min(start + max_ms, duration_ms - min_ms), start + target_ms
         best: tuple[int, int] | None = None  # (midpoint, length)
         for mid, length in mids:
             if mid < lo:
@@ -249,7 +267,10 @@ def plan_chunks(
                 break
             if best is None or (length, -abs(mid - aim)) > (best[1], -abs(best[0] - aim)):
                 best = (mid, length)
-        cut = best[0] if best is not None else hi
+        if best is not None:
+            cut = best[0]
+        else:
+            cut = start + left // 2 if left < max_ms + min_ms else start + max_ms
         chunks.append((start, cut))
         start = cut
     chunks.append((start, duration_ms))
@@ -282,6 +303,7 @@ class TimedWord:
 class NormalizeReport:
     dropped_empty: int = 0
     dropped_bad_time: int = 0
+    dropped_out_of_range: int = 0
     clamped: int = 0
     swapped: int = 0
     reordered: bool = False
@@ -295,6 +317,7 @@ class NormalizeReport:
             (
                 self.dropped_empty,
                 self.dropped_bad_time,
+                self.dropped_out_of_range,
                 self.clamped,
                 self.swapped,
                 self.reordered,
@@ -310,8 +333,9 @@ def normalize_words(words: Sequence[TimedWord], duration_ms: int) -> tuple[list[
     The rules: integer ms; indices 0..n-1 in order; 0 <= start <= end <= duration;
     each word starts at or after the previous one's end (touching is fine).
 
-    Repairs, in order: strip text and drop empty words; drop words with a
-    non-finite time; round to integer ms; swap a reversed start/end; clamp into
+    Repairs, in order: remove NUL characters, strip text and drop empty words; drop
+    words with a non-finite time; round to integer ms; swap a reversed start/end;
+    drop words that start at or after the end of the media; clamp into
     [0, duration]; stable-sort by (start, end); split an overlap with the previous
     word at its midpoint (the previous word ends and this one starts there);
     clamp confidence into [0, 1]. Zero-length words are allowed by the rules and
@@ -320,7 +344,7 @@ def normalize_words(words: Sequence[TimedWord], duration_ms: int) -> tuple[list[
     report = NormalizeReport()
     staged: list[tuple[int, int, str, float | None]] = []
     for w in words:
-        text = w.text.strip()
+        text = w.text.replace("\x00", "").strip()
         if not text:
             report.dropped_empty += 1
             continue
@@ -331,6 +355,9 @@ def normalize_words(words: Sequence[TimedWord], duration_ms: int) -> tuple[list[
         if end < start:
             start, end = end, start
             report.swapped += 1
+        if start >= duration_ms:
+            report.dropped_out_of_range += 1
+            continue
         cs, ce = min(max(start, 0), duration_ms), min(max(end, 0), duration_ms)
         if (cs, ce) != (start, end):
             report.clamped += 1
@@ -389,7 +416,8 @@ async def transcribe_file(
 ) -> FileTranscript:
     """Decode, chunk at silences, transcribe each chunk, stitch and normalize."""
     pcm = workdir / "audio.s16"
-    decoded_ms = await decode_pcm(src, pcm)
+    decoded_ms = await decode_pcm(src, pcm, duration_ms=duration_ms)
+    check_decoded_length(decoded_ms, duration_ms)
     # Trust the probe's duration for the bounds (that is what the timeline uses);
     # the decode may be a few ms shorter or longer.
     span_ms = min(decoded_ms, duration_ms) if decoded_ms > 0 else 0
@@ -400,11 +428,17 @@ async def transcribe_file(
     language: str | None = None
     for i, (c_start, c_end) in enumerate(chunks):
         audio = await asyncio.to_thread(read_chunk, pcm, c_start, c_end)
+        # Cancelling the job here cancels the await, not the thread: the model call
+        # keeps running until this chunk ends, and its result is then discarded.
+        # Nothing is written before every chunk is done, so that is safe.
         result = await asyncio.to_thread(transcriber.transcribe, audio)
         language = language or result.language
         for w in result.words:
-            # Keep each chunk's words inside the chunk so chunks can't overlap.
-            s = min(max(c_start + w.start_s * 1000, c_start), c_end)
+            # Keep each chunk's words inside the chunk so chunks can't overlap, and
+            # drop a word that starts at or after the chunk's end.
+            if not c_start + w.start_s * 1000 < c_end:
+                continue
+            s = max(c_start + w.start_s * 1000, c_start)
             e = min(max(c_start + w.end_s * 1000, c_start), c_end)
             timed.append(TimedWord(w.text, s, e, w.probability))
         if on_progress is not None:
@@ -430,7 +464,7 @@ def _log_progress(media_id: object) -> ProgressCallback:
 
 def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transcriber) -> Handler:
     async def transcribe_handler(ctx: JobContext) -> None:
-        """Transcribe, write transcript + words in one transaction, then mark ready."""
+        """Transcribe, then write the transcript, its words and "ready" in one transaction."""
         media_id = media_id_from_payload(ctx.job.payload)
         async with connect(ctx.pool) as conn:
             media = await media_worker.get_media(conn, media_id)
@@ -448,16 +482,22 @@ def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transc
                 await _transcribe_and_store(ctx, media, get_transcriber(ctx.settings))
             except PermanentJobError:
                 raise
+            except MediaCheckError as exc:
+                log.info("transcribe: media %s rejected: %s", media_id, exc.code)
+                async with connect(ctx.pool, transaction=True) as conn:
+                    await fail_media(conn, ctx.storage, media_id, exc.message)
+                raise PermanentJobError(exc.message) from exc
             except Exception:
                 if ctx.job.attempts >= ctx.job.max_attempts:
                     log.exception("transcribe: media %s failed on its last attempt", media_id)
                     async with connect(ctx.pool, transaction=True) as conn:
                         await fail_media(conn, ctx.storage, media_id, FAILED_MESSAGE)
                 raise
-        else:
-            log.info("transcribe: job %s already wrote transcript %s", ctx.job.id, existing.id)
+            return
 
-        # Only now, with the transcript committed, does the media become ready (C10).
+        # An earlier run committed this job's transcript but the media isn't ready
+        # (only possible if something outside this handler changed it back).
+        log.info("transcribe: job %s already wrote transcript %s", ctx.job.id, existing.id)
         async with connect(ctx.pool, transaction=True) as conn:
             ready = await media_worker.mark_ready(conn, media_id)
             if ready is not None:
@@ -498,6 +538,10 @@ async def _transcribe_and_store(
             language=result.language,
             words=result.words,
         )
+        # Ready in the same transaction as the words: either both commit or neither (C10).
+        ready = await media_worker.mark_ready(conn, media.id)
+        if ready is not None:
+            await publish_media(conn, ctx.storage, ready)
     log.info(
         "transcribe: media %s -> transcript %s v%d, %d words in %d chunks%s",
         media.id,

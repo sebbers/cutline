@@ -21,8 +21,12 @@ browser platform is little-endian).
 | 16     | 4 × count | int16 pairs | body | `min, max` for bucket 0, then bucket 1, … |
 
 Bucket `i` covers source time `[i × bucket_ms, (i + 1) × bucket_ms)`. The last bucket
-may be partial (it covers whatever audio is left). `count = ceil(decoded_ms / bucket_ms)`
-up to rounding of the decoded sample count.
+may be partial (it covers whatever audio is left). With `samples` the number of decoded
+16 kHz samples, `count = ceil(samples / 160)` and `decoded_ms = floor(samples / 16)`.
+
+The decode stops 1 s after the media's probed duration, so `count` is at most
+`(duration_ms + 1000) / 10`; a file whose audio runs past its probed duration fails
+instead (C7).
 
 The values are the raw minimum and maximum 16-bit PCM sample in the bucket, on the
 full scale `-32768 … 32767`, with `min <= max`. Divide by 32768 for `[-1, 1)`.

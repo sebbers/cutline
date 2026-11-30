@@ -18,10 +18,16 @@ from uuid import UUID
 import numpy as np
 import numpy.typing as npt
 
-from cutline_core.media import FFMPEG, ffmpeg_input_args
+from cutline_core.media import (
+    FFMPEG,
+    MediaCheckError,
+    check_decoded_length,
+    decode_limit_args,
+    ffmpeg_input_args,
+)
 from cutline_core.queries import media_worker
-from cutline_core.queue import JobContext
-from cutline_worker.probe import connect, media_id_from_payload, publish_media
+from cutline_core.queue import JobContext, PermanentJobError
+from cutline_worker.probe import connect, fail_media, media_id_from_payload, publish_media
 
 log = logging.getLogger(__name__)
 
@@ -104,8 +110,14 @@ def parse_peaks(data: bytes) -> tuple[int, int, int, npt.NDArray[np.int16]]:
     return int(bucket_ms), int(count), int(decoded_ms), body.reshape(count, 2)
 
 
-async def compute_peaks(path: Path, *, timeout_s: float = DECODE_TIMEOUT_S) -> bytes:
-    """Decode the first audio stream of `path` to mono 16 kHz PCM and return the peaks file."""
+async def compute_peaks(
+    path: Path, *, duration_ms: int | None = None, timeout_s: float = DECODE_TIMEOUT_S
+) -> bytes:
+    """Decode the first audio stream of `path` to mono 16 kHz PCM and return the peaks file.
+
+    With `duration_ms` (the probed duration) the decode stops just after it, and a
+    file whose audio runs well past it raises MediaCheckError("duration_mismatch").
+    """
     args = [
         FFMPEG,
         "-nostdin",
@@ -122,6 +134,7 @@ async def compute_peaks(path: Path, *, timeout_s: float = DECODE_TIMEOUT_S) -> b
         "s16le",
         "-acodec",
         "pcm_s16le",
+        *(decode_limit_args(duration_ms) if duration_ms is not None else []),
         "pipe:1",
     ]
     proc = await asyncio.create_subprocess_exec(
@@ -148,7 +161,10 @@ async def compute_peaks(path: Path, *, timeout_s: float = DECODE_TIMEOUT_S) -> b
         raise
     if code != 0:
         raise PeaksError(f"ffmpeg decode failed ({code}): {stderr.decode(errors='replace')[-500:]}")
-    return acc.finish()
+    data = acc.finish()
+    if duration_ms is not None:
+        check_decoded_length(acc.samples * 1000 // DECODE_RATE, duration_ms)
+    return data
 
 
 async def peaks_handler(ctx: JobContext) -> None:
@@ -163,11 +179,18 @@ async def peaks_handler(ctx: JobContext) -> None:
     if media is None or media.state == "failed":
         log.info("peaks: media %s is gone or failed; nothing to do", media_id)
         return
+    if media.duration_ms is None:
+        raise RuntimeError(f"media {media_id} has not been probed yet")
 
     with tempfile.TemporaryDirectory(prefix="cutline-peaks-") as tmp:
         src = Path(tmp) / "source"
         await ctx.storage.download_to_file(media.storage_key, src)
-        data = await compute_peaks(src)
+        try:
+            data = await compute_peaks(src, duration_ms=media.duration_ms)
+        except MediaCheckError as exc:
+            async with connect(ctx.pool, transaction=True) as conn:
+                await fail_media(conn, ctx.storage, media_id, exc.message)
+            raise PermanentJobError(exc.message) from exc
 
     key = peaks_key(media_id)
     await ctx.storage.put_bytes(key, data, content_type=CONTENT_TYPE)

@@ -7,8 +7,12 @@ hand-built JobContext (the runner is Track B's).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import struct
 import subprocess
+import threading
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
@@ -21,6 +25,7 @@ import numpy.typing as npt
 import pytest
 
 from cutline_core import queue
+from cutline_core.media import MediaCheckError
 from cutline_core.models.events import ServerEvent
 from cutline_core.models.jobs import JobKind
 from cutline_core.queries import media_worker, transcripts
@@ -28,9 +33,15 @@ from cutline_core.queue import ClaimedJob, JobContext, PermanentJobError
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage
 from cutline_worker.handlers import HANDLERS
-from cutline_worker.peaks import parse_peaks, peaks_handler, peaks_key
+from cutline_worker.peaks import compute_peaks, parse_peaks, peaks_handler, peaks_key
 from cutline_worker.probe import connect, probe_handler
-from cutline_worker.transcribe import ChunkTranscript, RawWord, make_transcribe_handler, validate_words
+from cutline_worker.transcribe import (
+    ChunkTranscript,
+    RawWord,
+    decode_pcm,
+    make_transcribe_handler,
+    validate_words,
+)
 
 pytestmark = pytest.mark.db
 
@@ -432,9 +443,10 @@ async def test_crash_while_writing_words_rolls_back_the_transcript(
     assert rec.events == []
 
 
-async def test_crash_between_commit_and_ready_is_finished_by_the_rerun(
+async def test_failure_after_insert_leaves_neither_transcript_nor_ready(
     speech: World, rec: Recorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """C10: transcript, words and "ready" commit together. A crash between them leaves nothing."""
     await ready_for_transcribe(speech)
     job_id = await speech.job("transcribe")
     fake = ScriptedFake(MESSY)
@@ -442,18 +454,34 @@ async def test_crash_between_commit_and_ready_is_finished_by_the_rerun(
     original = media_worker.mark_ready
 
     async def die(conn: asyncpg.Connection, media_id: uuid.UUID) -> None:
-        raise RuntimeError("killed after the transcript committed")
+        assert await speech.transcript_count() == 0  # the insert isn't visible outside the tx
+        raise RuntimeError("killed after inserting the words")
 
     monkeypatch.setattr(media_worker, "mark_ready", die)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="killed"):
         await handler(speech.ctx("transcribe", job_id))
-    assert await speech.transcript_count() == 1
-    assert (await speech.media()).state == "transcribing"  # not ready yet
+    assert await speech.transcript_count() == 0 and await speech.word_count() == 0
+    assert (await speech.media()).state == "transcribing"
+    assert rec.events == []
 
     monkeypatch.setattr(media_worker, "mark_ready", original)
     await handler(speech.ctx("transcribe", job_id, attempts=2))
-    assert await speech.transcript_count() == 1 and fake.calls == 1
+    assert await speech.transcript_count() == 1
     assert (await speech.media()).state == "ready"
+
+
+async def test_rerun_with_existing_transcript_only_marks_ready(speech: World, rec: Recorder) -> None:
+    """The fallback path: this job's transcript exists but the media isn't ready."""
+    await ready_for_transcribe(speech)
+    job_id = await speech.job("transcribe")
+    async with connect(speech.pool, transaction=True) as conn:
+        await transcripts.insert_with_words(
+            conn, media_id=speech.media_id, job_id=job_id, model="m", language=None, words=[]
+        )
+    fake = ScriptedFake(MESSY)
+    await make_transcribe_handler(lambda s: fake)(speech.ctx("transcribe", job_id, attempts=2))
+    assert fake.calls == 0 and await speech.transcript_count() == 1
+    assert (await speech.media()).state == "ready" and rec.states() == ["ready"]
 
 
 async def test_last_attempt_failure_marks_media_failed(speech: World, rec: Recorder) -> None:
@@ -517,3 +545,208 @@ async def test_probe_storage_error_retries_then_fails_on_last_attempt(
     m = await speech.media()
     assert m.state == "failed" and m.error == "We couldn't process this upload. Please try again."
     assert rec.enqueued == []
+
+
+# --- C7: a container that lies about its duration ------------------------------------
+
+
+def shrink_mp4_durations(data: bytes, factor: int) -> bytes:
+    """Divide the mvhd, tkhd and mdhd durations of a (version 0) mp4 by `factor`."""
+    out = bytearray(data)
+
+    def walk(start: int, end: int) -> None:
+        pos = start
+        while pos + 8 <= end:
+            size, kind = struct.unpack(">I4s", out[pos : pos + 8])
+            if size < 8:
+                return
+            body = pos + 8
+            if kind in (b"moov", b"trak", b"mdia"):
+                walk(body, pos + size)
+            elif kind in (b"mvhd", b"mdhd", b"tkhd"):
+                assert out[body] == 0, "version 1 boxes not handled"
+                off = body + 4 + (16 if kind == b"tkhd" else 12)
+                (duration,) = struct.unpack(">I", out[off : off + 4])
+                struct.pack_into(">I", out, off, duration // factor)
+            pos += size
+
+    walk(0, len(out))
+    return bytes(out)
+
+
+@pytest.fixture(scope="module")
+def lying_m4a(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    """120 s of 16 kbps AAC whose header claims 10 s."""
+    path = tmp_path_factory.mktemp("lie") / "real.m4a"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=16000:duration=120",
+            "-c:a", "aac", "-b:a", "16k", str(path),
+        ],
+        check=True, timeout=60,
+    )  # fmt: skip
+    return shrink_mp4_durations(path.read_bytes(), 12)
+
+
+@pytest.fixture
+async def liar(pool: asyncpg.Pool, lying_m4a: bytes) -> AsyncIterator[World]:
+    w = await make_world(pool, lying_m4a)
+    yield w
+    await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)
+
+
+async def test_lying_container_passes_probe_but_decodes_are_capped(liar: World, tmp_path: Path) -> None:
+    src = tmp_path / "liar.m4a"
+    src.write_bytes(liar.storage.objects[liar.storage_key][0])
+    # The decodes stop 1 s after the claimed duration instead of running for 120 s.
+    decoded_ms = await decode_pcm(src, tmp_path / "pcm", duration_ms=10_000)
+    assert 10_500 < decoded_ms <= 11_000
+    assert (tmp_path / "pcm").stat().st_size <= 11 * 16000 * 2
+    with pytest.raises(MediaCheckError) as e:
+        await compute_peaks(src, duration_ms=10_000)
+    assert e.value.code == "duration_mismatch"
+
+
+async def test_lying_container_fails_transcribe_and_peaks_permanently(liar: World, rec: Recorder) -> None:
+    await probe_handler(liar.ctx("probe", uuid.uuid4(), settings=Settings(max_duration_ms=60_000)))
+    m = await liar.media()
+    assert m.state == "transcribing" and m.duration_ms is not None and m.duration_ms < 11_000
+
+    fake = ScriptedFake(MESSY)
+    with pytest.raises(PermanentJobError, match="longer than its header"):
+        await make_transcribe_handler(lambda s: fake)(liar.ctx("transcribe", await liar.job("transcribe")))
+    assert fake.calls == 0 and await liar.transcript_count() == 0
+    m = await liar.media()
+    assert m.state == "failed" and m.error is not None and "longer than its header" in m.error
+
+    await liar.set_state("transcribing", error=None)  # peaks may run before transcribe fails it
+    with pytest.raises(PermanentJobError):
+        await peaks_handler(liar.ctx("peaks", uuid.uuid4()))
+    assert (await liar.media()).state == "failed"
+    assert not any(k.startswith("peaks/") for k in liar.storage.objects)
+
+
+# --- Concurrency: the same job running twice at once -----------------------------------
+
+
+async def test_same_transcribe_job_twice_at_once_gives_one_transcript(speech: World, rec: Recorder) -> None:
+    await ready_for_transcribe(speech)
+    job_id = await speech.job("transcribe")
+    handler = make_transcribe_handler(lambda s: ScriptedFake(MESSY))
+    await asyncio.gather(*(handler(speech.ctx("transcribe", job_id)) for _ in range(2)))
+    assert await speech.transcript_count() == 1 and await speech.word_count() == 5
+    assert (await speech.media()).state == "ready"
+    assert rec.states() == ["ready"]
+
+
+async def test_probe_twice_at_once_advances_once(speech: World, rec: Recorder) -> None:
+    await asyncio.gather(*(probe_handler(speech.ctx("probe", uuid.uuid4())) for _ in range(2)))
+    m = await speech.media()
+    assert m.state == "transcribing" and m.duration_ms is not None
+    assert rec.states().count("transcribing") == 1
+    assert rec.states().count("probing") == 1
+    assert {j["dedupe_key"] for j in rec.enqueued} == {
+        f"transcribe:{speech.media_id}",
+        f"peaks:{speech.media_id}",
+    }
+
+
+# --- Cancellation mid-ffmpeg -------------------------------------------------------------
+
+
+@dataclass
+class StalledInput:
+    """Makes download_to_file create a FIFO that delivers half a wav file, then stalls.
+
+    ffmpeg opens it and blocks reading, so it is reliably still running when the
+    test cancels the handler.
+    """
+
+    head: bytes
+    release: threading.Event = field(default_factory=threading.Event)
+    paths: list[Path] = field(default_factory=list)
+
+    async def download_to_file(self, key: str, path: Path) -> None:
+        os.mkfifo(path)
+        self.paths.append(path)
+        threading.Thread(target=self._feed, args=(path,), daemon=True).start()
+
+    def _feed(self, path: Path) -> None:
+        try:
+            fd = os.open(path, os.O_WRONLY)
+            try:
+                os.write(fd, self.head)
+                self.release.wait(30)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+@pytest.fixture(scope="module")
+def wav() -> bytes:
+    return subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=5", "-f", "wav", "pipe:1"],
+        check=True, capture_output=True, timeout=30,
+    ).stdout  # fmt: skip
+
+
+@dataclass
+class Spawned:
+    procs: list[asyncio.subprocess.Process] = field(default_factory=list)
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@pytest.fixture
+def spawned(monkeypatch: pytest.MonkeyPatch) -> Spawned:
+    out = Spawned()
+    original = asyncio.create_subprocess_exec
+
+    async def recording(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await original(*args, **kwargs)
+        out.procs.append(proc)
+        out.started.set()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording)
+    return out
+
+
+@pytest.mark.parametrize("kind", ["transcribe", "peaks"])
+async def test_cancel_mid_ffmpeg_kills_it_and_leaves_no_state(
+    speech: World,
+    rec: Recorder,
+    monkeypatch: pytest.MonkeyPatch,
+    spawned: Spawned,
+    wav: bytes,
+    kind: JobKind,
+) -> None:
+    await ready_for_transcribe(speech)
+    stalled = StalledInput(head=wav[: len(wav) // 2])
+    monkeypatch.setattr(speech.storage, "download_to_file", stalled.download_to_file)
+    fake = ScriptedFake(MESSY)
+    handler = make_transcribe_handler(lambda s: fake) if kind == "transcribe" else peaks_handler
+    ctx = speech.ctx(kind, await speech.job(kind))
+
+    async def run() -> None:
+        await handler(ctx)
+
+    task = asyncio.create_task(run())
+    try:
+        async with asyncio.timeout(10):
+            await spawned.started.wait()
+        await asyncio.sleep(0.3)  # ffmpeg has read the head and is waiting for more
+        proc = spawned.procs[0]
+        assert proc.returncode is None, "ffmpeg finished before the test could cancel it"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        stalled.release.set()
+    assert proc.returncode is not None and proc.returncode < 0  # killed by a signal
+    assert not stalled.paths[0].parent.exists()  # the temp dir is gone
+    m = await speech.media()
+    assert m.state == "transcribing" and m.peaks_key is None
+    assert await speech.transcript_count() == 0 and fake.calls == 0
+    assert rec.events == []
+    assert not any(k.startswith("peaks/") for k in speech.storage.objects)

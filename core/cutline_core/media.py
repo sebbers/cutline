@@ -6,8 +6,10 @@ comes from the file on disk (or the storage HEAD). The client's mime type is nev
 consulted.
 
 ffprobe and ffmpeg always run with an argument list (never a shell string), a
-timeout, and `-protocol_whitelist file`, so a crafted playlist or concat file can't
-make them open a network URL.
+timeout, `-protocol_whitelist file` and `-format_whitelist` (only the demuxers we
+accept), so a crafted playlist or concat file can't make them open a URL or another
+file. The decodes are also capped at the probed duration plus a little (`-t`), so
+a container whose header lies about its length can't make us decode hours of audio.
 """
 
 from __future__ import annotations
@@ -32,7 +34,16 @@ PROBE_TIMEOUT_S = 30.0
 ALLOWED_FORMATS: frozenset[str] = frozenset({"mov,mp4,m4a,3gp,3g2,mj2", "mp3", "wav"})
 
 # Only plain files may be opened, never URLs.
-INPUT_SAFETY_ARGS: tuple[str, ...] = ("-protocol_whitelist", "file")
+PROTOCOL_ARGS: tuple[str, ...] = ("-protocol_whitelist", "file")
+# Only the demuxers we accept may run (no concat, hls, image2, ...).
+FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,mp3,wav"
+INPUT_SAFETY_ARGS: tuple[str, ...] = (*PROTOCOL_ARGS, "-format_whitelist", FORMAT_WHITELIST)
+
+# Decodes stop this long after the probed duration ...
+DECODE_SLACK_MS = 1000
+# ... and a decode longer than the probed duration by more than this means the
+# container lied about its length (C7), so the media fails.
+DURATION_TOLERANCE_MS = 500
 
 MediaErrorCode = Literal[
     "not_media",
@@ -42,9 +53,11 @@ MediaErrorCode = Literal[
     "too_long",
     "too_large",
     "probe_timeout",
+    "duration_mismatch",
 ]
 
 NOT_MEDIA_MESSAGE = "This file isn't a media file we can read."
+UNSUPPORTED_MESSAGE = "This file type isn't supported. Upload an mp4, mov, m4a, mp3 or wav file."
 
 
 class MediaCheckError(Exception):
@@ -77,6 +90,35 @@ def ffmpeg_input_args(path: Path) -> list[str]:
     The `file:` prefix stops ffmpeg from reading a path containing `:` as a protocol.
     """
     return [*INPUT_SAFETY_ARGS, "-i", f"file:{path}"]
+
+
+def decode_limit_args(duration_ms: int) -> list[str]:
+    """Output `-t` that stops a decode just after the probed duration."""
+    return ["-t", f"{(duration_ms + DECODE_SLACK_MS) / 1000:.3f}"]
+
+
+def check_decoded_length(decoded_ms: int, duration_ms: int) -> None:
+    """Reject a file whose audio runs well past the duration ffprobe reported."""
+    if decoded_ms > duration_ms + DURATION_TOLERANCE_MS:
+        raise MediaCheckError(
+            "duration_mismatch",
+            "This file's audio is longer than its header says, so we can't process it safely.",
+        )
+
+
+def ffprobe_args(path: Path) -> list[str]:
+    return [
+        FFPROBE,
+        "-v",
+        "error",
+        "-hide_banner",
+        *INPUT_SAFETY_ARGS,
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        f"file:{path}",
+    ]
 
 
 def _num(value: Any) -> float | None:
@@ -163,10 +205,7 @@ def check_limits(result: ProbeResult, settings: Settings) -> None:
     """Every C7 check on a probed file. Raises MediaCheckError with a user-safe message."""
     check_size(result.size_bytes, settings)
     if result.format_name not in ALLOWED_FORMATS:
-        raise MediaCheckError(
-            "unsupported_format",
-            "This file type isn't supported. Upload an mp4, mov, m4a, mp3 or wav file.",
-        )
+        raise MediaCheckError("unsupported_format", UNSUPPORTED_MESSAGE)
     if not result.has_audio:
         raise MediaCheckError("no_audio", "This file has no audio track, so there is nothing to transcribe.")
     if result.duration_ms <= 0:
@@ -207,23 +246,13 @@ async def _file_size(path: Path) -> int:
 async def probe_file(path: Path, *, timeout_s: float = PROBE_TIMEOUT_S) -> ProbeResult:
     """Run ffprobe on a local file. Raises MediaCheckError if it isn't readable media."""
     size_bytes = await _file_size(path)
-    args = [
-        FFPROBE,
-        "-v",
-        "error",
-        "-hide_banner",
-        *INPUT_SAFETY_ARGS,
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        f"file:{path}",
-    ]
     try:
-        code, stdout, _ = await run_process(args, timeout_s=timeout_s)
+        code, stdout, stderr = await run_process(ffprobe_args(path), timeout_s=timeout_s)
     except TimeoutError:
         raise MediaCheckError("probe_timeout", "Reading this file took too long.") from None
     if code != 0:
+        if b"not on whitelist" in stderr:
+            raise MediaCheckError("unsupported_format", UNSUPPORTED_MESSAGE)
         raise MediaCheckError("not_media", NOT_MEDIA_MESSAGE)
     try:
         data = json.loads(stdout)

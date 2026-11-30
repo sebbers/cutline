@@ -218,12 +218,12 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
         const count = Math.abs(s.selection.anchor - s.selection.focus) + 1;
         if (count > 1 && inside) announce(`${count} words selected`);
       }
-      if (inside && s.cutMask !== prev.cutMask) {
+      if (inside && s.cuts !== prev.cuts) {
         const delta = countOnes(s.cutMask) - countOnes(prev.cutMask);
         const k = Math.abs(delta);
+        const pauses = pauseCutGaps(s.cuts).size - pauseCutGaps(prev.cuts).size;
         if (delta !== 0) announce(`${k} ${k === 1 ? "word" : "words"} ${delta > 0 ? "cut" : "restored"}`);
-      } else if (inside && s.cuts !== prev.cuts) {
-        announce("Pause changed");
+        else if (pauses !== 0) announce(pauses > 0 ? "Pause cut" : "Pause restored");
       }
     });
   }, [store, clock, announce, setFollowing]);

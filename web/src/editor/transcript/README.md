@@ -1,7 +1,6 @@
 # Track E: the transcript view
 
-**Owns:** everything in `web/src/editor/transcript/`. Replace the placeholder
-`TranscriptView.tsx` (search for `PLACEHOLDER`). Read `../README.md` first.
+**Owns:** everything in `web/src/editor/transcript/`. Read `../README.md` first.
 
 **Delivers (ROADMAP):** a virtualized word list, selection, delete, undo/redo, the filler
 and pause shortcuts, follows playback.
@@ -50,3 +49,97 @@ scrolls; the player bar is sticky at the bottom.
 
 Use `createTestStore()` and `createFakeClock()` from `../testing`; the fixture transcript
 has punctuation-attached fillers, multi-word fillers and long pauses.
+
+## How it is built
+
+| File | What |
+|---|---|
+| `TranscriptView.tsx` | The root: store/clock wiring, mouse and keyboard, follow playback, announcements |
+| `Paragraph.tsx` | One memoized paragraph block (words, pause markers, ⋯ runs) |
+| `layout.ts` | Paragraph blocks, pause markers and filler marks; computed once per transcript |
+| `useVisibleBlocks.ts` | IntersectionObserver windowing of blocks |
+| `MiniToolbar.tsx` | Cut / Restore / Play from here over the selection |
+| `pauseCommands.ts` | Toggling one pause (see "Core change requests") |
+| `lineMove.ts` | ↑/↓ by visual line |
+
+### Paragraphs
+
+A new paragraph starts before a word when the silence before it is at least 1.5 s, when
+the speaker changes, at a sentence end once the paragraph has 60 words, or at 150 words
+whatever the punctuation. Gaps of 0.5 s or more between words get an inline marker with
+their length ("1.2s"); gap lengths come from the timeline module's `gapBounds`. Filler
+words come from core `findFillers` and get a soft underline highlight.
+
+### Rendering and performance
+
+- **Blocks, windowed.** Each paragraph is a block with a wrapper that is always in the DOM.
+  An IntersectionObserver (1500 px margin) decides which blocks mount their words; the
+  rest are empty wrappers that keep the height they had when they left (or an estimate
+  from their character count), so the scrollbar doesn't jump. The blocks holding the
+  selection focus and the playhead are always mounted. Without IntersectionObserver
+  (jsdom) the first 8 blocks mount. A 9,000-word transcript is ~150 blocks.
+- **One edit, one block.** `Paragraph` is `memo` with a comparator that looks only at its
+  own slice of the cut mask, the pause cuts, the selection (clipped to the block) and the
+  expanded ⋯ runs. Events are delegated to the root, so blocks take no handler props.
+- **Playhead.** `useClockFrame` toggles a `data-playing` attribute on the word's element
+  (found by id). No React state changes per frame; the only render is when the playhead
+  enters a block that isn't mounted (once per block).
+
+### Selection: own pointer handling, not native text selection
+
+The transcript sets `user-select: none` and handles the mouse itself: mousedown on a word
+selects it (Shift extends), moving with the button down extends to the word under the
+pointer, a click without a drag seeks to the word (`clock.seekSource(word.start_ms)`),
+and a double-click selects the sentence. This was chosen over mapping the native
+`Selection` because native ranges break across unmounted blocks, inline markers and
+hidden cut words, and snapping them to whole words fights the browser. The cost: no
+native copy of transcript text.
+
+### Keyboard
+
+The core's bindings (←/→ by word, Backspace/Delete cut, Shift+Backspace restore, Space,
+J/K/L, Escape, undo/redo) work as they are. The view adds:
+
+| Keys | Action |
+|---|---|
+| ↑ ↓ (Shift extends) | the word on the line above/below, by layout; falls back to the core's sentence move when there is no layout or the target line isn't mounted |
+| Alt+↑ Alt+↓ (Shift extends) | previous / next sentence (always) |
+| Enter | play from the selection |
+| P | cut or restore the pause after the selected word |
+
+### Follow playback
+
+While playing, the current word is kept between 80 px from the top and 180 px from the
+bottom of the viewport (the player bar is sticky there); when it leaves, it scrolls to
+the centre. A scroll the view didn't make, or a selection change that isn't a plain click
+(drag, Shift-click, keyboard), turns following off and shows **Follow playback**, which
+turns it back on. Starting playback again also resumes following. Scrolling while paused
+changes nothing.
+
+### Hide cut words
+
+The **Hide cut words** toggle collapses each run of cut words to a ⋯ marker; clicking it
+shows that run. A run the selection touches is always shown, so keyboard moves never land
+on a hidden word.
+
+### Accessibility
+
+- The words are a `listbox` named "Transcript" (`aria-multiselectable`), focusable with
+  Tab, using `aria-activedescendant` for the selection focus; each word is an `option`
+  with `aria-selected`, `aria-posinset`/`aria-setsize` (the list is windowed) and
+  visually hidden notes: "(cut)", "(filler)", "(after a 1.5 s pause, cut)".
+- Pause and ⋯ markers are `aria-hidden` mouse affordances; P and the selection give the
+  keyboard the same actions. A visually hidden description lists the keys.
+- A polite `status` region announces range selections ("3 words selected") and edits
+  made from the transcript ("2 words cut", "Pause restored"), debounced so arrow-key
+  repeats don't flood it.
+- The listbox and the focus word have visible focus rings.
+
+## Core change requests
+
+1. **`cutPause(gap)` and `restorePause(gap)`** on the store: cut or restore the pause in
+   one gap, as one undo step (cut it like `cutPauses` would at the default threshold).
+   Until then `pauseCommands.ts` restores a cut pause with `restoreWords` over its two
+   neighbours (exact when neither is cut), and a kept pause marker can't be cut (its
+   tooltip points at "Remove pauses"). The view picks the commands up automatically once
+   the store has them.

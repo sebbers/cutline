@@ -174,6 +174,14 @@ describe("pause markers", () => {
     await user.keyboard("p");
     expect(pause(14)?.hasAttribute("data-cut")).toBe(false);
     expect(store.getState().cuts.some((c) => c.kind === "pause" && c.gap === 14)).toBe(false);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe("Pause restored");
+    });
+    // No pause after word 12: P passes the key on and changes nothing.
+    await user.click(w(12));
+    const cuts = store.getState().cuts;
+    await user.keyboard("p");
+    expect(store.getState().cuts).toBe(cuts);
   });
 });
 

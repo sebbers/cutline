@@ -15,7 +15,6 @@ import type { Media, Project } from "../api/types";
 import { focusOnMount } from "../app/focus";
 import { Spinner } from "../app/FullPage";
 import { useServices } from "../app/services";
-import { isFresh } from "../projects/live/mediaFeed";
 import { createAutosave, type Autosave } from "./core/autosave";
 import type { PlaybackClock } from "./core/clock";
 import { registerEditorShortcuts } from "./core/editorShortcuts";
@@ -183,12 +182,12 @@ function EditorSession({ project, doc, liveMedia }: { project: Project; doc: Edi
     };
   }, [store, registry, slot, api, project.id, createClock, debounceMs]);
 
-  // A newer snapshot from the live feed (e.g. peaks arriving) goes into the store.
+  // A strictly newer snapshot from the live feed goes into the store. (Equal timestamps
+  // would be an older copy: refreshing the URLs doesn't change updated_at.)
   useEffect(() => {
     const current = store.getState().media;
-    if (liveMedia.id === current.id && liveMedia !== current && isFresh(liveMedia, current)) {
-      store.setMedia({ ...current, ...liveMedia });
-    }
+    if (liveMedia.id !== current.id || liveMedia === current) return;
+    if (Date.parse(liveMedia.updated_at) > Date.parse(current.updated_at)) store.setMedia(liveMedia);
   }, [store, liveMedia]);
 
   if (runtime === null) {

@@ -166,9 +166,9 @@ describe("decide: committing the switch", () => {
     expect(tick(due, prerolling(6000 - C.commitMs - 1))[0]).toMatchObject({ inInMs: C.commitMs, errorMs: 1 });
   });
 
-  it("crossfades a slightly early standby on the boundary (it skips a few ms)", () => {
+  it("crossfades a slightly early standby halfway, splitting the error between the two sides", () => {
     expect(tick(due, prerolling(6000 - C.commitMs + 8))).toEqual([
-      { type: "crossfade", range: 1, outInMs: C.commitMs, inInMs: C.commitMs, errorMs: -8 },
+      { type: "crossfade", range: 1, outInMs: C.commitMs - 4, inInMs: C.commitMs - 4, errorMs: -4 },
     ]);
   });
 

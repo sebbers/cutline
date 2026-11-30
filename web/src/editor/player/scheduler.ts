@@ -108,7 +108,8 @@ export type Action =
    * Commit the switch to range `range`: restore the standby's nominal rate; fade the active
    * deck out centred `outInMs` wall ms from now and the standby in centred `inInMs` from now.
    * `errorMs` is the standby's predicted lateness in content ms (positive: a gap of that
-   * length; negative: that much of the new range is skipped).
+   * length; negative: that much of the new range is skipped, and as much of the old range's
+   * tail is dropped).
    */
   | {
       readonly type: "crossfade";
@@ -179,8 +180,17 @@ export function decide(input: TickInput): Action[] {
       if (due) {
         if (late > config.maxLateMs) return [jump("too-late")];
         if (late < -config.maxEarlyMs) return [jump("too-early")];
-        const inInMs = late > config.toleranceMs ? remaining + late : remaining;
-        return [{ type: "crossfade", range, outInMs: remaining, inInMs, errorMs: late * rate }];
+        if (late > config.toleranceMs) {
+          // Late: fade in when it arrives. A short gap (both sides are mid-gap silence by
+          // construction) is better than letting the old deck play cut audio.
+          return [{ type: "crossfade", range, outInMs: remaining, inInMs: remaining + late, errorMs: late * rate }];
+        }
+        if (late < -config.toleranceMs) {
+          // Early: centre the crossfade halfway, so each side loses half the error.
+          const at = Math.max(0, remaining + late / 2);
+          return [{ type: "crossfade", range, outInMs: at, inInMs: at, errorMs: (late / 2) * rate }];
+        }
+        return [{ type: "crossfade", range, outInMs: remaining, inInMs: remaining, errorMs: late * rate }];
       }
       if (remaining - config.commitMs <= config.settleMs) return [];
       // The standby plays at `nudged` until the commit, then at `rate`. Pick `nudged` so it

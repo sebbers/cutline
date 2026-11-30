@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
 from cutline_api.errors import install_error_handlers
+from cutline_api.events_hub import EventsHub
 from cutline_api.routes import auth, edits, events, exports, health, media, projects, share
 from cutline_core.db import create_pool
 from cutline_core.settings import Settings, get_settings
@@ -23,9 +24,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pool = await create_pool(s)
+        app.state.events_hub = EventsHub(s.database_url)
+        await app.state.events_hub.start()
         try:
             yield
         finally:
+            await app.state.events_hub.stop()
             await app.state.pool.close()
 
     app = FastAPI(

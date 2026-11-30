@@ -1,10 +1,14 @@
 /**
  * Live processing status for one media item.
  *
- * Listens to `/v1/events` (SSE). If the stream errors, or nothing arrives for `staleMs`,
- * it closes the stream and polls GET /v1/media/{id} (and the last known job) instead, while
- * retrying the stream every `reconnectMs`. Once a stream opens again, polling stops after
- * one catch-up poll. Everything stops when the media is ready or failed.
+ * Listens to `/v1/events` (SSE). The server sends a named `ping` event every 15 s, which only
+ * proves the stream is alive. If the stream errors, or nothing (not even a ping) arrives for
+ * `staleMs`, it closes the stream and polls GET /v1/media/{id} (and the followed job) instead,
+ * while retrying the stream every `reconnectMs`. Every time a stream opens, including the
+ * first, it runs one catch-up poll and polling stops. Everything stops at ready or failed.
+ *
+ * Snapshots can arrive out of order (a slow poll racing an event), so a media or job whose
+ * `updated_at` is older than the one already held is ignored.
  *
  * Framework-free, so tests drive it with a fake EventSource and fake timers; React reads it
  * through `useSyncExternalStore` (see useMediaFeed).
@@ -13,6 +17,18 @@ import { UnauthorizedError, describeError } from "../../api/errors";
 import type { Job, Media, ServerEvent } from "../../api/types";
 
 export const EVENTS_PATH = "/v1/events";
+/** The server's keep-alive event. Not part of ServerEvent; it carries no data we use. */
+export const PING_EVENT = "ping";
+/** The jobs that drive a media item's processing state. */
+const FOLLOWED_KINDS: ReadonlySet<Job["kind"]> = new Set(["probe", "transcribe"]);
+
+/** False when `next` is older than `current` (by updated_at). Unparseable times are accepted. */
+export function isFresh(next: { updated_at: string }, current: { updated_at: string } | null): boolean {
+  if (current === null) return true;
+  const a = Date.parse(next.updated_at);
+  const b = Date.parse(current.updated_at);
+  return Number.isNaN(a) || Number.isNaN(b) || a >= b;
+}
 
 /** The parts of EventSource the feed uses, so tests can pass a fake. */
 export interface EventSourceLike {
@@ -153,6 +169,9 @@ export class MediaFeed {
       this.onStreamMessage(event);
     });
     for (const type of ["media", "job", "export", "message"]) source.addEventListener(type, onMessage);
+    source.addEventListener(PING_EVENT, mine(() => {
+      this.onStreamAlive();
+    }));
     this.armStaleTimer();
   }
 
@@ -174,17 +193,13 @@ export class MediaFeed {
   }
 
   private onStreamOpen(): void {
-    this.armStaleTimer();
-    const wasPolling = this.pollTimer !== undefined;
-    clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = undefined;
-    this.stopPolling();
-    this.update({ mode: "live" });
-    // Catch up on anything that changed while the stream was down.
-    if (wasPolling) void this.poll();
+    this.onStreamAlive();
+    // Catch up on anything that changed before this stream existed (the first open too).
+    void this.poll();
   }
 
-  private onStreamMessage(event: Event): void {
+  /** Any sign of life on the stream: open, ping or an event. */
+  private onStreamAlive(): void {
     this.armStaleTimer();
     if (this.snapshot.mode !== "live") {
       this.stopPolling();
@@ -192,6 +207,10 @@ export class MediaFeed {
       this.reconnectTimer = undefined;
       this.update({ mode: "live" });
     }
+  }
+
+  private onStreamMessage(event: Event): void {
+    this.onStreamAlive();
     const parsed = parseEvent((event as MessageEvent<unknown>).data);
     if (parsed !== null) this.apply(parsed);
   }
@@ -208,18 +227,22 @@ export class MediaFeed {
   }
 
   private apply(event: ServerEvent): void {
-    if (event.type === "media") {
-      if (event.media.id === this.options.mediaId) this.update({ media: event.media });
-      return;
-    }
-    if (event.type === "job") {
-      const { job } = event;
-      const projectId = this.snapshot.media?.project_id;
-      const ours = job.id === this.jobId || (projectId !== undefined && job.project_id === projectId);
-      if (!ours) return;
-      this.jobId = job.id;
-      this.update({ job });
-    }
+    if (event.type === "media") this.applyMedia(event.media);
+    else if (event.type === "job") this.applyJob(event.job);
+  }
+
+  private applyMedia(media: Media): void {
+    if (media.id !== this.options.mediaId || !isFresh(media, this.snapshot.media)) return;
+    this.update({ media, error: null });
+  }
+
+  private applyJob(job: Job): void {
+    if (!FOLLOWED_KINDS.has(job.kind)) return;
+    const projectId = this.snapshot.media?.project_id;
+    const ours = job.id === this.jobId || (projectId !== undefined && job.project_id === projectId);
+    if (!ours || !isFresh(job, this.snapshot.job)) return;
+    this.jobId = job.id;
+    this.update({ job });
   }
 
   // --- Polling ---------------------------------------------------------------------------
@@ -243,19 +266,34 @@ export class MediaFeed {
     if (!this.started || this.pollController !== null) return;
     const controller = new AbortController();
     this.pollController = controller;
-    try {
-      const media = await this.options.fetchMedia(this.options.mediaId, controller.signal);
-      const jobId = this.jobId;
-      const job = jobId === null ? this.snapshot.job : await this.options.fetchJob(jobId, controller.signal);
-      if (controller.signal.aborted) return;
-      this.update({ media, job, error: null });
-    } catch (error) {
-      if (controller.signal.aborted) return;
+    // Media first and on its own: a failed job fetch must not drop a media update.
+    const fail = (error: unknown): boolean => {
+      if (controller.signal.aborted) return true;
       if (error instanceof UnauthorizedError) {
         this.stop();
-        return;
+        return true;
       }
       this.update({ error: describeError(error) });
+      return false;
+    };
+    try {
+      try {
+        const media = await this.options.fetchMedia(this.options.mediaId, controller.signal);
+        if (controller.signal.aborted) return;
+        this.applyMedia(media);
+        if (this.snapshot.error !== null) this.update({ error: null });
+      } catch (error) {
+        if (fail(error)) return;
+      }
+      const jobId = this.jobId;
+      if (jobId === null || !this.started) return;
+      try {
+        const job = await this.options.fetchJob(jobId, controller.signal);
+        if (controller.signal.aborted) return;
+        this.applyJob(job);
+      } catch (error) {
+        fail(error);
+      }
     } finally {
       if (this.pollController === controller) this.pollController = null;
     }

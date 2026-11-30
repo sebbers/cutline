@@ -23,8 +23,12 @@ export function formatDuration(ms: number): string {
 
 function stepStatuses(media: Media, job: Job | null): StepStatus[] {
   if (media.state === "failed") {
-    const failedAt = job?.kind === "transcribe" ? 2 : 1;
-    return STEPS.map((_, i) => (i < failedAt ? "done" : i === failedAt ? "failed" : "pending"));
+    // Blame a step only when we know which job failed (after a reload we may not);
+    // the reason itself always comes from media.error.
+    const failedAt = job?.kind === "transcribe" ? 2 : job?.kind === "probe" ? 1 : null;
+    return STEPS.map((_, i) =>
+      i === 0 ? "done" : failedAt === null ? "pending" : i < failedAt ? "done" : i === failedAt ? "failed" : "pending",
+    );
   }
   const index = STEPS.findIndex((s) => s.state === media.state);
   return STEPS.map((step, i) => {
@@ -116,10 +120,11 @@ export function ProcessingStatus({ initialMedia, jobId }: { initialMedia: Media;
         </ol>
 
         <p className="visually-hidden" role="status" aria-live="polite">
+          {/* A failure is announced once, by the alert below. */}
           {media.state === "ready"
             ? "Ready to edit"
             : media.state === "failed"
-              ? "Processing failed"
+              ? ""
               : (STEPS.find((s) => s.state === media.state)?.label ?? "")}
         </p>
 

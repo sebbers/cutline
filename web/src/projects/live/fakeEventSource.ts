@@ -34,6 +34,11 @@ export class FakeEventSource implements EventSourceLike {
     this.dispatch("error", new Event("error"));
   }
 
+  /** The server's keep-alive: a named `ping` event. */
+  ping(): void {
+    this.dispatch("ping", new MessageEvent("ping", { data: "" }));
+  }
+
   /** Send one server event the way the api does: `event: <type>`, `data: <json>`. */
   send(event: ServerEvent): void {
     this.dispatch(event.type, new MessageEvent(event.type, { data: JSON.stringify(event) }));

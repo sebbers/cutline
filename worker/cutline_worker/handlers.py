@@ -7,9 +7,10 @@ A kind with no handler fails permanently.
 probe or transcribe job goes to "dead", by fail() or by claim()'s sweep of a lease
 that expired on the final attempt, it marks the media failed in the same transaction
 and publishes a MediaEvent. A dead peaks job never fails the media: the transcript
-is still usable without a waveform. `media_upkeep` is the periodic backstop: it fails
-media the hook missed (a hook error, or media whose job is missing) and reverts upload
-completion claims whose api request died (completing -> uploading).
+is still usable without a waveform. A dead export job fails its export (Track H).
+`media_upkeep` is the periodic backstop: it fails media the hook missed (a hook error,
+or media whose job is missing), reverts upload completion claims whose api request died
+(completing -> uploading), and fails exports whose job is dead or missing.
 """
 
 from __future__ import annotations
@@ -21,9 +22,11 @@ import asyncpg
 
 from cutline_core.db import Conn
 from cutline_core.models.jobs import Job, JobKind
-from cutline_core.queries import media_worker
+from cutline_core.queries import exports_worker, media_worker
 from cutline_core.queue import Handler, OnDead
 from cutline_core.settings import Settings
+from cutline_worker.export import FAILED_MESSAGE as EXPORT_FAILED_MESSAGE
+from cutline_worker.export import export_handler, on_export_dead, publish_export
 from cutline_worker.peaks import peaks_handler
 from cutline_worker.probe import PROBE_FAILED_MESSAGE, on_probe_dead, probe_handler, publish_failed
 from cutline_worker.transcribe import FAILED_MESSAGE, on_transcribe_dead, transcribe_handler
@@ -34,11 +37,13 @@ HANDLERS: dict[JobKind, Handler] = {
     "probe": probe_handler,
     "peaks": peaks_handler,
     "transcribe": transcribe_handler,
+    "export": export_handler,
 }
 
 DEAD_HOOKS: dict[JobKind, OnDead] = {
     "probe": on_probe_dead,
     "transcribe": on_transcribe_dead,
+    "export": on_export_dead,
 }
 
 
@@ -89,11 +94,26 @@ async def revert_stale_completions(pool: asyncpg.Pool, *, ttl_s: int) -> int:
             return total
 
 
+async def fail_stuck_exports(pool: asyncpg.Pool) -> int:
+    """Fail exports stuck in queued/rendering whose job is dead or missing (Track H)."""
+    total = 0
+    while True:
+        async with pool.acquire() as conn, conn.transaction():
+            failed = await exports_worker.fail_stuck(conn, EXPORT_FAILED_MESSAGE, limit=_STUCK_BATCH)
+            for export in failed:
+                await publish_export(conn, export)
+        total += len(failed)
+        for export in failed:
+            log.warning("backstop: export %s was stuck with no live job; marked failed", export.id)
+        if len(failed) < _STUCK_BATCH:
+            return total
+
+
 def media_upkeep(settings: Settings) -> Callable[[asyncpg.Pool], Awaitable[int]]:
-    """The worker's periodic backstop: revert stale completion claims, fail stuck media."""
+    """The worker's periodic backstop: revert stale completion claims, fail stuck media and exports."""
 
     async def upkeep(pool: asyncpg.Pool) -> int:
         reverted = await revert_stale_completions(pool, ttl_s=settings.upload_complete_claim_ttl_s)
-        return reverted + await fail_stuck_media(pool)
+        return reverted + await fail_stuck_media(pool) + await fail_stuck_exports(pool)
 
     return upkeep

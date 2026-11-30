@@ -35,7 +35,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from cutline_core import queue
@@ -75,6 +75,7 @@ NOT_READY_MESSAGE = "The media for this export isn't ready."
 NO_VIDEO_MESSAGE = "This media has no video, so it can only be exported as audio (m4a)."
 EMPTY_MESSAGE = "This edit removes everything, so there is nothing to export."
 MISMATCH_MESSAGE = "The rendered file didn't match the edit, so it wasn't published. Please try again."
+AUDIO_OFFSET_MESSAGE = "This file's audio starts too long after its video, so we can't export it."
 NO_BURN_IN_MESSAGE = "Burned-in captions aren't available on this server. Choose a caption file instead."
 
 # --- Render settings ---------------------------------------------------------------
@@ -83,7 +84,10 @@ FADE_MS = 5  # a fade in and out inside each kept range at a cut, so joins don't
 MAX_LANDSCAPE = (1920, 1080)  # 16:9 output (a source smaller than this is not upscaled)
 MAX_PORTRAIT = (1080, 1920)  # 9:16 output
 DEFAULT_FPS = Fraction(30)
+MIN_FPS = Fraction(24)
 MAX_FPS = Fraction(60)
+HDR_TRANSFERS = frozenset({"arib-std-b67", "smpte2084"})  # HLG, PQ
+MAX_AUDIO_OFFSET_MS = 10_000  # audio starting later than this after the container is refused
 VIDEO_PRESET = "veryfast"
 VIDEO_CRF = "20"
 AUDIO_BITRATE = 160_000
@@ -177,15 +181,25 @@ async def filter_script_args(path: Path) -> list[str]:
 
 @dataclass(frozen=True, slots=True)
 class SourceInfo:
-    """What the render needs to know about the downloaded source, from ffprobe."""
+    """What the render needs to know about the downloaded source, from ffprobe.
+
+    Times are on the container clock (0 = the file's start), which is the clock of the
+    transcript, the timeline and ffmpeg's filter graph alike.
+    """
 
     duration_ms: int
     has_video: bool
     width: int | None  # display size: rotation and pixel aspect applied
     height: int | None
-    fps: Fraction | None
+    # Non-square pixels: scale the (rotated) picture to this size first, then crop.
+    display_scale: tuple[int, int] | None
+    fps: Fraction | None  # the output frame rate (see `output_fps`)
     sample_rate: int | None
     channels: int | None
+    audio_offset_s: float = 0.0  # where the audio starts after the container's start
+    hdr_transfer: str | None = None  # "arib-std-b67" (HLG) or "smpte2084" (PQ)
+    color_primaries: str | None = None
+    color_space: str | None = None
 
 
 def _fraction(raw: object) -> Fraction | None:
@@ -211,6 +225,29 @@ def _rotation(stream: Mapping[str, Any]) -> int:
         return 0
 
 
+def _seconds(raw: object) -> float | None:
+    try:
+        return float(str(raw)) if raw is not None else None
+    except ValueError:
+        return None
+
+
+def output_fps(r_frame_rate: object, avg_frame_rate: object) -> Fraction:
+    """The constant output rate, which also sets C4's one-frame video tolerance.
+
+    `r_frame_rate` (the stream's base rate) is preferred: a variable-rate source's
+    average can be far lower than its real rate (a pause in a phone recording). The
+    result is kept within 24..60 fps, so a slideshow-like source can't make frames (and
+    the tolerance) long, and a bogus 90000 fps can't explode the frame count.
+    """
+    for raw in (r_frame_rate, avg_frame_rate):
+        rate = _fraction(raw)
+        if rate is not None and MIN_FPS <= rate <= MAX_FPS:
+            return rate
+    rate = _fraction(r_frame_rate) or _fraction(avg_frame_rate) or DEFAULT_FPS
+    return min(max(rate, MIN_FPS), MAX_FPS)
+
+
 def parse_source(data: Mapping[str, Any]) -> SourceInfo:
     """ffprobe JSON (-show_format -show_streams) -> SourceInfo. Cover art isn't video."""
     streams = [s for s in data.get("streams") or () if isinstance(s, Mapping)]
@@ -226,32 +263,45 @@ def parse_source(data: Mapping[str, Any]) -> SourceInfo:
     )
     fmt = data.get("format") if isinstance(data.get("format"), Mapping) else {}
     assert isinstance(fmt, Mapping)
-    try:
-        duration_ms = round(float(fmt.get("duration") or 0) * 1000)
-    except ValueError:
-        duration_ms = 0
+    duration_ms = round((_seconds(fmt.get("duration")) or 0.0) * 1000)
+    container_start = _seconds(fmt.get("start_time")) or 0.0
+    audio_start = _seconds(audio.get("start_time")) if audio is not None else None
+    audio_offset_s = max(0.0, audio_start - container_start) if audio_start is not None else 0.0
+
     width = height = None
+    display_scale = None
     fps = None
+    hdr = primaries = space = None
     if video is not None:
         w, h = int(video.get("width") or 0), int(video.get("height") or 0)
         sar = _fraction(video.get("sample_aspect_ratio")) or Fraction(1)
         if w > 0 and h > 0:
-            w = max(1, round(w * sar))
+            # ffmpeg rotates (transposes) before our filters, which also inverts the SAR.
             if _rotation(video) in (90, 270):
-                w, h = h, w
+                w, h, sar = h, w, 1 / sar
+            if sar != 1:
+                w = max(2, int(w * sar) // 2 * 2)
+                display_scale = (w, h)
             width, height = w, h
-        fps = _fraction(video.get("avg_frame_rate")) or _fraction(video.get("r_frame_rate"))
-        if fps is None or fps > MAX_FPS * 2:
-            fps = DEFAULT_FPS
-        fps = min(fps, MAX_FPS)
+        fps = output_fps(video.get("r_frame_rate"), video.get("avg_frame_rate"))
+        transfer = str(video.get("color_transfer") or "")
+        if transfer in HDR_TRANSFERS:
+            hdr = transfer
+        primaries = str(video.get("color_primaries") or "") or None
+        space = str(video.get("color_space") or "") or None
     return SourceInfo(
         duration_ms=duration_ms,
         has_video=video is not None and width is not None,
         width=width,
         height=height,
+        display_scale=display_scale,
         fps=fps,
         sample_rate=int(audio["sample_rate"]) if audio is not None and audio.get("sample_rate") else None,
         channels=int(audio["channels"]) if audio is not None and audio.get("channels") else None,
+        audio_offset_s=audio_offset_s,
+        hdr_transfer=hdr,
+        color_primaries=primaries,
+        color_space=space,
     )
 
 
@@ -341,9 +391,17 @@ class RenderPlan:
     channels: int | None
     burn_in: Path | None  # an .ass file, or a directory of drawtext cue files
     burn_with_drawtext: bool = False
+    audio_offset_samples: int = 0  # silence to put before the audio (container clock)
+    display_scale: tuple[int, int] | None = None  # non-square pixels: scale to this first
+    hdr_transfer: str | None = None
+    # "tonemap": convert HDR to SDR BT.709 (zscale); "tag": keep it HDR, tagged as such.
+    hdr_mode: Literal["tonemap", "tag"] | None = None
+    color_primaries: str | None = None
+    color_space: str | None = None
 
     @property
     def frame_ms(self) -> float:
+        """One frame of the output rate (24..60 fps): C4's video tolerance."""
         return float(1000 / self.fps) if self.fps else 0.0
 
 
@@ -456,26 +514,67 @@ def video_chain(plan: RenderPlan, out_label: str) -> str:
     """
     assert plan.frame is not None and plan.fps is not None
     f = plan.frame
+    rate = f"{plan.fps.numerator}/{plan.fps.denominator}"
     chain = [
         f"select='{keep_expr(plan.kept)}'",
         f"setpts='PTS-({shift_expr(plan.kept)})/TB'",
-        f"fps=fps={plan.fps.numerator}/{plan.fps.denominator}",
-        "tpad=stop_mode=clone:stop=2",
-        f"crop={f.crop_w}:{f.crop_h}:(iw-{f.crop_w})/2:(ih-{f.crop_h})/2",
+        # start_time=0: the video starts at 0 even if the first kept frame is later (a
+        # range starting between frames, or a gap in a variable-rate source).
+        f"fps=fps={rate}:start_time=0",
+        # Repeat the last frame for ever (a video shorter than the audio); -t ends it.
+        "tpad=stop_mode=clone:stop=-1",
     ]
+    if plan.display_scale is not None:
+        chain += [f"scale={plan.display_scale[0]}:{plan.display_scale[1]}", "setsar=1"]
+    chain.append(f"crop={f.crop_w}:{f.crop_h}:(iw-{f.crop_w})/2:(ih-{f.crop_h})/2")
     if (f.crop_w, f.crop_h) != (f.out_w, f.out_h):
         chain.append(f"scale={f.out_w}:{f.out_h}:flags=lanczos")
-    chain += ["setsar=1", "format=yuv420p"]
+    chain.append("setsar=1")
+    if plan.hdr_mode == "tonemap":
+        chain += tonemap_filters(plan)
+    chain.append("format=yuv420p")
     if plan.burn_in is not None:
         chain += burn_in_filters(plan)
     return "[0:V:0]" + ",".join(chain) + f"[{out_label}]"
 
 
+# ffprobe colour names -> zscale's.
+_ZSCALE_PRIMARIES = {"bt2020": "2020", "bt709": "709"}
+_ZSCALE_MATRIX = {"bt2020nc": "2020_ncl", "bt2020c": "2020_cl", "bt709": "709"}
+
+
+def tonemap_filters(plan: RenderPlan) -> list[str]:
+    """HLG or PQ -> SDR BT.709: linearise (zscale), tone-map (hable), back to BT.709."""
+    assert plan.hdr_transfer is not None
+    pin = _ZSCALE_PRIMARIES.get(plan.color_primaries or "", "2020")
+    min_ = _ZSCALE_MATRIX.get(plan.color_space or "", "2020_ncl")
+    return [
+        f"zscale=tin={plan.hdr_transfer}:pin={pin}:min={min_}:t=linear:npl=100",
+        "format=gbrpf32le",
+        "zscale=p=709",
+        "tonemap=tonemap=hable:desat=0",
+        "zscale=t=709:m=709:r=tv",
+    ]
+
+
+def audio_lead(plan: RenderPlan) -> str:
+    """Put the source audio on the container clock, as the transcript and timeline are.
+
+    Sample counting (`N/SR`) makes decoded sample 0 time 0, `adelay` adds the silence
+    before an audio stream that starts after the container does, and `apad` covers a
+    timeline that runs past the end of the audio. So kept range [s, e) is always
+    exactly e - s of audio.
+    """
+    chain = ["asetpts=N/SR/TB"]
+    if plan.audio_offset_samples > 0:
+        chain += [f"adelay=delays={plan.audio_offset_samples}S:all=1", "asetpts=N/SR/TB"]
+    chain.append(f"apad=whole_dur={_secs(plan.source_duration_ms)}")
+    return ",".join(chain)
+
+
 def build_filtergraph(plan: RenderPlan) -> str:
-    parts = audio_chain(plan.kept, plan.source_duration_ms, "a")
+    parts = audio_chain(plan.kept, plan.source_duration_ms, "a", lead=audio_lead(plan))
     if plan.fmt == "mp4":
-        # Video frames are scaled to the display size before cropping when the source
-        # has non-square pixels; ffmpeg has already applied any rotation.
         parts.append(video_chain(plan, "v"))
     return ";\n".join(parts) + "\n"
 
@@ -489,7 +588,7 @@ def _filter_path(path: Path) -> str:
     """A path safe to put in a filter graph unquoted (temp dirs always are)."""
     text = str(path)
     if not _SAFE_PATH.fullmatch(text):
-        raise RenderError(f"unsafe path for a filter graph: {text!r}")
+        raise RenderError(f"unsafe path for a filter graph: {text!r}", permanent=True)
     return text
 
 
@@ -585,6 +684,13 @@ def burn_in_filters(plan: RenderPlan) -> list[str]:
 
 ProgressFn = Callable[[float], Awaitable[None]]
 
+# ffmpeg's messages for a filter graph that can't be built for this input.
+_DETERMINISTIC = re.compile(
+    r"Error (initializing|reinitializing|configuring) filter|Failed to configure (input|output) pad"
+    r"|Invalid too big or non positive size|Error applying option|Error parsing (a )?filter"
+    r"|No such filter|Error while parsing expression|Invalid (crop|scale) "
+)
+
 
 def render_timeout_s(source_duration_ms: int) -> float:
     return TIMEOUT_BASE_S + TIMEOUT_PER_SOURCE_S * source_duration_ms / 1000
@@ -601,6 +707,15 @@ def output_size_limit(plan: RenderPlan) -> int:
 
 def _maxrate(frame: Frame) -> int:
     return MAXRATE_HD if frame.out_w * frame.out_h <= 1920 * 1080 else MAXRATE_LARGE
+
+
+def color_tag_args(plan: RenderPlan) -> list[str]:
+    """Tag the colours: BT.709 after tone mapping; HLG/PQ when HDR is kept (no zscale)."""
+    if plan.hdr_mode == "tonemap":
+        return ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+    if plan.hdr_mode == "tag" and plan.hdr_transfer is not None:
+        return ["-color_primaries", "bt2020", "-color_trc", plan.hdr_transfer, "-colorspace", "bt2020nc"]
+    return []
 
 
 async def render_args(src: Path, out: Path, graph_file: Path, plan: RenderPlan) -> list[str]:
@@ -635,6 +750,7 @@ async def render_args(src: Path, out: Path, graph_file: Path, plan: RenderPlan) 
             str(2 * rate),
             "-profile:v",
             "high",
+            *color_tag_args(plan),
         ]
     args += ["-map", "[a]", "-c:a", "aac", "-b:a", str(AUDIO_BITRATE)]
     if plan.channels is not None and plan.channels > 2:
@@ -705,7 +821,11 @@ async def run_ffmpeg(
         await proc.wait()
         raise
     if code != 0:
-        raise RenderError(f"ffmpeg exited {code}: {tail.decode(errors='replace')[-1000:]}")
+        text = tail.decode(errors="replace")
+        # A filter graph ffmpeg refuses (a bad size, crop or option for this input) fails
+        # the same way every time: retrying can't help.
+        permanent = _DETERMINISTIC.search(text) is not None
+        raise RenderError(f"ffmpeg exited {code}: {text[-1000:]}", permanent=permanent)
 
 
 # --- Verification (C4) ---------------------------------------------------------------
@@ -775,11 +895,15 @@ async def verify_output(path: Path, plan: RenderPlan) -> OutputFacts:
             raise mismatch(f"video is {video_ms:.1f} ms, the edit is {plan.total_ms} ms")
     elif video:
         raise mismatch("an m4a export has a video stream")
+    # The file's own duration (the longest track) obeys the same bound as its tracks.
     fmt = data.get("format")
-    try:
-        duration_ms = round(float(fmt["duration"]) * 1000) if isinstance(fmt, Mapping) else audio_ms
-    except (KeyError, ValueError):
-        duration_ms = audio_ms
+    container = _seconds(fmt.get("duration")) if isinstance(fmt, Mapping) else None
+    if container is None:
+        raise mismatch("the file has no duration")
+    duration_ms = round(container * 1000)
+    allowed = plan.frame_ms + 1 if plan.fmt == "mp4" else AUDIO_TOLERANCE_MS
+    if abs(container * 1000 - plan.total_ms) > allowed:
+        raise mismatch(f"the file is {container * 1000:.1f} ms, the edit is {plan.total_ms} ms")
     return OutputFacts(duration_ms, audio_ms, video_ms, width, height, size)
 
 
@@ -944,8 +1068,8 @@ async def _render_and_upload(
         srt = to_srt(prepared.cues).encode()
         sidecar = (export_captions_key(p, e, "srt"), srt, CAPTIONS_CONTENT_TYPE["srt"])
 
-    with tempfile.TemporaryDirectory(prefix="cutline-export-") as tmp:
-        work = Path(tmp)
+    work = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="cutline-export-", dir=_work_root()))
+    try:
         src, out, graph_file = work / "source", work / f"media.{export.format}", work / "graph.txt"
         # Bound the temp disk: room for the source now, then for the output (whose size
         # `-fs` caps) once the picture size is known. faststart rewrites the file in place.
@@ -967,12 +1091,17 @@ async def _render_and_upload(
             on_progress=_progress_reporter(ctx),
         )
         facts = await verify_output(out, plan)
+        if not await _still_ours(ctx, e):
+            return None
         media_key = export_media_key(p, e, export.format)
         await ctx.storage.upload_file(out, media_key, content_type=EXPORT_MEDIA_CONTENT_TYPE[export.format])
-    vtt_key = export_vtt_key(p, e)
-    await ctx.storage.put_bytes(vtt_key, vtt, content_type=CAPTIONS_CONTENT_TYPE["vtt"])
-    if sidecar is not None:
-        await ctx.storage.put_bytes(sidecar[0], sidecar[1], content_type=sidecar[2])
+        vtt_key = export_vtt_key(p, e)
+        await ctx.storage.put_bytes(vtt_key, vtt, content_type=CAPTIONS_CONTENT_TYPE["vtt"])
+        if sidecar is not None:
+            await ctx.storage.put_bytes(sidecar[0], sidecar[1], content_type=sidecar[2])
+    finally:
+        # Off the event loop, and shielded so a second cancel can't leave the dir behind.
+        await asyncio.shield(asyncio.to_thread(shutil.rmtree, work, ignore_errors=True))
     return ReadyFacts(
         storage_key=media_key,
         vtt_key=vtt_key,
@@ -982,6 +1111,27 @@ async def _render_and_upload(
         width=facts.width,
         height=facts.height,
     )
+
+
+def _work_root() -> str:
+    """The temp root, if its path is safe to name in a filter graph; else /tmp."""
+    root = tempfile.gettempdir()
+    return root if _SAFE_PATH.fullmatch(root) else "/tmp"
+
+
+async def _still_ours(ctx: JobContext, export_id: UUID) -> bool:
+    """Fenced check right before uploading: this worker holds the job, the export is rendering.
+
+    A worker that stalled past its lease (and was replaced) raises LeaseLostError here
+    instead of overwriting the objects of an export another run has made ready.
+    """
+    async with ctx.pool.acquire() as conn, conn.transaction():
+        await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
+        row = await exports_worker.get_export(conn, export_id)
+    if row is None or row.state != "rendering":
+        log.info("export %s is %s; not uploading", export_id, row.state if row else "gone")
+        return False
+    return True
 
 
 async def make_plan(
@@ -995,10 +1145,21 @@ async def make_plan(
     frame: Frame | None = None
     burn: Path | None = None
     drawtext = False
+    hdr_mode: Literal["tonemap", "tag"] | None = None
+    if source.audio_offset_s * 1000 > MAX_AUDIO_OFFSET_MS:
+        raise RenderError(
+            f"audio starts {source.audio_offset_s:.3f} s after the container",
+            permanent=True,
+            user_message=AUDIO_OFFSET_MESSAGE,
+        )
     if export.format == "mp4":
         if not source.has_video or source.width is None or source.height is None:
             raise RenderError("the source has no video stream", permanent=True, user_message=NO_VIDEO_MESSAGE)
         frame = frame_for(source.width, source.height, export.aspect)
+        if not (0 < frame.crop_w <= source.width and 0 < frame.crop_h <= source.height):
+            raise RenderError(f"bad crop {frame} of {source.width}x{source.height}", permanent=True)
+        if source.hdr_transfer is not None:
+            hdr_mode = "tonemap" if "zscale" in await ffmpeg_filters() else "tag"
         if export.captions == "burn_in":
             # Lines as long as the picture's width allows (same words, same C5 guarantees).
             max_chars, *_ = burn_style(frame.out_w, frame.out_h)
@@ -1026,6 +1187,12 @@ async def make_plan(
         channels=source.channels,
         burn_in=burn,
         burn_with_drawtext=drawtext,
+        audio_offset_samples=round(source.audio_offset_s * (source.sample_rate or 48000)),
+        display_scale=source.display_scale if frame is not None else None,
+        hdr_transfer=source.hdr_transfer if frame is not None else None,
+        hdr_mode=hdr_mode,
+        color_primaries=source.color_primaries,
+        color_space=source.color_space,
     )
 
 

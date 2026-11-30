@@ -6,7 +6,8 @@
  * - Cookies travel with every request (`credentials: "include"`).
  * - A non-2xx answer throws an ApiError (UnauthorizedError for 401) built from the
  *   shared error body; a request that gets no answer throws NetworkError.
- * - Every 401 also calls `onUnauthorized`, which the auth layer uses to sign the user out.
+ * - Every 401 (except from the `me` probe) also calls `onUnauthorized`, which the auth
+ *   layer uses to sign the user out.
  */
 import createClient from "openapi-fetch";
 
@@ -60,7 +61,7 @@ export function createApi(options: ApiOptions = {}) {
     fetch: (request: Request) => globalThis.fetch(request),
   });
 
-  async function call<T>(run: () => Promise<RawResult<T>>): Promise<T> {
+  async function call<T>(run: () => Promise<RawResult<T>>, notifyUnauthorized = true): Promise<T> {
     let result: RawResult<T>;
     try {
       result = await run();
@@ -71,7 +72,7 @@ export function createApi(options: ApiOptions = {}) {
     const { response } = result;
     if (!response.ok) {
       const error = toApiError(response.status, result.error);
-      if (response.status === 401) onUnauthorized?.();
+      if (response.status === 401 && notifyUnauthorized) onUnauthorized?.();
       throw error;
     }
     return result.data as T;
@@ -86,7 +87,8 @@ export function createApi(options: ApiOptions = {}) {
     },
 
     // Auth
-    me: (opts?: CallOptions): Promise<User> => call(() => client.GET("/v1/auth/me", init(opts))),
+    /** The session probe. Its 401 is an answer ("signed out"), so it doesn't fire onUnauthorized. */
+    me: (opts?: CallOptions): Promise<User> => call(() => client.GET("/v1/auth/me", init(opts)), false),
     requestMagicLink: (email: string): Promise<unknown> =>
       call(() => client.POST("/v1/auth/magic-link", { body: { email } })),
     verify: (token: string): Promise<SessionResponse> =>

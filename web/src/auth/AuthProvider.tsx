@@ -2,7 +2,7 @@
  * Who is signed in. Asks GET /v1/auth/me once on load; any 401 from any call afterwards
  * flips the state to signed out, and RequireAuth then sends the user to /signin.
  */
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { UnauthorizedError, describeError } from "../api/errors";
 import type { User } from "../api/types";
@@ -28,6 +28,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const { api } = useServices();
   const [state, setState] = useState<AuthState>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
+  // Bumped by signedIn(), so a session probe that started earlier can't undo a fresh sign-in.
+  const generation = useRef(0);
 
   useEffect(() => {
     api.setOnUnauthorized(() => {
@@ -40,12 +42,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const controller = new AbortController();
+    const started = generation.current;
     api.me({ signal: controller.signal }).then(
       (user) => {
-        setState({ status: "signedIn", user });
+        if (generation.current === started) setState({ status: "signedIn", user });
       },
       (error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || generation.current !== started) return;
         setState(
           error instanceof UnauthorizedError
             ? { status: "signedOut" }
@@ -59,6 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [api, attempt]);
 
   const signedIn = useCallback((user: User) => {
+    generation.current += 1;
     setState({ status: "signedIn", user });
   }, []);
 

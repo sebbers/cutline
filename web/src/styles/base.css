@@ -32,6 +32,7 @@ h3 {
   line-height: var(--leading-tight);
   letter-spacing: var(--tracking-tight);
   font-weight: var(--weight-semibold);
+  overflow-wrap: break-word;
 }
 
 h1 {

@@ -81,9 +81,18 @@ describe("api client", () => {
 
   it("turns a 401 into UnauthorizedError and calls onUnauthorized", async () => {
     const onUnauthorized = vi.fn();
+    server.use(contractHttp("get", "/v1/projects", ({ reply }) => reply(401, errorBody("unauthorized", "Sign in"))));
+    await expect(createApi({ baseUrl: TEST_ORIGIN, onUnauthorized }).listProjects()).rejects.toBeInstanceOf(
+      UnauthorizedError,
+    );
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't fire onUnauthorized for the session probe", async () => {
+    const onUnauthorized = vi.fn();
     server.use(contractHttp("get", "/v1/auth/me", ({ reply }) => reply(401, errorBody("unauthorized", "Sign in"))));
     await expect(createApi({ baseUrl: TEST_ORIGIN, onUnauthorized }).me()).rejects.toBeInstanceOf(UnauthorizedError);
-    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(onUnauthorized).not.toHaveBeenCalled();
   });
 
   it("throws NetworkError when there is no answer", async () => {

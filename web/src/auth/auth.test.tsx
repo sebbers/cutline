@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, screen, waitFor } from "@testing-library/react";
-import { http } from "msw/http";
+import { http, HttpResponse } from "msw/http";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { TEST_ORIGIN } from "../api/testing/contractHttp";
+import { TEST_ORIGIN, errorBody } from "../api/testing/contractHttp";
 import { makeProject } from "../api/testing/fakeBackend";
 import { setupFakeBackend } from "../api/testing/server";
 import { currentLocation, renderApp } from "../app/testing/renderApp";
@@ -85,6 +85,21 @@ describe("verify", () => {
     expect(currentLocation()).toBe("/");
     expect(state.validTokens.has("good-token")).toBe(false);
     expect(screen.getByText("ada@example.com")).toBeTruthy();
+  });
+
+  it("isn't undone by a slow session probe that answers 401 after verify", async () => {
+    fake.reset({ signedIn: false });
+    fake.server.use(
+      http.get(`${TEST_ORIGIN}/v1/auth/me`, async () => {
+        await new Promise((r) => setTimeout(r, 150));
+        return HttpResponse.json(errorBody("unauthorized", "Sign in"), { status: 401 });
+      }),
+    );
+    renderApp("/auth/verify?token=good-token");
+    expect(await screen.findByText("Signing you in…")).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 250));
+    expect(screen.getByRole("heading", { name: "Projects" })).toBeTruthy();
+    expect(currentLocation()).toBe("/");
   });
 
   it("returns to the page remembered at sign-in", async () => {

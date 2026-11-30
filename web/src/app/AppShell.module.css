@@ -5,16 +5,19 @@
 .skip {
   position: absolute;
   left: var(--space-4);
-  top: -3rem;
+  top: var(--space-3);
   z-index: 10;
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
   background: var(--color-surface-raised);
   box-shadow: var(--shadow-md);
+  transform: translateY(-200%);
+  opacity: 0;
 }
 
 .skip:focus {
-  top: var(--space-3);
+  transform: none;
+  opacity: 1;
 }
 
 .header {

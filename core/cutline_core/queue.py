@@ -398,7 +398,9 @@ async def publish_event(conn: asyncpg.Connection, user_id: UUID, event: ServerEv
     await conn.execute("SELECT pg_notify($1, $2)", EVENTS_CHANNEL, _encode_event(user_id, event))
 
 
-async def get_job_for_owner(conn: asyncpg.Connection, job_id: UUID, *, owner_id: UUID) -> Job | None:
+async def get_job_for_owner(
+    conn: asyncpg.Connection | asyncpg.Pool, job_id: UUID, *, owner_id: UUID
+) -> Job | None:
     """The job if it belongs to a project owned by `owner_id`, else None (C8).
 
     A job with no project is owned by nobody and is never returned.

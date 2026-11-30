@@ -101,7 +101,7 @@ export interface paths {
         };
         /**
          * Live job, media and export updates for the signed-in user
-         * @description A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`. Send Last-Event-ID to resume; the browser polls GET /v1/jobs/{job_id} as a fallback.
+         * @description A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`, with a `: keepalive` comment every 15 s. Events are not replayed: after a reconnect, or if the stream is dropped for reading too slowly, poll GET /v1/jobs/{job_id} (and the media and export routes) to catch up.
          */
         get: operations["events"];
         put?: never;

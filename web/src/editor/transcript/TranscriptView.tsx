@@ -20,7 +20,7 @@ import { wordIndexAt } from "../core/words";
 import { buildLayout, sentenceAt } from "./layout";
 import { centerX, lineTarget } from "./lineMove";
 import { MiniToolbar } from "./MiniToolbar";
-import { hasPauseCommands, pauseAction, pauseBlockedReason, pauseCutGaps, togglePause } from "./pauseCommands";
+import { PAUSE_IN_CUT_WORDS, pauseAction, pauseCutGaps, togglePause } from "./pauseCommands";
 import { Paragraph } from "./Paragraph";
 import styles from "./TranscriptView.module.css";
 import { useVisibleBlocks } from "./useVisibleBlocks";
@@ -79,7 +79,6 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
 
   const layout = useMemo(() => buildLayout(words, durationMs), [words, durationMs]);
   const pauseCut = useMemo(() => pauseCutGaps(cuts), [cuts]);
-  const canCutPause = hasPauseCommands(store);
 
   const idBase = useId();
   const wordId = useCallback((i: number) => `${idBase}w${i}`, [idBase]);
@@ -408,8 +407,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
     group: "Editing",
     repeat: false,
     run: () => {
-      const state = store.getState();
-      const s = state.selection;
+      const s = store.getState().selection;
       if (s === null) return false;
       const gap = Math.max(s.anchor, s.focus) + 1;
       if (gap >= words.length || (layout.pauseMs[gap] ?? 0) === 0) {
@@ -417,7 +415,7 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
         return true;
       }
       if (pauseAction(store, gap) === null) {
-        announce(pauseBlockedReason(gap, state.cutMask, pauseCutGaps(state.cuts)));
+        announce(PAUSE_IN_CUT_WORDS);
         return true;
       }
       togglePause(store, gap);
@@ -520,7 +518,6 @@ export function TranscriptView({ store, clock, registry }: TranscriptViewProps) 
                   focus={block.index === focusBlock ? focus : -1}
                   hideCut={hideCut}
                   expanded={expanded}
-                  canCutPause={canCutPause}
                   wordId={wordId}
                 />
               </div>

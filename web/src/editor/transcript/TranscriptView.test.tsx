@@ -7,9 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerEditorShortcuts } from "../core/editorShortcuts";
 import { findPauseCuts } from "../core/pauses";
 import { createShortcutRegistry } from "../core/shortcuts";
-import type { EditorStore } from "../core/store";
 import { createTestStore, FIXTURE, type TestStoreOptions } from "../testing";
-import type { PauseCommands } from "./pauseCommands";
 import { blockRenders } from "./renderStats";
 import { ANNOUNCE_DELAY_MS, TranscriptView } from "./TranscriptView";
 
@@ -32,10 +30,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function setup(options: TestStoreOptions & { wrap?: (store: EditorStore) => EditorStore } = {}) {
-  const made = createTestStore(options);
-  const store = options.wrap ? options.wrap(made.store) : made.store;
-  const { clock } = made;
+function setup(options: TestStoreOptions = {}) {
+  const { store, clock } = createTestStore(options);
   const registry = createShortcutRegistry();
   offs.push(registerEditorShortcuts({ store, clock, registry, openHelp: () => undefined }));
   offs.push(registry.attach(window));
@@ -139,13 +135,12 @@ describe("rendering", () => {
 });
 
 describe("pause markers", () => {
-  it("disables a cut pause next to a cut word, and P says why", async () => {
-    const { store, user } = setup({ cuts: [...fixturePauseCuts(), { kind: "words", start_word: 13, end_word: 14 }] });
+  it("disables a pause inside cut words, and P says why", async () => {
+    const { store, user } = setup({ cuts: [{ kind: "words", start_word: 13, end_word: 15 }] });
     const marker = pause(14) as HTMLElement;
-    expect(store.getState().cuts.some((c) => c.kind === "pause" && c.gap === 14)).toBe(true);
     expect(marker.hasAttribute("data-cut")).toBe(true);
     expect(marker.hasAttribute("data-disabled")).toBe(true);
-    expect(marker.title).toBe("Restore the neighbouring word first to restore this pause");
+    expect(marker.title).toBe("This pause is inside cut words");
     const cuts = store.getState().cuts;
     await user.click(marker);
     expect(store.getState().cuts).toBe(cuts);
@@ -153,12 +148,12 @@ describe("pause markers", () => {
     await user.keyboard("p");
     expect(store.getState().cuts).toBe(cuts);
     await waitFor(() => {
-      expect(screen.getByRole("status").textContent).toBe("Restore the neighbouring word first to restore this pause");
+      expect(screen.getByRole("status").textContent).toBe("This pause is inside cut words");
     });
   });
 
   it("cutting the word before a block re-renders that block's pause marker", () => {
-    const { store } = setup({ cuts: fixturePauseCuts() });
+    const { store } = setup({ cuts: [{ kind: "words", start_word: 14, end_word: 15 }] });
     expect(pause(14)?.hasAttribute("data-disabled")).toBe(false);
     const before = blockRenders();
     act(() => {
@@ -180,38 +175,36 @@ describe("pause markers", () => {
     expect(pause(14)?.hasAttribute("data-cut")).toBe(true);
   });
 
-  it("cuts and restores single pauses through cutPause/restorePause when the store has them", async () => {
-    const cutPause = vi.fn<(gap: number) => boolean>(() => true);
-    const restorePause = vi.fn<(gap: number) => boolean>(() => true);
-    const { user } = setup({
-      cuts: fixturePauseCuts().filter((c) => c.gap === 14),
-      wrap: (store): EditorStore & PauseCommands => ({ ...store, cutPause, restorePause }),
-    });
-    expect(pause(23)?.hasAttribute("data-disabled")).toBe(false);
-    await user.click(pause(23) as HTMLElement);
-    expect(cutPause).toHaveBeenCalledWith(23);
-    await user.click(pause(14) as HTMLElement);
-    expect(restorePause).toHaveBeenCalledWith(14);
-  });
-
-  it("with the core commands, a cut pause next to a cut word can be restored", async () => {
-    const restorePause = vi.fn<(gap: number) => boolean>(() => true);
-    const { user } = setup({
-      cuts: [...fixturePauseCuts(), { kind: "words", start_word: 13, end_word: 14 }],
-      wrap: (store): EditorStore & PauseCommands => ({ ...store, cutPause: () => true, restorePause }),
-    });
-    expect(pause(14)?.hasAttribute("data-disabled")).toBe(false);
-    await user.click(pause(14) as HTMLElement);
-    expect(restorePause).toHaveBeenCalledWith(14);
-  });
-
-  it("can't cut a single kept pause until the core has the command, and says so", async () => {
+  it("cuts a kept pause on click through the store's cutPause (one undo step)", async () => {
     const { store, user } = setup();
+    const cutPause = vi.spyOn(store, "cutPause");
     const marker = pause(23) as HTMLElement;
-    expect(marker.hasAttribute("data-disabled")).toBe(true);
-    expect(marker.title).toMatch(/Remove pauses/);
+    expect(marker.hasAttribute("data-disabled")).toBe(false);
+    expect(marker.title).toBe("Click to cut this pause (P)");
     await user.click(marker);
+    expect(cutPause).toHaveBeenCalledWith(23);
+    expect(store.getState().cuts).toEqual([{ kind: "pause", gap: 23, start_ms: 11040, end_ms: 11860 }]);
+    expect(pause(23)?.hasAttribute("data-cut")).toBe(true);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe("Pause cut");
+    });
+    act(() => {
+      store.undo();
+    });
     expect(store.getState().cuts).toEqual([]);
+  });
+
+  it("restores a cut pause next to a cut word through restorePause, keeping the word cut", async () => {
+    const { store, user } = setup({ cuts: [...fixturePauseCuts(), { kind: "words", start_word: 13, end_word: 14 }] });
+    const restorePause = vi.spyOn(store, "restorePause");
+    const marker = pause(14) as HTMLElement;
+    expect(marker.hasAttribute("data-cut")).toBe(true);
+    expect(marker.hasAttribute("data-disabled")).toBe(false);
+    await user.click(marker);
+    expect(restorePause).toHaveBeenCalledWith(14);
+    expect(store.getState().cuts.some((c) => c.kind === "pause" && c.gap === 14)).toBe(false);
+    expect(store.getState().cutMask[13]).toBe(1);
+    expect(pause(14)?.hasAttribute("data-cut")).toBe(false);
   });
 
   it("P toggles the pause after the selected word", async () => {

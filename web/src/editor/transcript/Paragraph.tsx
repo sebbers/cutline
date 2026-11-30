@@ -8,7 +8,7 @@ import { memo, type ReactNode } from "react";
 import type { TranscriptWord } from "../../api/types";
 import { formatSeconds } from "../core/format";
 import type { Block, Layout } from "./layout";
-import { pauseActionFor, pauseBlockedReason, pauseState, type PauseAction, type PauseState } from "./pauseCommands";
+import { PAUSE_IN_CUT_WORDS, pauseActionFor, pauseState, type PauseAction, type PauseState } from "./pauseCommands";
 import { countBlockRender } from "./renderStats";
 import styles from "./TranscriptView.module.css";
 
@@ -26,8 +26,6 @@ export interface ParagraphProps {
   hideCut: boolean;
   /** Word indices of cut runs the user expanded in hide-cut mode (a run shows if any of its words is here). */
   expanded: ReadonlySet<number>;
-  /** False until the store can cut a single pause (see pauseCommands.ts). */
-  canCutPause: boolean;
   wordId: (i: number) => string;
 }
 
@@ -54,7 +52,6 @@ function equal(p: ParagraphProps, q: ParagraphProps): boolean {
     p.selHi === q.selHi &&
     p.focus === q.focus &&
     p.hideCut === q.hideCut &&
-    p.canCutPause === q.canCutPause &&
     p.wordId === q.wordId &&
     sameMaskSlice(p.cutMask, q.cutMask, start, end) &&
     // Gap `start` sits in this block; it also depends on word start-1's cut state.
@@ -91,7 +88,7 @@ function PauseMarker({ gap, ms, state, action, blocked }: PauseMarkerProps) {
 
 function ParagraphImpl(props: ParagraphProps) {
   countBlockRender();
-  const { block, words, layout, cutMask, pauseCut, selLo, selHi, focus, hideCut, expanded, canCutPause, wordId } = props;
+  const { block, words, layout, cutMask, pauseCut, selLo, selHi, focus, hideCut, expanded, wordId } = props;
   const out: ReactNode[] = [];
   let i = block.start;
   let shownUntil = -1; // end of an expanded cut run being rendered
@@ -130,8 +127,8 @@ function ParagraphImpl(props: ParagraphProps) {
     const pState = pause > 0 ? pauseState(i, cutMask, pauseCut) : "kept";
     const filler = layout.fillerMask[i] === 1;
     if (pause > 0) {
-      const action = pauseActionFor(i, cutMask, pauseCut, canCutPause);
-      const blocked = action === null ? pauseBlockedReason(i, cutMask, pauseCut) : "";
+      const action = pauseActionFor(i, cutMask, pauseCut);
+      const blocked = action === null ? PAUSE_IN_CUT_WORDS : "";
       out.push(<PauseMarker key={`p${i}`} gap={i} ms={pause} state={pState} action={action} blocked={blocked} />, " ");
     }
     const notes: string[] = [];

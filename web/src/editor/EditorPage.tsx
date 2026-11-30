@@ -27,7 +27,7 @@ import { createEditorStore, type EditorDoc, type EditorStore, type SaveState } f
 import styles from "./EditorPage.module.css";
 import { createPlayerClock, PlayerBar, PlayerVideo, type PreviewAspect } from "./player";
 import { TranscriptView } from "./transcript";
-import { Waveform } from "./waveform";
+import { Waveform, WAVEFORM_SHORTCUTS } from "./waveform";
 
 type LoadState = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; doc: EditorDoc };
 
@@ -220,6 +220,7 @@ function EditorSession({ project, doc, liveMedia }: { project: Project; doc: Edi
       {helpOpen && (
         <ShortcutHelp
           registry={registry}
+          extra={WAVEFORM_SHORTCUTS}
           onClose={() => {
             setHelpOpen(false);
           }}
@@ -420,6 +421,7 @@ function Toolbar({ store, onHelp }: { store: EditorStore; onHelp: () => void }) 
             onChange={(e) => {
               setThreshold(Number(e.target.value));
             }}
+            aria-label="Shorten pauses longer than"
             aria-valuetext={thresholdLabel}
           />
           <output className="mono">{thresholdLabel}</output>

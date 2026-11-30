@@ -181,10 +181,11 @@ same fields (`kept`, `total_ms`, `offsets`, `sourceToEdited()`, `editedToSource(
 - **Snapping:** a source time inside a cut maps to the start of the next kept range
   (or `total_ms` if none). An edited time on a boundary maps to the later range.
 
-## Canonical cuts (TypeScript only)
+## Canonical cuts and editor helpers (TypeScript only)
 
-`web/src/timeline/timeline.ts` also exports two helpers for the editor. They share the
-normalization code above, so they can never disagree with `computeTimeline`:
+`web/src/timeline/timeline.ts` also exports helpers for the editor. `normalizeCuts`
+shares the normalization code above, and the others read only the words or a computed
+`Timeline`, so none of them can disagree with `computeTimeline`:
 
 - `normalizeCuts(input)` returns the smallest cut list with the same timeline: the
   normalization above (clamp, drop empty, merge touching or overlapping word spans), then
@@ -196,6 +197,16 @@ normalization code above, so they can never disagree with `computeTimeline`:
 - `gapBounds(words, duration_ms, g)` returns gap `g`'s `[gapStart(g), gapEnd(g))`.
 - `removedRanges(timeline, duration_ms)` returns the complement of `kept` within
   `[0, duration_ms)`: the cut regions the waveform shades.
+- `editedSourcePieces(timeline, editedStart, editedEnd)` splits the edited span
+  `[editedStart, editedEnd)` into the stretches of source it plays, in order: each piece
+  is `{editedStart, sourceStart, length}`, clipped to the span and to the edit (`[0,
+  total_ms)`), and consecutive pieces meet at a join (a cut between them in the source).
+  It reads only `kept` and `offsets`. The bounds may be fractional (the waveform passes
+  pixel columns), and the pieces are then fractional too; an empty span, a span past the
+  end or an empty edit gives no pieces. At every integer `x` inside a piece,
+  `sourceStart + (x - editedStart)` equals `editedToSource(x)`, which its tests check.
+  The waveform's "Show edit" view uses it to draw only the kept audio under each column.
+  There is no Python twin yet: nothing on the server needs it.
 
 ## Fixture format
 

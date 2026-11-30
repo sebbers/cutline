@@ -15,7 +15,7 @@
  *   valid `useSyncExternalStore` snapshot, and unchanged fields keep their identity.
  */
 import type { Edit, Media, Transcript, TranscriptWord } from "../../api/types";
-import { computeTimeline, normalizeCuts, type Timeline } from "../../timeline/timeline";
+import { computeTimeline, gapBounds, normalizeCuts, type Timeline } from "../../timeline/timeline";
 import type { PlaybackClock, Unsubscribe } from "./clock";
 import { DEFAULT_FILLERS, findFillers, type FillerSpec } from "./fillers";
 import { findPauseCuts } from "./pauses";
@@ -97,6 +97,14 @@ export interface EditorStore {
    * cuts, so changing the threshold and running it again does what it says.
    */
   cutPauses: (minGapMs: number) => boolean;
+  /**
+   * Cut the whole pause in gap `gap` (0..n; see `gapBounds`) except the timeline padding
+   * next to each word, replacing any shorter pause cut there. False when the gap has no
+   * room past the padding or is already cut that far.
+   */
+  cutPause: (gap: number) => boolean;
+  /** Remove the pause cut in gap `gap`, whatever the neighbouring words are. */
+  restorePause: (gap: number) => boolean;
   /** Cut every filler (fillers.ts; DEFAULT_FILLERS unless given). */
   cutFillers: (fillers?: readonly FillerSpec[]) => boolean;
   /** Remove every cut. */
@@ -305,6 +313,18 @@ export function createEditorStore(doc: EditorDoc): EditorStore {
     },
     cutPauses(minGapMs) {
       return commit([...wordCuts(), ...findPauseCuts(words, durationMs, minGapMs)]);
+    },
+    cutPause(gap) {
+      // No words, no pauses (as cutPauses); gaps outside 0..n don't exist.
+      if (n === 0 || !Number.isInteger(gap) || gap < 0 || gap > n) return false;
+      const [start, end] = gapBounds(words, durationMs, gap);
+      // The full gap; canonical() clamps it to the gap's padded interior (docs/timeline.md)
+      // and merges it with any shorter pause cut already there.
+      return commit([...state.cuts, { kind: "pause", gap, start_ms: start, end_ms: end }]);
+    },
+    restorePause(gap) {
+      const next = state.cuts.filter((c) => !(c.kind === "pause" && c.gap === gap));
+      return next.length !== state.cuts.length && commit(next);
     },
     cutFillers(fillers = DEFAULT_FILLERS) {
       const found = findFillers(words, fillers).map(

@@ -12,8 +12,7 @@
  * in O(log span), so a draw costs about `width × dpr × log(buckets per column)` whatever
  * the zoom and the length of the media.
  */
-import type { Range } from "../../timeline/timeline";
-import { editedSourcePieces, type EditedSourcePiece } from "./editedPieces";
+import { editedSourcePieces, type EditedSourcePiece, type Range } from "../../timeline/timeline";
 import { rangeMinMax, type Pyramid } from "./pyramid";
 import { rulerTicks } from "./ruler";
 import { msAtPx, pxAtMs, type View } from "./view";

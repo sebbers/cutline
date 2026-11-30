@@ -25,7 +25,7 @@ scrolls; the player bar is sticky at the bottom.
 - Store state: `words`, `cutMask` (1 = cut), `cuts`, `timeline`, `selection`, `durationMs`,
   through `useEditorState(store, selector)`.
 - Store commands: `cutWords`, `restoreWords`, `toggleCutSelection`, `cutFillers`,
-  `cutPauses`, `undo`, `redo`, and the selection calls `select`, `extendSelection`,
+  `cutPauses`, `cutPause`, `restorePause`, `undo`, `redo`, and the selection calls `select`, `extendSelection`,
   `moveSelection`, `moveSelectionBySentence`, `clearSelection`.
 - Clock: `clock.state` / `useClockState(clock)`, `useClockFrame(clock, cb)` for the
   playing-word highlight (update the DOM directly; don't set React state per frame),
@@ -59,7 +59,7 @@ has punctuation-attached fillers, multi-word fillers and long pauses.
 | `layout.ts` | Paragraph blocks, pause markers and filler marks; computed once per transcript |
 | `useVisibleBlocks.ts` | IntersectionObserver windowing of blocks |
 | `MiniToolbar.tsx` | Cut / Restore / Play from here over the selection |
-| `pauseCommands.ts` | Toggling one pause (see "Core change requests") |
+| `pauseCommands.ts` | Toggling one pause through the store's `cutPause` / `restorePause` |
 | `lineMove.ts` | ↑/↓ by visual line |
 
 ### Paragraphs
@@ -141,9 +141,9 @@ on a hidden word.
 - The listbox and the focus word have visible focus rings, also when keys follow a mouse
   focus (a `data-keyboard` attribute set on keydown, cleared on mousedown).
 - P always answers: it toggles the pause after the selection, or the status says why it
-  can't ("No pause after the selection", "Restore the neighbouring word first to restore
-  this pause"). A pause marker that can't be toggled is styled as disabled with the same
-  reason as its tooltip; markers and P share `pauseActionFor`.
+  can't ("No pause after the selection", "This pause is inside cut words"). A pause
+  marker that can't be toggled is styled as disabled with the same reason as its
+  tooltip; markers and P share `pauseActionFor`.
 - A selection change cancels any pending announcement, so a range the user has already
   left is never read out.
 
@@ -162,9 +162,8 @@ on a hidden word.
 
 ## Core change requests
 
-1. **`cutPause(gap)` and `restorePause(gap)`** on the store: cut or restore the pause in
-   one gap, as one undo step (cut it like `cutPauses` would at the default threshold).
-   Until then `pauseCommands.ts` restores a cut pause with `restoreWords` over its two
-   neighbours (exact when neither is cut), and a kept pause marker can't be cut (its
-   tooltip points at "Remove pauses"). The view picks the commands up automatically once
-   the store has them.
+1. ~~**`cutPause(gap)` and `restorePause(gap)`** on the store.~~ Done at integration:
+   `cutPause` cuts the whole gap minus the timeline padding next to each word (the media
+   edge side of the lead and tail silence is cut too); `restorePause` removes the gap's
+   pause cut even when a neighbouring word is cut. Each is one undo step. A marker is
+   disabled only when its pause lies inside cut words.

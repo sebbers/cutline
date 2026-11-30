@@ -51,7 +51,6 @@ It renders in the `Waveform` region, full width above the transcript.
 | `view.ts` | The window `{ startMs, msPerPx }`: px↔ms, fit, clamp, zoom anchored at a pixel, scroll, page-turn to reveal the playhead. Closest zoom 1 ms/px; farthest is fit. |
 | `words.ts` | `wordsInDrag` (a dragged span → the words it overlaps, anchor on the side the drag started; null inside one gap) and `selectionSpan`. |
 | `ruler.ts` | Tick spacing that keeps labels ≥ 72 px apart, from 100 ms to hours, with minor ticks. |
-| `editedPieces.ts` | `editedSourcePieces(timeline, editedStart, editedEnd)`: edited time → the source stretches it plays, split at the joins. Pure timeline maths with no drawing; it moves into `timeline.ts` verbatim at the merge. |
 | `draw.ts` | `drawScene` against a minimal 2D context: cut bands (tint, hatch, solid end lines), peaks per device-pixel column (kept in `--color-accent`, cut ones in `--color-text-subtle`), the selection band, the ruler. `drawPlayhead` for the overlay canvas. |
 | `shortcuts.ts` | `WAVEFORM_SHORTCUTS`: the strip's keys in the registry's format, for the `?` overlay and the strip's hint. |
 | `controller.ts` | `WaveformController`: owns both canvases, the view and the input; subscribes to the store, the clock and the theme; coalesces redraws into one per animation frame. |
@@ -73,13 +72,13 @@ It renders in the `Waveform` region, full width above the transcript.
   horizontally while zoomed, and is left to the page whenever the view can't move (at fit,
   or at either end). Lost pointer capture ends a press like `pointercancel`. Keys, only while the strip
   has focus (an element listener, not `window`; handled keys are `preventDefault`ed so the
-  editor shortcuts skip them): ←/→ move the playhead 1 s of edited time (Shift: 5 s),
+  editor shortcuts skip them): ←/↓ and →/↑ move the playhead 1 s of edited time (Shift: 5 s),
   Home/End, `+`/`=` and `-` zoom, `0` fits. Space still reaches play/pause.
 - **Following**: while zoomed, a frame whose playhead is out of view turns the page,
   unless a pointer is down or the user scrolled or zoomed in the last 1.5 s.
 - **Show edit** draws the edit instead of the source: the x axis is edited time, each
-  column combines only the kept audio under it (split at the joins, from `timeline.kept` /
-  `timeline.offsets`), and joins are hairlines. Clicks seek edited time; drags map back
+  column combines only the kept audio under it (split at the joins by the timeline
+  module's `editedSourcePieces`), and joins are hairlines. Clicks seek edited time; drags map back
   with `timeline.editedToSource`.
 - **Theme**: colours are read from the tokens on the strip's computed style and re-read
   when the OS scheme or `<html data-theme|class|style>` changes.
@@ -96,9 +95,12 @@ It renders in the `Waveform` region, full width above the transcript.
 
   The cut band itself is only a tint; cut regions are identified by the hatch and their end
   lines (3:1 or more) and the grey peaks, not by hue.
-- **Accessibility**: the strip is a focusable group named "Waveform"; its description is
-  the playhead position ("Playhead at 0:05 of 0:14."), written to the DOM when the second
-  or the length changes, then the hint, which lists `WAVEFORM_SHORTCUTS`.
+- **Accessibility**: the strip is a focusable horizontal `slider` named "Waveform" over the
+  playhead: `aria-valuemin` 0, `aria-valuemax` the length shown in whole seconds,
+  `aria-valuenow` the playhead's second and `aria-valuetext` "Playhead at 0:05 of 0:14"
+  (plus "(showing the edit)" in the edit view), written to the DOM when the second or the
+  length changes. Its keys fit the slider pattern: ←/↓ and →/↑ step 1 s (Shift: 5 s),
+  Home/End go to the ends. Its description is the hint, which lists `WAVEFORM_SHORTCUTS`.
 
 ## Tests
 

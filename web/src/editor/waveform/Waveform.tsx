@@ -18,7 +18,7 @@ import { WAVEFORM_SHORTCUTS } from "./shortcuts";
 import { usePeaks } from "./usePeaks";
 import styles from "./Waveform.module.css";
 
-/** The strip's description after the position: what the mouse and the keys do. */
+/** The strip's description: what the mouse and the keys do. */
 const HINT = [
   "Click to move the playhead; drag to select words.",
   ...WAVEFORM_SHORTCUTS.map((s) => `${s.keys.map((k) => formatCombo(k, false)).join(" or ")}: ${s.description}.`),
@@ -39,7 +39,6 @@ export function Waveform({ store, clock }: WaveformProps) {
   const root = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
-  const position = useRef<HTMLSpanElement>(null);
   const id = useId();
 
   useEffect(() => {
@@ -48,7 +47,6 @@ export function Waveform({ store, clock }: WaveformProps) {
       root: root.current,
       canvas: canvas.current,
       overlay: overlay.current,
-      position: position.current,
     });
   }, [controller]);
 
@@ -128,18 +126,17 @@ export function Waveform({ store, clock }: WaveformProps) {
       <div
         ref={root}
         className={styles.strip}
-        role="group"
-        aria-roledescription="waveform"
+        role="slider"
         tabIndex={0}
         aria-label="Waveform"
-        aria-describedby={`${id}-position ${id}-hint`}
+        aria-orientation="horizontal"
+        aria-valuemin={0}
+        aria-describedby={`${id}-hint`}
         data-pending={peaks.status === "ready" ? undefined : ""}
       >
         <canvas ref={canvas} className={styles.canvas} aria-hidden="true" />
         <canvas ref={overlay} className={styles.canvas} aria-hidden="true" />
       </div>
-      {/* The controller writes the playhead position here (about once a second, not per frame). */}
-      <span ref={position} id={`${id}-position`} className="visually-hidden" />
       <span id={`${id}-hint`} className="visually-hidden">
         {HINT}
       </span>

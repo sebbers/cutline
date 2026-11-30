@@ -10,8 +10,8 @@ export type WaveformShortcut = Pick<Shortcut, "id" | "keys" | "description" | "g
 const GROUP = "Waveform (when focused)";
 
 export const WAVEFORM_SHORTCUTS: readonly WaveformShortcut[] = [
-  { id: "waveform.back", keys: ["ArrowLeft", "Shift+ArrowLeft"], description: "Playhead back 1 s (Shift: 5 s)", group: GROUP },
-  { id: "waveform.forward", keys: ["ArrowRight", "Shift+ArrowRight"], description: "Playhead forward 1 s (Shift: 5 s)", group: GROUP },
+  { id: "waveform.back", keys: ["ArrowLeft", "ArrowDown", "Shift+ArrowLeft", "Shift+ArrowDown"], description: "Playhead back 1 s (Shift: 5 s)", group: GROUP },
+  { id: "waveform.forward", keys: ["ArrowRight", "ArrowUp", "Shift+ArrowRight", "Shift+ArrowUp"], description: "Playhead forward 1 s (Shift: 5 s)", group: GROUP },
   { id: "waveform.start", keys: ["Home"], description: "Playhead to the start", group: GROUP },
   { id: "waveform.end", keys: ["End"], description: "Playhead to the end", group: GROUP },
   { id: "waveform.zoomIn", keys: ["Plus", "="], description: "Zoom in", group: GROUP },

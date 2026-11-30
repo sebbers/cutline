@@ -60,7 +60,8 @@ directory freely as long as the exports keep their names and props.
 - **Media URLs** (`core/mediaUrls.ts`) refetch `GET /media/{id}` before the presigned
   URLs expire and swap them into the store without touching playback.
 - **Shortcuts** (`core/shortcuts.ts`) are one registry with scopes; typing in a field
-  never triggers editor keys. `?` shows every registered shortcut.
+  never triggers editor keys. `?` shows every registered shortcut, then the waveform's
+  focus-only keys (`WAVEFORM_SHORTCUTS`, passed to `ShortcutHelp` as `extra`).
 
 ## Who owns what
 
@@ -104,6 +105,8 @@ interface EditorStore {
   restoreWords(range: { start: number; end: number }): boolean;  // also drops pause cuts between those words
   toggleCutSelection(): boolean;      // restore if every selected word is cut, else cut
   cutPauses(minGapMs: number): boolean;   // replaces the pause cuts; see core/pauses.ts
+  cutPause(gap: number): boolean;      // the whole gap minus the padding next to each word
+  restorePause(gap: number): boolean;  // drops that gap's pause cut, even beside a cut word
   cutFillers(fillers?: readonly FillerSpec[]): boolean;   // core/fillers.ts, DEFAULT_FILLERS by default
   restoreAll(): boolean;
   undo(): boolean;

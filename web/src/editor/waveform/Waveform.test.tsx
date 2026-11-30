@@ -88,7 +88,7 @@ function setup(options: { peaks?: ArrayBuffer | null; media?: Partial<Media>; st
     </Profiler>
   );
   const view = render(options.strict ? <StrictMode>{tree}</StrictMode> : tree);
-  const strip = screen.getByRole("group", { name: "Waveform" });
+  const strip = screen.getByRole("slider", { name: "Waveform" });
   const [base, overlay] = Array.from(strip.querySelectorAll("canvas"));
   if (!base || !overlay) throw new Error("no canvases");
   const ctx = () => contexts.get(base) ?? new RecordingContext();
@@ -141,7 +141,7 @@ describe("Waveform", () => {
     const { store, media, ctx } = setup({ media: { peaks_url: null } });
     expect(status()).toBe("pending");
     expect(screen.getByText("Preparing the waveform…")).toBeTruthy();
-    expect(screen.getByRole("group", { name: "Waveform" }).hasAttribute("data-pending")).toBe(true);
+    expect(screen.getByRole("slider", { name: "Waveform" }).hasAttribute("data-pending")).toBe(true);
     // The strip is usable meanwhile: ruler drawn, no peaks.
     await waitFor(() => {
       expect(ctx().texts()).toContain("0:00");
@@ -154,7 +154,7 @@ describe("Waveform", () => {
     });
     await loaded();
     expect(screen.queryByText("Preparing the waveform…")).toBeNull();
-    expect(screen.getByRole("group", { name: "Waveform" }).hasAttribute("data-pending")).toBe(false);
+    expect(screen.getByRole("slider", { name: "Waveform" }).hasAttribute("data-pending")).toBe(false);
     await waitFor(() => {
       expect(ctx().filledRects.some((r) => r.fillStyle !== "")).toBe(true);
     });
@@ -169,7 +169,7 @@ describe("Waveform", () => {
     await settled();
     expect(lastFrame(ctx()).texts()).toContain("0:00");
     expect(ctx().filledRects.length).toBeGreaterThan(0);
-    expect(document.body.textContent).toContain("Playhead at 0:00 of 0:14.");
+    expect(screen.getByRole("slider", { name: "Waveform" }).getAttribute("aria-valuetext")).toBe("Playhead at 0:00 of 0:14");
     octx().reset();
     act(() => {
       clock.seekSource(3000);
@@ -288,33 +288,38 @@ describe("Waveform", () => {
     expect(renders()).toBe(before);
   });
 
-  it("describes the playhead position for assistive tech", async () => {
+  it("is a slider over the playhead, in seconds, for assistive tech", async () => {
     const { clock, strip, store } = setup();
     await loaded();
-    const description = () =>
-      (strip.getAttribute("aria-describedby") ?? "")
-        .split(" ")
-        .map((id) => document.getElementById(id)?.textContent ?? "")
-        .join(" ");
-    expect(description()).toMatch(/^Playhead at 0:00 of 0:14\. Click to move the playhead/);
+    const value = () => ({
+      min: strip.getAttribute("aria-valuemin"),
+      max: strip.getAttribute("aria-valuemax"),
+      now: strip.getAttribute("aria-valuenow"),
+      text: strip.getAttribute("aria-valuetext"),
+    });
+    const hint = () => (strip.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" ");
+    expect(strip.getAttribute("aria-orientation")).toBe("horizontal");
+    expect(value()).toEqual({ min: "0", max: "14", now: "0", text: "Playhead at 0:00 of 0:14" });
     act(() => {
       clock.seekSource(5_400);
     });
-    expect(description()).toMatch(/^Playhead at 0:05 of 0:14\./);
+    expect(value()).toEqual({ min: "0", max: "14", now: "5", text: "Playhead at 0:05 of 0:14" });
     expect(strip.tabIndex).toBe(0);
     // Every key the strip handles is in the hint, as the shortcut overlay names them.
-    for (const s of WAVEFORM_SHORTCUTS) expect(description()).toContain(s.description);
-    expect(description()).toContain("Home: Playhead to the start.");
-    expect(description()).toContain("End: Playhead to the end.");
+    expect(hint()).toMatch(/^Click to move the playhead/);
+    for (const s of WAVEFORM_SHORTCUTS) expect(hint()).toContain(s.description);
+    expect(hint()).toContain("Home: Playhead to the start.");
+    expect(hint()).toContain("End: Playhead to the end.");
 
-    // In the edit view, "of X" follows the edit's length as cuts change it.
+    // In the edit view, the maximum follows the edit's length as cuts change it.
     fireEvent.click(screen.getByRole("button", { name: "Show edit" }));
-    expect(description()).toMatch(/^Playhead at \d:\d\d of 0:14 \(showing the edit\)\./);
+    expect(value().text).toMatch(/^Playhead at \d:\d\d of 0:14 \(showing the edit\)$/);
     act(() => {
       store.cutWords({ start: 0, end: 14 });
     });
     const total = Math.floor(store.getState().timeline.total_ms / 1000);
-    expect(description()).toContain(`of 0:0${total} (showing the edit).`);
+    expect(value().max).toBe(String(total));
+    expect(value().text).toContain(`of 0:0${total} (showing the edit)`);
   });
 
   it("zooms with the buttons", async () => {
@@ -399,7 +404,7 @@ describe("Waveform", () => {
     vi.stubGlobal("devicePixelRatio", 1);
   });
 
-  it("handles keys while focused: arrows nudge the playhead, +/- zoom, and the editor shortcuts don't see them", async () => {
+  it("handles keys while focused: the four arrows nudge the playhead, +/- zoom, and the editor shortcuts don't see them", async () => {
     const { strip, clock, ctx } = setup();
     await loaded();
     strip.focus();
@@ -413,6 +418,18 @@ describe("Waveform", () => {
       fireEvent.keyDown(strip, { key: "ArrowLeft", shiftKey: true });
     });
     expect(clock.callsOf("seekEdited")[1]).toEqual(["seekEdited", -4000]);
+    // Up and Down step like Right and Left (the slider pattern), and don't move the selection.
+    const at = clock.state.editedMs;
+    const up = new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true });
+    act(() => {
+      strip.dispatchEvent(up);
+    });
+    expect(up.defaultPrevented).toBe(true);
+    expect(clock.callsOf("seekEdited")[2]).toEqual(["seekEdited", at + 1000]);
+    act(() => {
+      fireEvent.keyDown(strip, { key: "ArrowDown" });
+    });
+    expect(clock.callsOf("seekEdited")[3]).toEqual(["seekEdited", at]);
 
     const labels = (c: RecordingContext) => c.texts();
     await settled();

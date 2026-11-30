@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { editedSourcePieces } from "../../timeline/timeline";
 import { buildPeaksBuffer } from "../testing/peaks";
 import { COL_CUT, COL_EMPTY, COL_KEPT, HATCH_PX, columnPeaks, columnPeaksEdited, cutSpans, drawPlayhead, drawScene, msAtX, NO_PLAYHEAD, RULER_PX, spanPx, type Colors, type Scene } from "./draw";
-import { editedSourcePieces } from "./editedPieces";
 import { parsePeaks } from "./peaks";
 import { buildPyramid, type Pyramid } from "./pyramid";
 import { RecordingContext } from "./testing/recordingContext";

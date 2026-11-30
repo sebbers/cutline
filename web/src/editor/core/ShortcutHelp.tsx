@@ -1,16 +1,29 @@
 /**
- * The `?` overlay: every registered shortcut, grouped. While open it pushes the "help"
- * scope, so editor keys don't fire behind it; Escape or ? closes it.
+ * The `?` overlay: every registered shortcut, grouped, then `extra`: keys a component
+ * handles itself while focused (e.g. the waveform's), listed under their own groups. While
+ * open it pushes the "help" scope, so editor keys don't fire behind it; Escape or ? closes it.
  */
 import { useEffect, useMemo, useRef } from "react";
 
 import { useShortcutList } from "./hooks";
-import { formatCombo, type ShortcutRegistry } from "./shortcuts";
+import { formatCombo, type Shortcut, type ShortcutRegistry } from "./shortcuts";
 import styles from "./ShortcutHelp.module.css";
 
 export const HELP_SCOPE = "help";
 
-export function ShortcutHelp({ registry, onClose }: { registry: ShortcutRegistry; onClose: () => void }) {
+/** A key binding to list without registering it. */
+export type ShortcutInfo = Pick<Shortcut, "id" | "keys" | "description" | "group">;
+
+const NO_EXTRA: readonly ShortcutInfo[] = [];
+
+export interface ShortcutHelpProps {
+  registry: ShortcutRegistry;
+  onClose: () => void;
+  /** Listed after the registered shortcuts, by their own groups. */
+  extra?: readonly ShortcutInfo[];
+}
+
+export function ShortcutHelp({ registry, onClose, extra = NO_EXTRA }: ShortcutHelpProps) {
   const shortcuts = useShortcutList(registry);
   const closeRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
@@ -43,14 +56,14 @@ export function ShortcutHelp({ registry, onClose }: { registry: ShortcutRegistry
 
   const groups = useMemo(() => {
     const byGroup = new Map<string, { id: string; keys: string[]; description: string }[]>();
-    for (const s of shortcuts) {
-      if ((s.scope ?? "editor") === HELP_SCOPE) continue;
+    const listed: ShortcutInfo[] = shortcuts.filter((s) => (s.scope ?? "editor") !== HELP_SCOPE);
+    for (const s of [...listed, ...extra]) {
       const list = byGroup.get(s.group) ?? [];
       list.push({ id: s.id, keys: s.keys.map((k) => formatCombo(k)), description: s.description });
       byGroup.set(s.group, list);
     }
     return [...byGroup.entries()];
-  }, [shortcuts]);
+  }, [shortcuts, extra]);
 
   return (
     <div className={styles.backdrop} onClick={onClose} role="presentation">

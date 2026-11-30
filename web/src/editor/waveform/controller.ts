@@ -47,8 +47,6 @@ export interface WaveformElements {
   readonly root: HTMLElement;
   readonly canvas: HTMLCanvasElement;
   readonly overlay: HTMLCanvasElement;
-  /** Where the playhead position is written for assistive tech (the strip's description). */
-  readonly position?: HTMLElement | null;
 }
 
 export interface ControllerOptions {
@@ -123,7 +121,7 @@ export class WaveformController {
     this.els = els;
     this.width = 0; // measure afresh (and take the contexts) even if remounted at the same size
     this.height = 0;
-    this.ariaSecond = -1; // a new description element to fill
+    this.ariaSecond = -1; // a new strip element to fill
     this.resetPointer();
     this.sourceMs = this.clock.state.sourceMs;
     this.editedMs = this.clock.state.editedMs;
@@ -444,9 +442,10 @@ export class WaveformController {
     for (const l of [...this.zoomListeners]) l();
   }
 
+  /** The strip's slider values: the playhead in whole seconds of the axis shown. */
   private updateAria(): void {
-    const position = this.els?.position;
-    if (!position) return;
+    const root = this.els?.root;
+    if (!root) return;
     const { sourceMs, editedMs } = this.clock.state;
     const ms = this.showEdit ? editedMs : sourceMs;
     const second = Math.floor(ms / 1000);
@@ -455,7 +454,9 @@ export class WaveformController {
     this.ariaSecond = second;
     this.ariaTotal = total;
     const which = this.showEdit ? " (showing the edit)" : "";
-    position.textContent = `Playhead at ${formatTime(ms)} of ${formatTime(this.extent())}${which}.`;
+    root.setAttribute("aria-valuemax", String(total));
+    root.setAttribute("aria-valuenow", String(Math.min(second, total)));
+    root.setAttribute("aria-valuetext", `Playhead at ${formatTime(ms)} of ${formatTime(this.extent())}${which}`);
   }
 
   /** Re-read the strip's left edge (once per press or wheel event). */
@@ -585,10 +586,13 @@ export class WaveformController {
     const { editedMs, durationEditedMs } = this.clock.state;
     const step = e.shiftKey ? 5 * NUDGE_MS : NUDGE_MS;
     switch (e.key) {
+      // Left/Down and Right/Up, as the slider pattern expects.
       case "ArrowLeft":
+      case "ArrowDown":
         this.clock.seekEdited(editedMs - step);
         break;
       case "ArrowRight":
+      case "ArrowUp":
         this.clock.seekEdited(editedMs + step);
         break;
       case "Home":

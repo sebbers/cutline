@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { computeTimeline } from "../../timeline/timeline";
-import { FIXTURE } from "../testing/fixtures";
-import { editedSourcePieces } from "./editedPieces";
+import { FIXTURE } from "../editor/testing/fixtures";
+import { computeTimeline, editedSourcePieces } from "./timeline";
 
 // Kept source 0-200, 500-800, 1000-1100 → edited 0-200, 200-500, 500-600.
 const T = { kept: [[0, 200], [500, 800], [1000, 1100]] as const, offsets: [0, 200, 500] };

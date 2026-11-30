@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { computeTimeline } from "../../timeline/timeline";
+import { computeTimeline, normalizeCuts } from "../../timeline/timeline";
 import { createTestStore } from "../testing/storeFactory";
 import { FIXTURE, FIXTURE_FILLERS } from "../testing/fixtures";
 import { findPauseCuts } from "./pauses";
@@ -144,6 +144,70 @@ describe("cutPauses", () => {
 
   it("findPauseCuts finds nothing without words", () => {
     expect(findPauseCuts([], 5000, 100)).toEqual([]);
+  });
+});
+
+describe("cutPause and restorePause", () => {
+  it("cutPause cuts one gap minus the padding next to each word, as one step", () => {
+    const { store } = createTestStore();
+    expect(store.cutPause(14)).toBe(true);
+    expect(store.getState().cuts).toEqual([pause(14, 6040, 7460)]);
+    expect(store.getState().timeline.total_ms).toBe(FIXTURE.durationMs - 1420);
+    expect(store.cutPause(14)).toBe(false); // already cut that far: no step
+    store.undo();
+    expect(store.getState().cuts).toEqual([]);
+    expect(store.getState().canUndo).toBe(false);
+  });
+
+  it("cuts the media-edge side of the lead and tail silence without padding", () => {
+    const { store } = createTestStore();
+    store.cutPause(0);
+    store.cutPause(28);
+    expect(store.getState().cuts).toEqual([pause(0, 0, 460), pause(28, 13840, FIXTURE.durationMs)]);
+  });
+
+  it("widens a shortened pause to the whole gap and stays canonical", () => {
+    const { store } = createTestStore();
+    store.cutPauses(700);
+    expect(store.cutPause(14)).toBe(true);
+    const cuts = store.getState().cuts;
+    expect(cuts.filter((c) => c.kind === "pause" && c.gap === 14)).toEqual([pause(14, 6040, 7460)]);
+    expect(normalizeCuts({ words: FIXTURE.words, duration_ms: FIXTURE.durationMs, cuts })).toEqual(cuts);
+  });
+
+  it("cuts a gap with no room past the padding to nothing, and ignores gaps that don't exist", () => {
+    const { store } = createTestStore();
+    expect(store.cutPause(1)).toBe(true); // 100 ms gap: 20 ms between the paddings
+    expect(store.getState().cuts).toEqual([pause(1, 840, 860)]);
+    expect(store.cutPause(-1)).toBe(false);
+    expect(store.cutPause(29)).toBe(false);
+    expect(store.cutPause(1.5)).toBe(false);
+    const short = createTestStore({ script: ["a", { pause: 60 }, "b"] }).store;
+    expect(short.cutPause(1)).toBe(false); // 60 ms < 2 x 40 ms padding
+    expect(createTestStore({ script: [] }).store.cutPause(0)).toBe(false);
+  });
+
+  it("keeps a pause cut next to a cut word, and a pause inside cut words is dropped", () => {
+    const { store } = createTestStore();
+    store.cutWords({ start: 13, end: 14 });
+    expect(store.cutPause(14)).toBe(true);
+    expect(store.getState().cuts).toEqual([words(13, 14), pause(14, 6040, 7460)]);
+    store.cutWords({ start: 14, end: 15 }); // now the gap is inside the word cut
+    expect(store.getState().cuts).toEqual([words(13, 15)]);
+  });
+
+  it("restorePause removes only that gap's pause cut, even next to a cut word, as one step", () => {
+    const { store } = createTestStore();
+    store.cutPauses(700);
+    store.cutWords({ start: 13, end: 14 });
+    const before = store.getState().cuts;
+    expect(store.restorePause(14)).toBe(true);
+    expect(store.getState().cuts).toEqual(before.filter((c) => !(c.kind === "pause" && c.gap === 14)));
+    expect(store.getState().cutMask[13]).toBe(1);
+    expect(store.restorePause(14)).toBe(false);
+    expect(store.restorePause(5)).toBe(false);
+    store.undo();
+    expect(store.getState().cuts).toEqual(before);
   });
 });
 

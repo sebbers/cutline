@@ -13,6 +13,7 @@ import type { Services } from "../app/services";
 import { createFakeClock, type FakeClock } from "./testing/fakeClock";
 import { seedEditorProject, type SeedOptions } from "./testing/backend";
 import { FIXTURE } from "./testing/fixtures";
+import { WAVEFORM_SHORTCUTS } from "./waveform";
 
 const fake = setupFakeBackend();
 
@@ -133,7 +134,7 @@ describe("EditorPage", () => {
     expect(clock().state.playing).toBe(false);
 
     // The threshold slider is an input: arrows and space belong to it.
-    const slider = screen.getByRole("slider");
+    const slider = screen.getByRole("slider", { name: "Shorten pauses longer than" });
     slider.focus();
     await user.keyboard(" {Backspace}");
     expect(clock().state.playing).toBe(false);
@@ -146,6 +147,10 @@ describe("EditorPage", () => {
     const dialog = await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
     expect(within(dialog).getByText("Play or pause")).toBeTruthy();
     expect(within(dialog).getByText("Cut the selected words")).toBeTruthy();
+    // The waveform's own keys, in their own section.
+    const waveformKeys = within(dialog).getByRole("region", { name: "Waveform (when focused)" });
+    for (const s of WAVEFORM_SHORTCUTS) expect(within(waveformKeys).getByText(s.description)).toBeTruthy();
+    expect(within(waveformKeys).getByText("+")).toBeTruthy();
     // Editor keys are off behind the dialog.
     await user.keyboard("l");
     expect(clock().state.editedMs).toBe(0);

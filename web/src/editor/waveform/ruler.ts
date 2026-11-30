@@ -38,9 +38,7 @@ export function tickStep(msPerPx: number, minPx = MIN_LABEL_SPACING_PX): { major
 
 /** "m:ss" for whole seconds; "m:ss.d" when the labels are less than a second apart. */
 export function tickLabel(ms: number, majorStep: number): string {
-  if (majorStep >= 1000) return formatTime(ms);
-  const tenths = Math.round((ms % 1000) / 100) % 10;
-  return `${formatTime(ms)}.${tenths}`;
+  return formatTime(ms, { tenths: majorStep < 1000 });
 }
 
 export interface Tick {

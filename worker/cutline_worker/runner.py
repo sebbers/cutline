@@ -3,7 +3,16 @@
 `python -m cutline_worker` runs `serve()`: claim jobs from the Postgres queue, run
 their handlers with a heartbeat, and record the outcome.
 
-How it waits for work. One claimer loop claims a job whenever a slot is free. When
+Lanes. Jobs run in lanes, each with its own kinds and its own concurrency, so cheap
+jobs never queue behind expensive ones. By default the light lane runs probe and
+peaks (2 at a time) and the heavy lane runs transcribe and export (1 at a time), so
+the waveform's peaks job finishes while a long transcription is still running. Each
+lane claims only its own kinds (the claim query filters by kind); the lanes share
+the pool, the LISTEN connection, the heartbeats and the shutdown below. Configure
+them with CUTLINE_WORKER_LIGHT_KINDS / _LIGHT_CONCURRENCY / _HEAVY_CONCURRENCY; every
+handled kind that isn't light is heavy.
+
+How it waits for work. One claimer loop claims a job whenever a lane has a free slot. When
 there is nothing to claim it sleeps with exponential backoff (50 ms doubling to
 `idle_poll_max_seconds`, 5 s by default), and a dedicated asyncpg connection LISTENs
 on `JOBS_CHANNEL`, which `enqueue` notifies on commit, so a new job wakes the loop at
@@ -55,7 +64,9 @@ import signal
 import socket
 import sys
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 import asyncpg
 from pydantic import Field
@@ -96,19 +107,48 @@ _CANCEL_WAIT_SECONDS = 5.0
 _LISTEN_RETRY_SECONDS = 5.0
 
 
+DEFAULT_LIGHT_KINDS: tuple[JobKind, ...] = ("probe", "peaks")
+
+
 class WorkerSettings(BaseSettings):
     """Runner tuning from CUTLINE_WORKER_* environment variables."""
 
     model_config = SettingsConfigDict(env_prefix="CUTLINE_WORKER_", env_file=".env", extra="ignore")
 
-    # Whisper is CPU-bound, so one job at a time per process is the default.
-    concurrency: int = Field(default=1, ge=1)
+    # The light lane: quick ffmpeg jobs that must not wait behind a transcription.
+    # Env: CUTLINE_WORKER_LIGHT_KINDS='["probe","peaks"]' (JSON list).
+    light_kinds: list[JobKind] = Field(default_factory=lambda: list(DEFAULT_LIGHT_KINDS))
+    light_concurrency: int = Field(default=2, ge=1)
+    # The heavy lane: every other kind. Whisper and the export render are CPU-bound, so
+    # one at a time per process is the default.
+    heavy_concurrency: int = Field(default=1, ge=1)
     lease_seconds: int = Field(default=DEFAULT_LEASE_SECONDS, ge=1)
     grace_seconds: float = Field(default=30.0, ge=0)
     idle_poll_max_seconds: float = Field(default=5.0, gt=0)
     cancel_wait_seconds: float = Field(default=_CANCEL_WAIT_SECONDS, ge=0)
     # How often the stuck-media backstop runs (cutline_worker.handlers.fail_stuck_media).
     maintenance_interval_seconds: float = Field(default=300.0, gt=0)
+
+
+@dataclass(frozen=True)
+class Lane:
+    """A set of job kinds with its own concurrency limit."""
+
+    name: str
+    kinds: frozenset[JobKind]
+    concurrency: int
+
+
+def lanes_from_settings(ws: WorkerSettings, kinds: Sequence[JobKind]) -> list[Lane]:
+    """Split the handled kinds into the light lane (ws.light_kinds) and the heavy lane (the rest).
+
+    A lane with no handled kinds is left out, so a worker that only handles light
+    kinds has one lane.
+    """
+    light = frozenset(k for k in kinds if k in ws.light_kinds)
+    heavy = frozenset(k for k in kinds if k not in light)
+    lanes = [Lane("light", light, ws.light_concurrency), Lane("heavy", heavy, ws.heavy_concurrency)]
+    return [lane for lane in lanes if lane.kinds]
 
 
 def s3_storage(settings: Settings) -> Storage:
@@ -138,6 +178,7 @@ class Worker:
         handlers: Mapping[JobKind, Handler],
         dsn: str | None = None,
         concurrency: int = 1,
+        lanes: Sequence[Lane] | None = None,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         grace_seconds: float = 30.0,
         idle_poll_max_seconds: float = 5.0,
@@ -155,7 +196,12 @@ class Worker:
         self.storage = storage
         self.handlers = dict(handlers)
         self.dsn = dsn or settings.database_url
-        self.concurrency = concurrency
+        # Without explicit lanes, one lane runs every handled kind `concurrency` at a time.
+        self.lanes = (
+            list(lanes) if lanes is not None else [Lane("all", frozenset(self.handlers), concurrency)]
+        )
+        _check_lanes(self.lanes, set(self.handlers))
+        self.concurrency = sum(lane.concurrency for lane in self.lanes)
         self.lease_seconds = lease_seconds
         self.grace_seconds = grace_seconds
         self.idle_poll_max_seconds = idle_poll_max_seconds
@@ -168,6 +214,7 @@ class Worker:
         self.name = name or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._claims = 0
         self._tasks: dict[asyncio.Task[None], tuple[ClaimedJob, str]] = {}
+        self._lane_running: Counter[str] = Counter()
         self.abandoned = 0  # handlers that ignored cancellation at shutdown
         self._wake = asyncio.Event()
         self._stopping = False
@@ -199,25 +246,34 @@ class Worker:
     # --- the loop --------------------------------------------------------------------
 
     async def run(self) -> None:
-        kinds: list[JobKind] = sorted(self.handlers)
-        if not kinds:
+        if not self.handlers:
             log.error("no job handlers registered; nothing to do")
             return
-        log.info("worker %s: kinds=%s concurrency=%d", self.name, ",".join(kinds), self.concurrency)
+        described = (
+            f"{lane.name} lane {','.join(sorted(lane.kinds))} x{lane.concurrency}" for lane in self.lanes
+        )
+        log.info("worker %s: %s", self.name, "; ".join(described))
         backoff = self.idle_poll_min_seconds
         upkeep = asyncio.create_task(self._maintain(), name="maintenance") if self.maintenance else None
         try:
             await self._ensure_listening()
             while not self._stopping:
-                if len(self._tasks) >= self.concurrency:
+                free = [lane for lane in self.lanes if self._lane_running[lane.name] < lane.concurrency]
+                if not free:
                     self._wake.clear()
                     await self._wake.wait()  # a job finished, or stop()
                     continue
                 # Clear before claiming so a NOTIFY that lands mid-claim isn't lost.
                 self._wake.clear()
-                claimed = await self._claim(kinds)
-                if claimed is not None:
-                    self._start(*claimed)
+                claimed_any = False
+                for lane in free:  # one claim per free lane per pass, so no lane starves another
+                    if self._stopping:
+                        break
+                    claimed = await self._claim(sorted(lane.kinds))
+                    if claimed is not None:
+                        self._start(lane, *claimed)
+                        claimed_any = True
+                if claimed_any:
                     backoff = self.idle_poll_min_seconds
                     continue
                 await self._ensure_listening()
@@ -252,12 +308,14 @@ class Worker:
             return None
         return None if job is None else (job, worker_id, sent)
 
-    def _start(self, job: ClaimedJob, worker_id: str, leased_at: float) -> None:
+    def _start(self, lane: Lane, job: ClaimedJob, worker_id: str, leased_at: float) -> None:
         task = asyncio.create_task(self._execute(job, worker_id, leased_at), name=f"job-{job.id}")
         self._tasks[task] = (job, worker_id)
+        self._lane_running[lane.name] += 1
 
         def done(t: asyncio.Task[None]) -> None:
-            self._tasks.pop(t, None)
+            if self._tasks.pop(t, None) is not None:
+                self._lane_running[lane.name] -= 1
             self._wake.set()
 
         task.add_done_callback(done)
@@ -459,6 +517,23 @@ class Worker:
                 await asyncio.wait_for(conn.close(), 5)
 
 
+def _check_lanes(lanes: Sequence[Lane], handled: set[JobKind]) -> None:
+    """Every handled kind is in exactly one lane, and every lane can run something."""
+    seen: set[JobKind] = set()
+    for lane in lanes:
+        if lane.concurrency < 1:
+            raise ValueError(f"lane {lane.name}: concurrency must be at least 1")
+        if not lane.kinds:
+            raise ValueError(f"lane {lane.name} has no kinds")
+        if lane.kinds & seen:
+            raise ValueError(f"lane {lane.name} repeats kinds {sorted(lane.kinds & seen)}")
+        if not lane.kinds <= handled:
+            raise ValueError(f"lane {lane.name} has kinds with no handler: {sorted(lane.kinds - handled)}")
+        seen |= lane.kinds
+    if seen != handled:
+        raise ValueError(f"kinds in no lane: {sorted(handled - seen)}")
+
+
 def _cancelling() -> bool:
     """True if the current task itself is being cancelled (shutdown), not just its handler."""
     task = asyncio.current_task()
@@ -496,6 +571,7 @@ async def serve(
         handlers = media.HANDLERS
         on_dead = on_dead or media.on_dead
         maintenance = maintenance or media.media_upkeep(s)
+    lanes = lanes_from_settings(ws, sorted(handlers))
     try:
         storage = (storage_factory or s3_storage)(s)
     except Exception as exc:
@@ -508,12 +584,12 @@ async def serve(
             s.s3_endpoint_url or "the default AWS endpoint",
         )
     try:
-        # Each running job may hold one connection for its handler and one for a
-        # heartbeat, plus one for the claimer.
+        # Each running job (in every lane) may hold one connection for its handler and
+        # one for a heartbeat, plus one for the claimer.
         pool = await asyncpg.create_pool(
             dsn=s.database_url,
             min_size=1,
-            max_size=max(s.db_pool_max_size, 2 * ws.concurrency + 2),
+            max_size=max(s.db_pool_max_size, 2 * sum(lane.concurrency for lane in lanes) + 2),
             command_timeout=30,
         )
     except (OSError, TimeoutError, asyncpg.PostgresError) as exc:
@@ -525,7 +601,7 @@ async def serve(
         settings=s,
         storage=storage,
         handlers=handlers,
-        concurrency=ws.concurrency,
+        lanes=lanes,
         lease_seconds=ws.lease_seconds,
         grace_seconds=ws.grace_seconds,
         idle_poll_max_seconds=ws.idle_poll_max_seconds,

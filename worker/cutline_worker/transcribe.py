@@ -35,6 +35,7 @@ from typing import Any, Protocol
 import numpy as np
 import numpy.typing as npt
 
+from cutline_core import queue
 from cutline_core.media import (
     FFMPEG,
     PROTOCOL_ARGS,
@@ -485,6 +486,7 @@ def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transc
             except MediaCheckError as exc:
                 log.info("transcribe: media %s rejected: %s", media_id, exc.code)
                 async with ctx.pool.acquire() as conn, conn.transaction():
+                    await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
                     await fail_media(conn, ctx.storage, media_id, exc.message)
                 raise PermanentJobError(exc.message) from exc
             except Exception:
@@ -499,6 +501,7 @@ def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transc
         # (only possible if something outside this handler changed it back).
         log.info("transcribe: job %s already wrote transcript %s", ctx.job.id, existing.id)
         async with ctx.pool.acquire() as conn, conn.transaction():
+            await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
             ready = await media_worker.mark_ready(conn, media_id)
             if ready is not None:
                 await publish_media(conn, ctx.storage, ready)
@@ -526,6 +529,7 @@ async def _transcribe_and_store(
     validate_words(result.words, media.duration_ms)  # a bug here must not reach the db
 
     async with ctx.pool.acquire() as conn, conn.transaction():
+        await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
         locked = await media_worker.get_media(conn, media.id, for_update=True)
         if locked is None or locked.state != "transcribing":
             log.info("transcribe: media %s changed state while transcribing; not writing", media.id)

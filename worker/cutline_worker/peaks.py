@@ -18,6 +18,7 @@ from uuid import UUID
 import numpy as np
 import numpy.typing as npt
 
+from cutline_core import queue
 from cutline_core.media import (
     FFMPEG,
     MediaCheckError,
@@ -189,12 +190,14 @@ async def peaks_handler(ctx: JobContext) -> None:
             data = await compute_peaks(src, duration_ms=media.duration_ms)
         except MediaCheckError as exc:
             async with ctx.pool.acquire() as conn, conn.transaction():
+                await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
                 await fail_media(conn, ctx.storage, media_id, exc.message)
             raise PermanentJobError(exc.message) from exc
 
     key = peaks_key(media_id)
     await ctx.storage.put_bytes(key, data, content_type=CONTENT_TYPE)
     async with ctx.pool.acquire() as conn, conn.transaction():
+        await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
         updated = await media_worker.set_peaks_key(conn, media_id, key)
         if updated is not None:
             await publish_media(conn, ctx.storage, updated)

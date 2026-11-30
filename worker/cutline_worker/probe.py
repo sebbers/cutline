@@ -8,6 +8,12 @@ State machine for one media row (all transitions are conditional updates):
     uploaded --probe--> probing --probe ok--> transcribing --transcribe--> ready
         \\                  \\--C7 check fails--> failed
          peaks sets peaks_key whenever it finishes; it never changes the state.
+
+Fencing: every transaction that writes a handler's result starts with
+`queue.assert_held`, which locks the job row (so it can't be reclaimed until the
+commit) and raises LeaseLostError if another worker owns the job now. The lock order
+is therefore always job row, then media row, the same as queue.fail/claim calling the
+on_dead hook. These transactions only do database work: no storage or ffmpeg calls.
 """
 
 from __future__ import annotations
@@ -82,6 +88,7 @@ async def probe_handler(ctx: JobContext) -> None:
     media_id = media_id_from_payload(ctx.job.payload)
 
     async with ctx.pool.acquire() as conn, conn.transaction():
+        await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
         media = await media_worker.get_media(conn, media_id, for_update=True)
         if media is None:
             raise PermanentJobError(f"media {media_id} does not exist")
@@ -112,6 +119,7 @@ async def probe_handler(ctx: JobContext) -> None:
     except MediaCheckError as exc:
         log.info("probe: media %s rejected: %s", media_id, exc.code)
         async with ctx.pool.acquire() as conn, conn.transaction():
+            await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
             await fail_media(conn, ctx.storage, media_id, exc.message)
         raise PermanentJobError(exc.message) from exc
     except Exception:
@@ -123,6 +131,7 @@ async def probe_handler(ctx: JobContext) -> None:
         raise
 
     async with ctx.pool.acquire() as conn, conn.transaction():
+        await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
         done = await media_worker.finish_probe(conn, media_id, result)
         if done is None:
             log.info("probe: media %s left 'probing' while we worked; not advancing it", media_id)

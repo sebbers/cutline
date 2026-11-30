@@ -123,9 +123,12 @@ class World:
         )
 
     async def job(self, kind: JobKind) -> uuid.UUID:
-        """A jobs row (transcripts.job_id references it). Inserted directly: the queue is Track B's."""
+        """A running jobs row held by worker "test" (handlers fence on it with assert_held)."""
         job_id: uuid.UUID = await self.pool.fetchval(
-            "INSERT INTO jobs (kind, project_id) VALUES ($1, $2) RETURNING id", kind, self.project_id
+            """INSERT INTO jobs (kind, project_id, state, attempts, max_attempts, locked_by, lease_until)
+               VALUES ($1, $2, 'running', 1, 3, 'test', now() + interval '1 hour') RETURNING id""",
+            kind,
+            self.project_id,
         )
         return job_id
 
@@ -194,7 +197,7 @@ def test_handlers_are_registered() -> None:
 
 
 async def test_probe_writes_fields_and_queues_followups(speech: World, rec: Recorder) -> None:
-    await probe_handler(speech.ctx("probe", uuid.uuid4()))
+    await probe_handler(speech.ctx("probe", await speech.job("probe")))
     m = await speech.media()
     assert m.state == "transcribing"
     assert m.duration_ms is not None and abs(m.duration_ms - 9276) <= 30
@@ -211,10 +214,10 @@ async def test_probe_writes_fields_and_queues_followups(speech: World, rec: Reco
 
 
 async def test_probe_rerun_after_success_only_requeues(speech: World, rec: Recorder) -> None:
-    await probe_handler(speech.ctx("probe", uuid.uuid4()))
+    await probe_handler(speech.ctx("probe", await speech.job("probe")))
     rec.enqueued.clear()
     rec.events.clear()
-    await probe_handler(speech.ctx("probe", uuid.uuid4()))
+    await probe_handler(speech.ctx("probe", await speech.job("probe")))
     assert (await speech.media()).state == "transcribing"
     assert [j["dedupe_key"] for j in rec.enqueued] == [
         f"transcribe:{speech.media_id}",
@@ -225,7 +228,7 @@ async def test_probe_rerun_after_success_only_requeues(speech: World, rec: Recor
 
 async def test_probe_rerun_after_crash_while_probing(speech: World, rec: Recorder) -> None:
     await speech.set_state("probing")
-    await probe_handler(speech.ctx("probe", uuid.uuid4(), attempts=2))
+    await probe_handler(speech.ctx("probe", await speech.job("probe"), attempts=2))
     assert (await speech.media()).state == "transcribing"
     assert rec.states() == ["transcribing"]
 
@@ -234,7 +237,7 @@ async def test_probe_rejects_non_media_whatever_the_client_said(pool: asyncpg.Po
     w = await make_world(pool, b"<html>not a video</html>" * 50, mime="video/mp4")
     try:
         with pytest.raises(PermanentJobError, match="isn't a media file"):
-            await probe_handler(w.ctx("probe", uuid.uuid4()))
+            await probe_handler(w.ctx("probe", await w.job("probe")))
         m = await w.media()
         assert m.state == "failed" and m.error == "This file isn't a media file we can read."
         assert m.duration_ms is None
@@ -248,7 +251,9 @@ async def test_probe_rejects_non_media_whatever_the_client_said(pool: asyncpg.Po
 
 async def test_probe_rejects_too_long(speech: World, rec: Recorder) -> None:
     with pytest.raises(PermanentJobError):
-        await probe_handler(speech.ctx("probe", uuid.uuid4(), settings=Settings(max_duration_ms=5000)))
+        await probe_handler(
+            speech.ctx("probe", await speech.job("probe"), settings=Settings(max_duration_ms=5000))
+        )
     m = await speech.media()
     assert m.state == "failed" and m.error is not None and "longer than" in m.error
     assert rec.enqueued == []
@@ -262,19 +267,21 @@ async def test_probe_checks_size_before_downloading(
 
     monkeypatch.setattr(speech.storage, "download_to_file", no_download)
     with pytest.raises(PermanentJobError, match="larger than"):
-        await probe_handler(speech.ctx("probe", uuid.uuid4(), settings=Settings(max_upload_bytes=1000)))
+        await probe_handler(
+            speech.ctx("probe", await speech.job("probe"), settings=Settings(max_upload_bytes=1000))
+        )
     assert (await speech.media()).state == "failed"
 
 
 async def test_probe_does_nothing_for_failed_media(speech: World, rec: Recorder) -> None:
     await speech.set_state("failed", error="earlier")
-    await probe_handler(speech.ctx("probe", uuid.uuid4()))
+    await probe_handler(speech.ctx("probe", await speech.job("probe")))
     assert (await speech.media()).error == "earlier"
     assert rec.events == [] and rec.enqueued == []
 
 
 async def test_probe_bad_payload_is_permanent(speech: World) -> None:
-    ctx = speech.ctx("probe", uuid.uuid4())
+    ctx = speech.ctx("probe", await speech.job("probe"))
     bad = JobContext(
         job=ClaimedJob(ctx.job.id, "probe", {"media_id": "nope"}, 1, 3, None),
         pool=ctx.pool,
@@ -290,10 +297,10 @@ async def test_probe_bad_payload_is_permanent(speech: World) -> None:
 
 
 async def test_peaks_uploads_file_and_sets_key_idempotently(speech: World, rec: Recorder) -> None:
-    await probe_handler(speech.ctx("probe", uuid.uuid4()))
+    await probe_handler(speech.ctx("probe", await speech.job("probe")))
     rec.events.clear()
     for _ in range(2):
-        await peaks_handler(speech.ctx("peaks", uuid.uuid4()))
+        await peaks_handler(speech.ctx("peaks", await speech.job("peaks")))
     key = peaks_key(speech.media_id)
     m = await speech.media()
     assert m.peaks_key == key and m.state == "transcribing"
@@ -310,7 +317,7 @@ async def test_peaks_uploads_file_and_sets_key_idempotently(speech: World, rec: 
 
 async def test_peaks_skips_failed_media(speech: World, rec: Recorder) -> None:
     await speech.set_state("failed", error="x")
-    await peaks_handler(speech.ctx("peaks", uuid.uuid4()))
+    await peaks_handler(speech.ctx("peaks", await speech.job("peaks")))
     assert (await speech.media()).peaks_key is None
     assert not any(k.startswith("peaks/") for k in speech.storage.objects)
 
@@ -520,7 +527,7 @@ def _media_event_fields(ev: Mapping[str, Any]) -> set[str]:
 
 
 async def test_events_are_media_events_with_ids_not_transcripts(speech: World, rec: Recorder) -> None:
-    await probe_handler(speech.ctx("probe", uuid.uuid4()))
+    await probe_handler(speech.ctx("probe", await speech.job("probe")))
     handler = make_transcribe_handler(lambda s: ScriptedFake(MESSY * 200))
     await handler(speech.ctx("transcribe", await speech.job("transcribe")))
     for _, ev, _ in rec.events:
@@ -538,10 +545,10 @@ async def test_probe_storage_error_retries_then_fails_on_last_attempt(
 
     monkeypatch.setattr(speech.storage, "download_to_file", flaky)
     with pytest.raises(ConnectionError):
-        await probe_handler(speech.ctx("probe", uuid.uuid4(), attempts=1))
+        await probe_handler(speech.ctx("probe", await speech.job("probe"), attempts=1))
     assert (await speech.media()).state == "probing"  # retryable: left for the next attempt
     with pytest.raises(ConnectionError):
-        await probe_handler(speech.ctx("probe", uuid.uuid4(), attempts=3))
+        await probe_handler(speech.ctx("probe", await speech.job("probe"), attempts=3))
     m = await speech.media()
     assert m.state == "failed" and m.error == "We couldn't process this upload. Please try again."
     assert rec.enqueued == []
@@ -608,7 +615,9 @@ async def test_lying_container_passes_probe_but_decodes_are_capped(liar: World, 
 
 
 async def test_lying_container_is_stored_with_its_measured_duration(liar: World, rec: Recorder) -> None:
-    await probe_handler(liar.ctx("probe", uuid.uuid4(), settings=Settings(max_duration_ms=300_000)))
+    await probe_handler(
+        liar.ctx("probe", await liar.job("probe"), settings=Settings(max_duration_ms=300_000))
+    )
     m = await liar.media()
     assert m.state == "transcribing"
     assert m.duration_ms is not None and abs(m.duration_ms - 120_000) <= 50  # not the claimed 10 s
@@ -617,7 +626,9 @@ async def test_lying_container_is_stored_with_its_measured_duration(liar: World,
 async def test_lying_container_over_the_limit_is_rejected_too_long(liar: World, rec: Recorder) -> None:
     # The header claims 10 s, well under the 60 s limit; the audio is 120 s.
     with pytest.raises(PermanentJobError, match="longer than the 1 minute limit"):
-        await probe_handler(liar.ctx("probe", uuid.uuid4(), settings=Settings(max_duration_ms=60_000)))
+        await probe_handler(
+            liar.ctx("probe", await liar.job("probe"), settings=Settings(max_duration_ms=60_000))
+        )
     m = await liar.media()
     assert m.state == "failed" and m.duration_ms is None
     assert rec.enqueued == []
@@ -637,7 +648,7 @@ async def test_decode_disagreeing_with_the_stored_duration_fails_permanently(
 
     await liar.set_state("transcribing", error=None)  # peaks may run before transcribe fails it
     with pytest.raises(PermanentJobError):
-        await peaks_handler(liar.ctx("peaks", uuid.uuid4()))
+        await peaks_handler(liar.ctx("peaks", await liar.job("peaks")))
     assert (await liar.media()).state == "failed"
     assert not any(k.startswith("peaks/") for k in liar.storage.objects)
 
@@ -656,7 +667,7 @@ async def test_same_transcribe_job_twice_at_once_gives_one_transcript(speech: Wo
 
 
 async def test_probe_twice_at_once_advances_once(speech: World, rec: Recorder) -> None:
-    await asyncio.gather(*(probe_handler(speech.ctx("probe", uuid.uuid4())) for _ in range(2)))
+    await asyncio.gather(*[probe_handler(speech.ctx("probe", await speech.job("probe"))) for _ in range(2)])
     m = await speech.media()
     assert m.state == "transcribing" and m.duration_ms is not None
     assert rec.states().count("transcribing") == 1
@@ -766,3 +777,53 @@ async def test_cancel_mid_ffmpeg_kills_it_and_leaves_no_state(
     assert await speech.transcript_count() == 0 and fake.calls == 0
     assert rec.events == []
     assert not any(k.startswith("peaks/") for k in speech.storage.objects)
+
+
+# --- fencing: a handler whose lease was taken over writes nothing ------------------------
+
+
+class StealingFake(ScriptedFake):
+    """Hands the job to another worker while 'transcribing', as an expired lease would."""
+
+    def __init__(self, pool_dsn: str, job_id: uuid.UUID) -> None:
+        super().__init__(MESSY)
+        self.dsn, self.job_id = pool_dsn, job_id
+
+    def transcribe(self, audio: npt.NDArray[np.float32]) -> ChunkTranscript:
+        async def steal() -> None:
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                await conn.execute("UPDATE jobs SET locked_by = 'other' WHERE id = $1", self.job_id)
+            finally:
+                await conn.close()
+
+        asyncio.run(steal())  # runs in the worker thread, which has no event loop
+        return super().transcribe(audio)
+
+
+async def test_transcribe_after_losing_the_lease_writes_nothing(speech: World, rec: Recorder) -> None:
+    await ready_for_transcribe(speech)
+    job_id = await speech.job("transcribe")
+    handler = make_transcribe_handler(lambda s: StealingFake(get_settings().database_url, job_id))
+    with pytest.raises(queue.LeaseLostError):
+        await handler(speech.ctx("transcribe", job_id))
+    assert await speech.transcript_count() == 0
+    assert (await speech.media()).state == "transcribing"
+    assert rec.events == []
+
+
+async def test_probe_and_peaks_after_losing_the_lease_write_nothing(speech: World, rec: Recorder) -> None:
+    # probe: the first transaction (uploaded -> probing) is fenced too.
+    job_id = await speech.job("probe")
+    await speech.pool.execute("UPDATE jobs SET locked_by = 'other' WHERE id = $1", job_id)
+    with pytest.raises(queue.LeaseLostError):
+        await probe_handler(speech.ctx("probe", job_id))
+    assert (await speech.media()).state == "uploaded"
+
+    await speech.set_state("transcribing", duration_ms=9276, sample_rate=16000, has_video=False)
+    job_id = await speech.job("peaks")
+    await speech.pool.execute("UPDATE jobs SET state = 'dead', finished_at = now() WHERE id = $1", job_id)
+    with pytest.raises(queue.LeaseLostError):
+        await peaks_handler(speech.ctx("peaks", job_id))
+    assert (await speech.media()).peaks_key is None
+    assert rec.events == []

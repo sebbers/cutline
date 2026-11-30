@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -39,8 +40,10 @@ from cutline_core.queries import media_worker
 from cutline_core.queue import ClaimedJob, JobContext
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage
+from cutline_core.timeline import Cut, PauseCut, Word, WordCut, compute_timeline
 from cutline_worker import peaks as peaks_mod
 from cutline_worker import transcribe as transcribe_mod
+from cutline_worker.export import export_handler
 from cutline_worker.peaks import compute_peaks, parse_peaks, peaks_handler
 from cutline_worker.probe import probe_handler
 from cutline_worker.transcribe import ChunkTranscript, RawWord, make_transcribe_handler, transcribe_file
@@ -64,18 +67,32 @@ def loud_span_ms(samples: npt.NDArray[np.float32], rate: int) -> tuple[float, fl
     return idx[0] * 1000 / rate, (idx[-1] + 1) * 1000 / rate
 
 
+def loud_runs_ms(
+    samples: npt.NDArray[np.float32], rate: int, *, min_gap_ms: int = 50
+) -> list[tuple[float, float]]:
+    """Every loud run (runs closer than `min_gap_ms` merge), in ms from the first sample."""
+    idx = np.nonzero(np.abs(samples) > LOUD)[0]
+    runs: list[list[int]] = []
+    for i in idx.tolist():
+        if runs and i - runs[-1][1] < min_gap_ms * rate // 1000:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    return [(a * 1000 / rate, (b + 1) * 1000 / rate) for a, b in runs]
+
+
 class BurstTranscriber:
-    """A fake model that reports one word per chunk where it hears the burst, in seconds
-    relative to the audio it was handed, exactly as a real model would."""
+    """A fake model that reports one word per burst it hears, in seconds relative to the
+    audio it was handed, exactly as a real model would."""
 
     model_name = "fake-burst"
 
     def transcribe(self, audio: npt.NDArray[np.float32]) -> ChunkTranscript:
-        span = loud_span_ms(audio, 16000)
-        if span is None:
-            return ChunkTranscript(words=[], language="en")
-        start, end = span
-        return ChunkTranscript(words=[RawWord(" beep", start / 1000, end / 1000, 0.99)], language="en")
+        words = [
+            RawWord(f" beep{i}", start / 1000, end / 1000, 0.99)
+            for i, (start, end) in enumerate(loud_runs_ms(audio, 16000))
+        ]
+        return ChunkTranscript(words=words, language="en")
 
 
 def test_the_fixture_has_video_at_zero_and_audio_starting_late() -> None:
@@ -118,7 +135,7 @@ async def _check_pipeline(tmp_path: Path) -> None:
     result = await transcribe_file(
         FIXTURE, duration_ms=probed.duration_ms, transcriber=BurstTranscriber(), workdir=tmp_path
     )
-    assert [w.text for w in result.words] == ["beep"]
+    assert [w.text for w in result.words] == ["beep0"]
     word = result.words[0]
     assert abs(word.start_ms - BURST_MS[0]) <= TOLERANCE_MS, word
     assert abs(word.end_ms - BURST_MS[1]) <= TOLERANCE_MS, word
@@ -219,10 +236,13 @@ class Processed:
     words: list[asyncpg.Record]
     stored: bytes
     peaks: bytes | None
+    exports: list[bytes]  # the rendered m4a of each edit in `export_cuts`, in order
 
 
-async def run_handlers(data: bytes, monkeypatch: pytest.MonkeyPatch) -> Processed:
-    """probe -> transcribe -> peaks through the real handlers, against Postgres."""
+async def run_handlers(
+    data: bytes, monkeypatch: pytest.MonkeyPatch, export_cuts: Sequence[list[dict[str, int | str]]] = ()
+) -> Processed:
+    """probe -> transcribe -> peaks (-> an m4a export per edit) through the real handlers."""
 
     async def no_enqueue(*args: object, **kwargs: object) -> None:
         return None
@@ -248,7 +268,8 @@ async def run_handlers(data: bytes, monkeypatch: pytest.MonkeyPatch) -> Processe
         )
         await storage.put_bytes(key, data, content_type="video/mp4")
 
-        async def ctx(kind: JobKind) -> JobContext:
+        async def ctx(kind: JobKind, payload: dict[str, str] | None = None) -> JobContext:
+            payload = payload or {"media_id": str(media_id)}
             job_id = await pool.fetchval(
                 """INSERT INTO jobs (kind, project_id, payload, state, attempts, max_attempts, locked_by,
                                      lease_until)
@@ -256,12 +277,12 @@ async def run_handlers(data: bytes, monkeypatch: pytest.MonkeyPatch) -> Processe
                    RETURNING id""",
                 kind,
                 project_id,
-                json.dumps({"media_id": str(media_id)}),
+                json.dumps(payload),
             )
             job = ClaimedJob(
                 id=job_id,
                 kind=kind,
-                payload={"media_id": str(media_id)},
+                payload=payload,
                 attempts=1,
                 max_attempts=3,
                 project_id=project_id,
@@ -283,7 +304,31 @@ async def run_handlers(data: bytes, monkeypatch: pytest.MonkeyPatch) -> Processe
         )
         assert await storage.get_bytes(key) == stored_after_probe  # only probe writes the source
         peaks = await storage.get_bytes(row.peaks_key) if row.peaks_key else None
-        return Processed(row=row, words=list(words), stored=stored_after_probe, peaks=peaks)
+
+        exports: list[bytes] = []
+        transcript_id = await pool.fetchval("SELECT id FROM transcripts WHERE media_id = $1", media_id)
+        for revision, cuts in enumerate(export_cuts, start=1):
+            await pool.execute(
+                """INSERT INTO edits (project_id, revision, base_transcript_version, transcript_id, cuts)
+                   VALUES ($1, $2, 1, $3, $4::jsonb)""",
+                project_id,
+                revision,
+                transcript_id,
+                json.dumps(cuts),
+            )
+            export_id = await pool.fetchval(
+                """INSERT INTO exports (project_id, revision, format, captions, aspect)
+                   VALUES ($1, $2, 'm4a', 'none', 'source') RETURNING id""",
+                project_id,
+                revision,
+            )
+            await export_handler(await ctx("export", {"export_id": str(export_id)}))
+            export_key = await pool.fetchval(
+                "SELECT storage_key FROM exports WHERE id = $1 AND state = 'ready'", export_id
+            )
+            assert export_key is not None
+            exports.append(await storage.get_bytes(export_key))
+        return Processed(row=row, words=list(words), stored=stored_after_probe, peaks=peaks, exports=exports)
     finally:
         await pool.execute("DELETE FROM users WHERE id = $1", user_id)
         await pool.close()
@@ -425,3 +470,120 @@ async def test_probe_stores_the_normalized_file_and_the_transcript_matches_it(
     assert len(done.words) == 1
     assert abs(done.words[0]["start_ms"] - LATE_CONTAINER_BURST_MS[0]) <= TOLERANCE_MS
     assert abs(done.words[0]["end_ms"] - LATE_CONTAINER_BURST_MS[1]) <= TOLERANCE_MS
+
+
+# --- one clock for transcript, peaks AND export ------------------------------------------
+#
+# `audio_gap_300ms.mp4` / `audio_gap_50ms.mp4`: 4 s of video and a mono AAC track with a
+# 1 kHz burst at 0.5-0.6 s and one at 2.0-2.2 s of its samples, whose timestamps jump by
+# 300 ms (50 ms) at 1.0 s (a dropped stretch, as in some screen recordings). Made with:
+#
+#     ffmpeg -f lavfi -i "color=c=gray:s=64x64:r=25:d=4" \
+#       -f lavfi -i "aevalsrc='0.5*sin(2*PI*1000*t)*(between(t,0.5,0.6)+between(t,2,2.2))':s=48000:d=3.5" \
+#       -filter_complex "[1:a]asetnsamples=n=1024,asetpts='PTS+if(gte(T,1),0.3/TB,0)'[a]" \
+#       -map 0:v -map "[a]" -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p \
+#       -c:a aac -b:a 48k -ac 1 -map_metadata -1 -fflags +bitexact \
+#       -flags:v +bitexact -flags:a +bitexact audio_gap_300ms.mp4
+#
+# Chrome plays the second burst at currentTime 2.000 s for both (it ignores the jump:
+# sample count after the first frame), so that is the clock (`audio_clock_filters`).
+
+CLOCK_CASES = {
+    # fixture: the bursts' container times (ms), as Chrome plays them
+    "late_audio_burst.mp4": [(1278, 1478)],
+    "late_container_burst.mp4": [(1021, 1221)],
+    "audio_gap_300ms.mp4": [(500, 600), (2000, 2200)],
+    "audio_gap_50ms.mp4": [(500, 600), (2000, 2200)],
+}
+# AAC around a hard-edged burst, plus the export's 5 ms fades at a cut.
+EXPORT_TOLERANCE_MS = 15
+
+
+def _decode_m4a(data: bytes, tmp: Path) -> npt.NDArray[np.float32]:
+    path = tmp / f"export-{uuid4().hex}.m4a"
+    path.write_bytes(data)
+    out = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    ).stdout
+    return (np.frombuffer(out, dtype="<i2") / 32768).astype(np.float32)
+
+
+def test_one_clock_filter_is_used_everywhere() -> None:
+    from cutline_worker import export as export_mod
+
+    clock = core_media.audio_clock_filters()
+    assert clock in " ".join(core_media.audio_decode_args(16000))
+    plan = export_mod.RenderPlan(
+        fmt="m4a", kept=((0, 1000),), total_ms=1000, source_duration_ms=1000, frame=None, fps=None,
+        channels=1, burn_in=None,
+    )  # fmt: skip
+    assert export_mod.audio_lead(plan).startswith(clock + ",")
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("name", list(CLOCK_CASES))
+async def test_transcript_peaks_and_export_hear_each_burst_at_the_same_time(
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """For each fixture: every burst's transcript word and peaks sit at its container time
+    (as Chrome plays it); an export of the whole edit has each burst at that same time (the
+    export's input clock is the transcript's); and a second export with a cut has the kept
+    bursts exactly where the timeline puts them and nothing loud anywhere else. With two
+    bursts the cut removes the last burst's word (none of it may survive); with one, it cuts
+    the silence before the burst up to the padding (a clock off by the offset would clip
+    the burst or move it)."""
+    bursts = CLOCK_CASES[name]
+    data = (Path(__file__).parent / "fixtures" / name).read_bytes()
+    n = len(bursts)
+    if n > 1:
+        second: list[dict[str, int | str]] = [{"kind": "words", "start_word": n - 1, "end_word": n}]
+        second_cuts: list[Cut] = [WordCut(n - 1, n)]
+    else:
+        lo, hi = 100, bursts[0][0] - 60
+        second = [{"kind": "pause", "gap": 0, "start_ms": lo, "end_ms": hi}]
+        second_cuts = [PauseCut(0, lo, hi)]
+    done = await run_handlers(data, monkeypatch, export_cuts=[[], second])
+
+    # The transcript and the peaks.
+    assert len(done.words) == n, done.words
+    for w, (start, end) in zip(done.words, bursts, strict=True):
+        assert abs(w["start_ms"] - start) <= TOLERANCE_MS, (name, dict(w))
+        assert abs(w["end_ms"] - end) <= TOLERANCE_MS, (name, dict(w))
+    assert done.peaks is not None
+    bucket_ms, _, _, pairs = parse_peaks(done.peaks)
+    loud = (pairs[:, 1] > LOUD * 32768).astype(np.float32)
+    peak_runs = loud_runs_ms(loud, 1000 // bucket_ms)
+    assert len(peak_runs) == n, peak_runs
+    for (ps, pe), (start, end) in zip(peak_runs, bursts, strict=True):
+        assert abs(ps - start) <= bucket_ms + TOLERANCE_MS and abs(pe - end) <= bucket_ms + TOLERANCE_MS
+
+    # The whole edit, exported: the export's input clock puts each burst where the words are.
+    whole = _decode_m4a(done.exports[0], tmp_path)
+    assert done.row.duration_ms is not None
+    assert abs(whole.size / 16 - done.row.duration_ms) <= 10  # C4, m4a: within 10 ms
+    runs = loud_runs_ms(whole, 16000)
+    assert len(runs) == n, runs
+    for (rs, re_), w in zip(runs, done.words, strict=True):
+        assert abs(rs - w["start_ms"]) <= EXPORT_TOLERANCE_MS, (name, runs, dict(w))
+        assert abs(re_ - w["end_ms"]) <= EXPORT_TOLERANCE_MS, (name, runs, dict(w))
+
+    # The edit with a cut: the loud samples are exactly the kept bursts at their edited times.
+    words = [Word(i, w["start_ms"], w["end_ms"]) for i, w in enumerate(done.words)]
+    kept_words = words[: n - 1] if n > 1 else words
+    tl = compute_timeline(words, done.row.duration_ms, second_cuts)
+    cut = _decode_m4a(done.exports[1], tmp_path)
+    assert abs(cut.size / 16 - tl.total_ms) <= 10
+    runs = loud_runs_ms(cut, 16000)
+    assert len(runs) == len(kept_words), (name, runs)
+    for (rs, re_), kw in zip(runs, kept_words, strict=True):
+        assert abs(rs - tl.source_to_edited(kw.start_ms)) <= EXPORT_TOLERANCE_MS, (name, runs)
+        assert abs(re_ - tl.source_to_edited(kw.end_ms)) <= EXPORT_TOLERANCE_MS, (name, runs)
+    allowed = np.zeros(cut.size, dtype=bool)
+    for kw in kept_words:
+        a = tl.source_to_edited(kw.start_ms) - EXPORT_TOLERANCE_MS
+        b = tl.source_to_edited(kw.end_ms) + EXPORT_TOLERANCE_MS
+        allowed[max(0, a * 16) : b * 16] = True
+    assert float(np.abs(cut[~allowed]).max(initial=0.0)) < 0.01, name

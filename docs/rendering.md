@@ -10,9 +10,9 @@ agents and tests.
 
 All times are on the **container clock**: 0 is the start of the file, the same clock as
 ffmpeg's filter graph and the browser's `currentTime`. The transcript, peaks and timeline
-use it too: from the Phase 3 integration on, transcribe and peaks pad the gap before an
-audio stream that starts late, so decoded sample 0 is container time 0. The render puts the source audio on that clock the
-same way (see "Audio" below). An audio stream starting more than 10 s after the container
+use it too: every audio path (transcribe, peaks, probe's measurement and this render)
+starts with the same filter chain, `cutline_core.media.audio_clock_filters()`, so decoded
+sample 0 is container time 0 everywhere (see "Audio" below and docs/timeline.md, "Clock"). An audio stream starting more than 10 s after the container
 is refused as a permanent error.
 
 ## Steps
@@ -45,9 +45,10 @@ One ffmpeg run decodes the source once and re-encodes (H.264 `veryfast` CRF 20 w
 VBV cap + AAC 160 kb/s for mp4; AAC for m4a). No stream copy: copy cuts can only fall on
 keyframes.
 
-**Audio, sample-accurate.** First the lead: `asetpts=N/SR/TB` (sample counting: decoded
-sample 0 is time 0), `adelay` by the probed start of the audio stream, in samples, when it
-starts after the container, and `apad` to the media's duration, so a kept range `[s, e)`
+**Audio, sample-accurate.** First the lead: `cutline_core.media.audio_clock_filters()`,
+the one clock rule that transcription, peaks and the duration measurement also use
+(docs/timeline.md, "Clock": silence before the first audio frame, then the sample count),
+and `apad` to the media's duration, so a kept range `[s, e)`
 always yields exactly `e - s` of audio. Then one `atrim=start:end` per kept range, each
 followed by `asetpts=PTS-STARTPTS` and a 5 ms `afade` in (when a cut precedes it) and out
 (when a cut follows), and one `concat=n=N:v=0:a=1`. The fades sit inside the kept range,

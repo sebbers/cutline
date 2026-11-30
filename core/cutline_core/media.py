@@ -127,18 +127,36 @@ def ffmpeg_input_args(path: Path) -> list[str]:
     return [*INPUT_SAFETY_ARGS, "-i", f"file:{path}"]
 
 
+def audio_clock_filters() -> str:
+    """THE clock rule for audio, as a filter chain: the one place it is written.
+
+    Every audio decode (`audio_decode_args`: probe's measurement, transcription, peaks)
+    and the export's audio chain start with it, so all of them hear the same sample at
+    the same time (docs/timeline.md, "Clock"). The rule is what Chrome plays:
+
+    - the first audio frame plays at its own container time (its timestamp after the
+      ffmpeg CLI has subtracted `format.start_time`); the gap before it is silence;
+    - after that, time is the **sample count**: a timestamp gap or overlap later in the
+      stream is ignored (Chrome plays the samples back to back; measured with 50 ms and
+      300 ms gaps).
+
+    `asetpts=N/SR/TB+STARTPTS` restamps every frame from the sample count, starting at
+    the first frame's own timestamp, so the stream has no internal gaps left. Then
+    `aresample=async=1:first_pts=0` pads the leading gap with silence to the sample
+    (it pads any leading gap, however small, from the timestamps). With contiguous
+    timestamps its later compensation has nothing to do (`min_hard_comp` is spelled out
+    at its default, 100 ms, so every caller gets the same filter; soft compensation stays
+    off). The leading pad happens whatever its size: first_pts isn't subject to it.
+    """
+    return "asetpts=N/SR/TB+STARTPTS,aresample=async=1:first_pts=0:min_hard_comp=0.1"
+
+
 def audio_decode_args(rate: int) -> list[str]:
     """Output arguments that decode the first audio stream to mono s16le at `rate`, on the
-    container clock: decoded sample 0 is container time 0 (docs/timeline.md, "Clock").
+    container clock (`audio_clock_filters`): decoded sample 0 is container time 0.
 
-    The ffmpeg CLI already shifts every timestamp so the container starts at 0 (it
-    subtracts `format.start_time`), but a raw PCM output ignores timestamps: it would
-    begin with the first decoded audio sample, wherever that lies. `aresample` with
-    `async=1:first_pts=0` pads the gap between container time 0 and the first audio
-    frame with silence, to the sample, from the frames' own timestamps (so an encoder's
-    priming, already in those timestamps, is accounted for exactly). `async=1` also fills
-    a gap of over 100 ms inside the stream, again matching the timestamps that `atrim`
-    and the browser use.
+    A raw PCM output ignores timestamps, so without the clock filters it would begin
+    with the first decoded audio sample, wherever that lies.
     """
     return [
         "-map",
@@ -147,7 +165,7 @@ def audio_decode_args(rate: int) -> list[str]:
         "-sn",
         "-dn",
         "-af",
-        f"aresample={rate}:async=1:first_pts=0",
+        f"{audio_clock_filters()},aresample={rate}",
         "-ac",
         "1",
         "-ar",

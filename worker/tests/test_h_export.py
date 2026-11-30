@@ -277,17 +277,17 @@ async def make_world(
     mime: str,
     has_video: bool,
     words: list[W] | None = None,
-    lead_ms: int = 0,
 ) -> World:
-    """A ready media row with a transcript. `lead_ms`: the audio starts that late in the
-    container, and the media's duration is on the container clock (lead + audio)."""
+    """A ready media row with a transcript. The media's duration is on the container clock
+    (docs/timeline.md, "Clock"): where the audio ends, a late start included."""
     storage = InMemoryStorage()
     key = f"media/{uuid.uuid4()}"
     await storage.put_bytes(key, data, content_type=mime)
     with tempfile.TemporaryDirectory(prefix="cutline-h-test-") as tmp:
         src = Path(tmp) / "src"
         src.write_bytes(data)
-        duration_ms = lead_ms + await measure_audio_ms(src, cap_ms=10 * 60_000)  # what probe stores
+        # What probe stores: the end of the audio on the container clock (the lead included).
+        duration_ms = await measure_audio_ms(src, cap_ms=10 * 60_000)
     words = words if words is not None else make_words(duration_ms)
     user_id = await pool.fetchval(
         "INSERT INTO users (email) VALUES ($1) RETURNING id", f"h-{uuid.uuid4().hex}@example.com"
@@ -1189,9 +1189,9 @@ async def _review_world(pool: asyncpg.Pool, data: bytes, *, lead_ms: int = 0, pi
     with tempfile.TemporaryDirectory(prefix="cutline-h-test-") as tmp:
         src = Path(tmp) / "src"
         src.write_bytes(data)
-        duration = lead_ms + await measure_audio_ms(src, cap_ms=60_000)
+        duration = await measure_audio_ms(src, cap_ms=60_000)  # the lead included
     words = make_words(duration, pitch_ms=pitch_ms, lead_ms=max(80, lead_ms + 60))
-    return await make_world(pool, data, mime="video/quicktime", has_video=True, words=words, lead_ms=lead_ms)
+    return await make_world(pool, data, mime="video/quicktime", has_video=True, words=words)
 
 
 def _probe_streams(path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:

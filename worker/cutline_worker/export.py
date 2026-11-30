@@ -49,7 +49,15 @@ from cutline_core.captions import (
     to_webvtt,
 )
 from cutline_core.db import Conn
-from cutline_core.media import FFMPEG, FFPROBE, INPUT_SAFETY_ARGS, ffmpeg_input_args, measure_audio_ms
+from cutline_core.media import (
+    FFMPEG,
+    FFPROBE,
+    INPUT_SAFETY_ARGS,
+    MAX_AUDIO_OFFSET_MS,
+    audio_clock_filters,
+    ffmpeg_input_args,
+    measure_audio_ms,
+)
 from cutline_core.models.events import ExportEvent, ServerEvent
 from cutline_core.models.exports import AspectRatio, ExportFormat
 from cutline_core.models.jobs import Job
@@ -87,7 +95,7 @@ DEFAULT_FPS = Fraction(30)
 MIN_FPS = Fraction(24)
 MAX_FPS = Fraction(60)
 HDR_TRANSFERS = frozenset({"arib-std-b67", "smpte2084"})  # HLG, PQ
-MAX_AUDIO_OFFSET_MS = 10_000  # audio starting later than this after the container is refused
+
 VIDEO_PRESET = "veryfast"
 VIDEO_CRF = "20"
 AUDIO_BITRATE = 160_000
@@ -391,7 +399,6 @@ class RenderPlan:
     channels: int | None
     burn_in: Path | None  # an .ass file, or a directory of drawtext cue files
     burn_with_drawtext: bool = False
-    audio_offset_samples: int = 0  # silence to put before the audio (container clock)
     display_scale: tuple[int, int] | None = None  # non-square pixels: scale to this first
     hdr_transfer: str | None = None
     # "tonemap": convert HDR to SDR BT.709 (zscale); "tag": keep it HDR, tagged as such.
@@ -560,16 +567,13 @@ def tonemap_filters(plan: RenderPlan) -> list[str]:
 def audio_lead(plan: RenderPlan) -> str:
     """Put the source audio on the container clock, as the transcript and timeline are.
 
-    Sample counting (`N/SR`) makes decoded sample 0 time 0, `adelay` adds the silence
-    before an audio stream that starts after the container does, and `apad` covers a
-    timeline that runs past the end of the audio. So kept range [s, e) is always
-    exactly e - s of audio.
+    `audio_clock_filters` is the one clock rule (cutline_core.media; docs/timeline.md,
+    "Clock"), the same chain the transcription, peaks and duration decodes use: silence
+    before audio that starts after the container does, then the sample count. `apad`
+    covers a timeline that runs past the end of the audio. So kept range [s, e) is always
+    exactly e - s of audio, and it is the audio the transcript heard there.
     """
-    chain = ["asetpts=N/SR/TB"]
-    if plan.audio_offset_samples > 0:
-        chain += [f"adelay=delays={plan.audio_offset_samples}S:all=1", "asetpts=N/SR/TB"]
-    chain.append(f"apad=whole_dur={_secs(plan.source_duration_ms)}")
-    return ",".join(chain)
+    return f"{audio_clock_filters()},apad=whole_dur={_secs(plan.source_duration_ms)}"
 
 
 def build_filtergraph(plan: RenderPlan) -> str:
@@ -1187,7 +1191,6 @@ async def make_plan(
         channels=source.channels,
         burn_in=burn,
         burn_with_drawtext=drawtext,
-        audio_offset_samples=round(source.audio_offset_s * (source.sample_rate or 48000)),
         display_scale=source.display_scale if frame is not None else None,
         hdr_transfer=source.hdr_transfer if frame is not None else None,
         hdr_mode=hdr_mode,

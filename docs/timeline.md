@@ -24,27 +24,42 @@ ffprobe's `format.start_time` is time 0. That is the clock ffmpeg's filter graph
 with `atrim` on those timestamps), and for a file whose container starts at 0 it is the
 browser's `HTMLMediaElement.currentTime`.
 
-- **A late audio start.** A file's audio may start after its container (an mp4 with video
-  at 0 and audio at 0.278 s: screen recordings, OBS, some phones). Every decode the worker
-  does (probe's duration measurement, the transcription PCM, the peaks) goes through
-  `cutline_core.media.audio_decode_args`, which runs `aresample=<rate>:async=1:first_pts=0`:
-  the gap before the first audio frame is filled with silence from the frames' own
-  timestamps, so decoded sample 0 is container time 0. A time read off the decoded audio is
-  therefore a container time, and transcript words, peaks and cuts land where the export
-  and the player hear them. (`async=1` also fills a gap of over 100 ms inside the audio,
-  again matching the timestamps.)
+- **The audio clock rule (one rule, written once).** `cutline_core.media.audio_clock_filters()`
+  is a filter chain, `asetpts=N/SR/TB+STARTPTS,aresample=async=1:first_pts=0:min_hard_comp=0.1`,
+  and every audio path starts with it: probe's duration measurement, the transcription PCM
+  and the peaks (through `audio_decode_args`), and the export's audio chain
+  (`export.audio_lead`). The rule is what Chrome plays:
+  - **The first audio frame plays at its own container time**, and the gap before it is
+    silence. A file's audio may start after its container (an mp4 with video at 0 and
+    audio at 0.278 s: screen recordings, OBS, some phones); `aresample`'s `first_pts=0`
+    pads that gap to the sample, from the frame's own timestamp, however small it is.
+  - **After that, time is the sample count.** A timestamp jump inside the audio (a dropped
+    stretch in a screen recording) is ignored: the samples play back to back. `asetpts`
+    restamps every frame from the sample count, starting at the first frame's timestamp,
+    so `aresample` sees no gap to fill; `min_hard_comp` is spelled out (at its 100 ms
+    default) so the filter is the same text everywhere. Measured in Chrome (macOS, muted,
+    AudioWorklet tap) with 300 ms and 50 ms jumps: a burst 2.0 s into the samples plays at
+    `currentTime` 2.000 s in both. (Filling the jump with silence, as `aresample` alone
+    does for jumps over 100 ms, would put it at 2.3 s: 300 ms off what the editor plays.)
+
+  So decoded sample 0 is container time 0, a time read off the decoded audio is a
+  container time, and transcript words, peaks, cuts, the export and the player agree.
 - **The offset.** Probe records `audio.start_time - format.start_time` as
   `media.audio_offset_ms` (migration 0004). It fails the media permanently with a clear
   message when the offset is negative or more than 10 s.
 - **`duration_ms`** is where the audio ends on this clock: the offset plus the audio's own
   length (measured by decoding, never read from the header).
-- **Checked:** `worker/tests/test_int_clock.py` runs probe, transcribe (a fake model that
-  reports what it hears in the decoded audio) and peaks on
-  `worker/tests/fixtures/late_audio_burst.mp4` (audio from 0.256 s, a tone burst at
-  container time 1.278-1.478 s) and finds the burst at its container time in all three, and
-  where the export's `atrim` finds it; the same checks with the old decode (from the first
-  audio sample, 256 ms early) fail. In Chrome (macOS, muted, through an AudioWorklet tap),
-  the burst plays at `currentTime` 1.277-1.477 s, from both `<video>` and `<audio>`.
+- **Checked:** `worker/tests/test_int_clock.py`, on four fixtures with tone bursts: audio
+  from 0.256 s (`late_audio_burst.mp4`), every stream late (`late_container_burst.mp4`,
+  normalized at probe, below), and audio timestamp jumps of 300 ms and 50 ms
+  (`audio_gap_300ms.mp4`, `audio_gap_50ms.mp4`). It runs the real handlers (probe,
+  transcribe with a fake model that reports what it hears in the decoded audio, peaks,
+  export): every burst's word and peaks are at the time Chrome plays it, an export of the
+  whole edit has each burst at the same time, and an export with a cut has the kept bursts
+  exactly where the timeline puts them and nothing loud anywhere else. The old decode
+  (from the first audio sample) fails it, and so does `aresample` alone (the 300 ms case).
+  In Chrome the late-audio burst plays at `currentTime` 1.277-1.477 s, from both `<video>`
+  and `<audio>`.
 - **A container that does not start at 0 is normalized at probe.** For a file whose every
   stream starts late (`format.start_time` > 0, e.g. 0.978 s), Chrome's `currentTime` counts
   from timestamp 0, not from `format.start_time` (measured: a burst at 1.999 s in Chrome,

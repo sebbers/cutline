@@ -18,10 +18,11 @@ LIMIT := $(PYTHON) $(CURDIR)/scripts/run_with_timeout.py
 PY_TEST_LIMIT  ?= 600
 WEB_TEST_LIMIT ?= 300
 LINT_LIMIT     ?= 600
+E2E_LIMIT      ?= 1200
 
 ALEMBIC := $(UV) run alembic -c api/alembic.ini
 
-.PHONY: help install up down migrate downgrade test test-py test-e2e test-web contract contract-check lint fmt dev-api dev-web worker
+.PHONY: help install up down migrate downgrade test test-py test-e2e test-web e2e contract contract-check lint fmt dev-api dev-web worker
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-15s %s\n", $$1, $$2}'
@@ -53,6 +54,10 @@ test-e2e: ## Only the backend end-to-end flow (tests/e2e; also part of test-py)
 
 test-web: ## Web tests (vitest)
 	cd web && $(LIMIT) $(WEB_TEST_LIMIT) -- $(NPM) test
+
+e2e: ## Browser end-to-end tests (Playwright, real stack on 8100/5180; slow, so not in `make test`)
+	$(LIMIT) 60 -- $(UV) run python scripts/e2e_prepare.py
+	cd web && $(LIMIT) $(E2E_LIMIT) -- $(NPM) run -s e2e
 
 contract: ## Regenerate contracts/openapi.json and contracts/ts/api.d.ts
 	$(UV) run python -m cutline_api.openapi_export

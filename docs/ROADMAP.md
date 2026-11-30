@@ -37,7 +37,7 @@ rendered export, never the source, and never shows a cut word.
 |---|---|---|
 | H. Export worker | `worker/cutline_worker/export.py`, `core/cutline_core/captions.py`, `core/cutline_core/queries/exports_worker.py` | The `export` job handler (heavy lane): ffmpeg render of the kept ranges, `edit.vtt` always, the VTT/SRT sidecar, burn-in, 16:9 / 9:16 crop, ready only when every file is written (C4, C5, C10) |
 | I. Export and share UI and API | `api/cutline_api/routes/{exports,share}.py`, `core/cutline_core/queries/{exports,share}.py`, `web/src/{export,share}` | Export routes and dialog, download, share links for ready exports, the public share page that plays the export with a synced transcript (C8) |
-| J. E2E | `e2e/` | Playwright: upload → transcribe → cut → preview → export → share, on a 20 s fixture clip |
+| J. E2E | `web/e2e/` (next to the npm package that holds `@playwright/test`) | Playwright: upload → transcribe → cut → preview → export → share, on the 9 s speech fixture (and an mp4 made from it); `make e2e` |
 
 ## Phase 4: Agents (core project 2)
 - `mcp/`: an MCP server with tools `get_transcript`, `find_filler_words`, `find_pauses`, `cut_words`, `cut_range`, `undo`, `get_timeline`, `export`. It goes through the same API and revision checks.

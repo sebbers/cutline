@@ -13,6 +13,7 @@
     "test": "vitest run",
     "typecheck": "tsc -b --noEmit",
     "lint": "tsc -b --noEmit && eslint . --max-warnings 0",
+    "e2e": "playwright test -c e2e/playwright.config.ts",
     "contract:types": "openapi-typescript ../contracts/openapi.json -o ../contracts/ts/api.d.ts"
   },
   "dependencies": {
@@ -23,6 +24,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
+    "@playwright/test": "1.65.1",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@testing-library/user-event": "14.6.9",

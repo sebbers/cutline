@@ -187,6 +187,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   private activeRange = 0;
   private graph: AudioGraph | null = null;
   private graphTried = false;
+  private primed = false;
   private mode: Mode = "paused";
   private transition: Transition | null = null;
   private awaitingStart = false;
@@ -286,6 +287,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     // A user gesture: the only safe moment to create or resume the AudioContext.
     this.ensureGraph();
     this.graph?.resume();
+    this.primeStandby();
     if (this.atEnd()) this.place(this.placeEditedPos(0));
     this.cancelTransition();
     this.start();
@@ -499,6 +501,25 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     }
     this.graph = graph;
     graph.master.value = this.masterVolume();
+  }
+
+  /**
+   * iOS lets a media element play with sound only once it has played inside a user gesture;
+   * the standby is started later from a timer, so play and pause it once here, in the gesture.
+   */
+  private primeStandby(): void {
+    if (this.primed) return;
+    this.primed = true;
+    const standby = this.standby().media;
+    if (!standby.paused) return;
+    let result: Promise<void> | undefined;
+    try {
+      result = standby.play();
+    } catch {
+      result = undefined;
+    }
+    standby.pause();
+    result?.catch(() => undefined);
   }
 
   private masterVolume(): number {

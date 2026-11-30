@@ -162,7 +162,8 @@ async def init_upload(
     c: httpx.AsyncClient, project_id: str, size: int = 10, mime: str = "audio/mpeg"
 ) -> httpx.Response:
     return await c.post(
-        f"/v1/projects/{project_id}/media", json={"filename": "../../etc/passwd.mp3", "size_bytes": size, "mime": mime}
+        f"/v1/projects/{project_id}/media",
+        json={"filename": "../../etc/passwd.mp3", "size_bytes": size, "mime": mime},
     )
 
 
@@ -176,7 +177,10 @@ async def upload(env: Env, c: httpx.AsyncClient, project_id: str, data: bytes) -
     r = await c.post(f"/v1/media/{media_id}/upload/parts", json={"part_numbers": numbers})
     assert r.status_code == 200, r.text
     parts = [
-        {"part_number": n, "etag": env.storage.put_part(upload_id, n, data[(n - 1) * part_size : n * part_size])}
+        {
+            "part_number": n,
+            "etag": env.storage.put_part(upload_id, n, data[(n - 1) * part_size : n * part_size]),
+        }
         for n in numbers
     ]
     return media_id, await c.post(f"/v1/media/{media_id}/upload/complete", json={"parts": parts})
@@ -223,6 +227,7 @@ async def test_magic_link_is_emailed_and_only_its_hash_stored(env: Env) -> None:
     row = await env.pool.fetchrow(
         "SELECT token_hash, expires_at - created_at AS ttl, used_at FROM magic_links WHERE email = $1", email
     )
+    assert row is not None
     assert row["token_hash"] == hashlib.sha256(token.encode()).digest()
     assert row["ttl"].total_seconds() == 15 * 60
     assert row["used_at"] is None
@@ -430,6 +435,7 @@ async def test_upload_init_generates_the_key_on_the_server(env: Env) -> None:
     body = r.json()
     assert body["part_count"] == 3 and body["part_size_bytes"] == 5 * MiB
     row = await env.pool.fetchrow("SELECT * FROM media WHERE id = $1", UUID(body["media_id"]))
+    assert row is not None
     assert row["state"] == "uploading"
     assert row["upload_id"] == body["upload_id"]
     prefix, project, ident = row["storage_key"].split("/")
@@ -822,7 +828,9 @@ def test_every_authed_route_has_an_ownership_test() -> None:
 @pytest.mark.parametrize(("method", "path"), sorted(_authed_routes()))
 async def test_authed_route_without_a_session_is_401(env: Env, method: str, path: str) -> None:
     c = await env.client()
-    url = path.format(**{k: str(uuid4()) for k in ("project_id", "media_id", "job_id", "export_id", "share_link_id")})
+    url = path.format(
+        **{k: str(uuid4()) for k in ("project_id", "media_id", "job_id", "export_id", "share_link_id")}
+    )
     r = await c.request(method, url)
     assert r.status_code == 401, r.text
 

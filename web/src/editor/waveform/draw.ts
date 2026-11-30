@@ -2,8 +2,10 @@
  * Drawing the waveform canvas, as functions of a scene and a minimal 2D context, so tests
  * can run them against a recording context.
  *
- * Layers, bottom to top: cut bands, the peaks (kept in the accent colour, cut ones
- * desaturated), the selection band, the ruler. The playhead is on its own canvas
+ * Layers, bottom to top: cut bands (tinted, hatched, with solid edges), the peaks (kept in
+ * the accent colour, cut ones in a neutral grey), the selection band, the ruler. Cut regions
+ * differ from kept ones by texture (the hatch) and the peaks' colour, not by hue alone, and
+ * every non-text mark has at least 3:1 contrast against what it sits on (see README). The playhead is on its own canvas
  * (`drawPlayhead`), so moving it never redraws this one.
  *
  * Peaks are drawn per device pixel column. Each column's min/max comes from the pyramid
@@ -11,6 +13,7 @@
  * the zoom and the length of the media.
  */
 import type { Range } from "../../timeline/timeline";
+import { editedSourcePieces, type EditedSourcePiece } from "./editedPieces";
 import { rangeMinMax, type Pyramid } from "./pyramid";
 import { rulerTicks } from "./ruler";
 import { msAtPx, pxAtMs, type View } from "./view";
@@ -21,11 +24,11 @@ export const RULER_PX = 18;
 export interface Colors {
   /** Kept peaks. */
   readonly accent: string;
-  /** Peaks inside a cut (desaturated). */
+  /** Peaks inside a cut (a neutral grey, 3:1 or more against the cut band). */
   readonly cutWave: string;
   /** The band behind a cut. */
   readonly cutBand: string;
-  /** The edges of a cut band. */
+  /** The edges and hatch of a cut band, and the joins in the edited view. */
   readonly cutEdge: string;
   readonly selection: string;
   readonly rulerText: string;
@@ -39,9 +42,23 @@ export interface Colors {
 /** The subset of CanvasRenderingContext2D the waveform uses. */
 export type Ctx2D = Pick<
   CanvasRenderingContext2D,
-  "setTransform" | "clearRect" | "fillRect" | "beginPath" | "rect" | "fill" | "fillText"
+  | "setTransform"
+  | "clearRect"
+  | "fillRect"
+  | "beginPath"
+  | "rect"
+  | "fill"
+  | "fillText"
+  | "moveTo"
+  | "lineTo"
+  | "stroke"
+  | "save"
+  | "restore"
+  | "clip"
 > & {
   fillStyle: CanvasRenderingContext2D["fillStyle"];
+  strokeStyle: CanvasRenderingContext2D["strokeStyle"];
+  lineWidth: number;
   globalAlpha: number;
   font: string;
   textBaseline: CanvasTextBaseline;
@@ -65,7 +82,7 @@ export interface Scene {
   readonly colors: Colors;
   /**
    * Draw the edit instead of the source: the x axis is edited time and the kept ranges sit
-   * end to end (`removed` is then ignored; each join gets a hairline). From the Timeline.
+   * end to end (`removed` is then ignored; each join gets a line). The Timeline.
    */
   readonly edited?: EditedAxis | null;
 }
@@ -75,6 +92,9 @@ export interface EditedAxis {
   readonly kept: readonly Range[];
   readonly offsets: readonly number[];
 }
+
+/** Hatch spacing in the cut bands, CSS px. */
+export const HATCH_PX = 8;
 
 /** A horizontal span in CSS px, clipped to the canvas. */
 export interface Span {
@@ -137,8 +157,7 @@ export function columnPeaks(
     const centre = ms0 + msPerCol / 2;
     while (r < removed.length && (removed[r] as Range)[1] <= centre) r += 1;
     const i0 = Math.floor(ms0 / bucketMs);
-    let i1 = Math.floor(ms1 / bucketMs);
-    if (i1 <= i0) i1 = i0 + 1;
+    const i1 = Math.max(i0 + 1, Math.ceil(ms1 / bucketMs));
     if (rangeMinMax(pyramid, i0, i1, scratch)) {
       out[2 * c] = scratch[0] as number;
       out[2 * c + 1] = scratch[1] as number;
@@ -154,13 +173,14 @@ export function columnPeaks(
 }
 
 /**
- * columnPeaks for the edited axis: column c covers edited ms `[startMs + c·msPerCol, +msPerCol)`,
- * which may span joins; its peaks combine only the kept source audio under it, never the cut
- * audio between two kept ranges. No column is COL_CUT.
+ * columnPeaks for the edited axis: column c covers edited ms `[startMs + c·msPerCol, +msPerCol)`.
+ * `pieces` (editedSourcePieces over at least the columns' span) say which source audio that
+ * is; a column across a join combines both sides, never the cut audio between. No column is
+ * COL_CUT.
  */
 export function columnPeaksEdited(
   pyramid: Pyramid,
-  axis: EditedAxis,
+  pieces: readonly EditedSourcePiece[],
   startMs: number,
   msPerCol: number,
   cols: number,
@@ -168,29 +188,26 @@ export function columnPeaksEdited(
   kind: Uint8Array,
 ): number {
   const { bucketMs } = pyramid;
-  const { kept, offsets } = axis;
   let k = 0;
   let withData = 0;
   for (let c = 0; c < cols; c += 1) {
     const e0 = startMs + c * msPerCol;
     const e1 = e0 + msPerCol;
-    // Skip the kept ranges that end at or before this column.
-    while (k < kept.length) {
-      const range = kept[k] as Range;
-      if ((offsets[k] as number) + (range[1] - range[0]) > e0) break;
+    while (k < pieces.length) {
+      const p = pieces[k] as EditedSourcePiece;
+      if (p.editedStart + p.length > e0) break;
       k += 1;
     }
     let min = 32767;
     let max = -32768;
     let any = false;
-    for (let j = k; j < kept.length && (offsets[j] as number) < e1; j += 1) {
-      const [s, e] = kept[j] as Range;
-      const off = offsets[j] as number;
-      const from = s + Math.max(0, e0 - off);
-      const to = s + Math.min(e - s, e1 - off);
+    for (let j = k; j < pieces.length; j += 1) {
+      const p = pieces[j] as EditedSourcePiece;
+      if (p.editedStart >= e1) break;
+      const from = p.sourceStart + Math.max(0, e0 - p.editedStart);
+      const to = p.sourceStart + Math.min(p.length, e1 - p.editedStart);
       const i0 = Math.floor(from / bucketMs);
-      let i1 = Math.floor(to / bucketMs);
-      if (i1 <= i0) i1 = i0 + 1;
+      const i1 = Math.max(i0 + 1, Math.ceil(to / bucketMs));
       if (rangeMinMax(pyramid, i0, i1, scratch)) {
         any = true;
         if ((scratch[0] as number) < min) min = scratch[0] as number;
@@ -211,11 +228,24 @@ export function columnPeaksEdited(
   return withData;
 }
 
+/**
+ * The edited view's pieces from just left of the view to its right edge (one ms to the
+ * left, so a join exactly at the left edge still shows), and the joins' edited times.
+ */
+export function editedLayout(
+  axis: EditedAxis,
+  view: View,
+  widthPx: number,
+): { pieces: EditedSourcePiece[]; joins: number[] } {
+  const pieces = editedSourcePieces(axis, Math.max(0, view.startMs - 1), msAtPx(view, widthPx));
+  return { pieces, joins: pieces.slice(1).map((p) => p.editedStart) };
+}
+
 // Column buffers, reused across draws (grown when the canvas gets wider).
 let colPeaks = new Int16Array(0);
 let colCut = new Uint8Array(0);
 
-function drawPeaks(ctx: Ctx2D, scene: Scene, pyramid: Pyramid): void {
+function drawPeaks(ctx: Ctx2D, scene: Scene, pyramid: Pyramid, pieces: readonly EditedSourcePiece[] | null): void {
   const { dpr, view, removed, colors } = scene;
   const cols = Math.round(scene.widthPx * dpr);
   if (colPeaks.length < 2 * cols) {
@@ -223,7 +253,7 @@ function drawPeaks(ctx: Ctx2D, scene: Scene, pyramid: Pyramid): void {
     colCut = new Uint8Array(cols);
   }
   const msPerCol = view.msPerPx / dpr;
-  if (scene.edited) columnPeaksEdited(pyramid, scene.edited, view.startMs, msPerCol, cols, colPeaks, colCut);
+  if (pieces !== null) columnPeaksEdited(pyramid, pieces, view.startMs, msPerCol, cols, colPeaks, colCut);
   else columnPeaks(pyramid, view.startMs, msPerCol, cols, removed, colPeaks, colCut);
 
   const top = RULER_PX * dpr;
@@ -244,10 +274,8 @@ function drawPeaks(ctx: Ctx2D, scene: Scene, pyramid: Pyramid): void {
       ctx.rect(c, yTop, 1, Math.max(minBar, yBottom - yTop));
     }
     ctx.fillStyle = wantCut === COL_CUT ? colors.cutWave : colors.accent;
-    ctx.globalAlpha = wantCut === COL_CUT ? 0.55 : 1;
     ctx.fill();
   }
-  ctx.globalAlpha = 1;
 }
 
 function drawRuler(ctx: Ctx2D, scene: Scene): void {
@@ -271,6 +299,48 @@ function drawRuler(ctx: Ctx2D, scene: Scene): void {
   }
 }
 
+/**
+ * Cut bands: a tint, a diagonal hatch (a cue that doesn't rely on hue), and a solid line at
+ * each end of the cut that is in view (not where the band is clipped by the canvas edge).
+ */
+function drawCuts(ctx: Ctx2D, scene: Scene): void {
+  const { view, widthPx, heightPx, colors } = scene;
+  const top = RULER_PX;
+  const height = heightPx - RULER_PX;
+  const spans = cutSpans(view, widthPx, scene.removed);
+  if (spans.length === 0) return;
+  ctx.fillStyle = colors.cutBand;
+  for (const s of spans) ctx.fillRect(s.x, top, s.w, height);
+
+  ctx.save();
+  ctx.beginPath();
+  for (const s of spans) ctx.rect(s.x, top, s.w, height);
+  ctx.clip();
+  ctx.beginPath();
+  // Lines at 45°, every HATCH_PX, anchored to the media (they scroll with it).
+  const phase = (((-view.startMs / view.msPerPx) % HATCH_PX) + HATCH_PX) % HATCH_PX;
+  for (const s of spans) {
+    const first = Math.floor((s.x - height - phase) / HATCH_PX) * HATCH_PX + phase;
+    for (let x = first; x < s.x + s.w; x += HATCH_PX) {
+      ctx.moveTo(x, top + height);
+      ctx.lineTo(x + height, top);
+    }
+  }
+  ctx.strokeStyle = colors.cutEdge;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = colors.cutEdge;
+  for (const [s, e] of scene.removed) {
+    const x0 = pxAtMs(view, s);
+    const x1 = pxAtMs(view, e);
+    if (x1 <= 0 || x0 >= widthPx) continue;
+    if (x0 >= 0) ctx.fillRect(Math.round(x0), top, 1, height);
+    if (x1 <= widthPx) ctx.fillRect(Math.round(x1) - 1, top, 1, height);
+  }
+}
+
 /** Draw the whole waveform canvas (which is `widthPx × dpr` by `heightPx × dpr` device px). */
 export function drawScene(ctx: Ctx2D, scene: Scene): void {
   const { widthPx, heightPx, dpr, view, colors } = scene;
@@ -282,31 +352,20 @@ export function drawScene(ctx: Ctx2D, scene: Scene): void {
   const waveTop = RULER_PX;
   const waveHeight = heightPx - RULER_PX;
 
-  // Cut bands, with a hairline at each edge. In the edited view there are no cuts to show,
-  // only joins: a hairline where two kept ranges meet.
-  const cuts = scene.edited ? [] : cutSpans(view, widthPx, scene.removed);
-  ctx.fillStyle = colors.cutBand;
-  for (const s of cuts) ctx.fillRect(s.x, waveTop, s.w, waveHeight);
-  ctx.fillStyle = colors.cutEdge;
-  ctx.globalAlpha = 0.5;
-  for (const s of cuts) {
-    ctx.fillRect(s.x, waveTop, 1, waveHeight);
-    ctx.fillRect(s.x + s.w - 1, waveTop, 1, waveHeight);
+  const layout = scene.edited ? editedLayout(scene.edited, view, widthPx) : null;
+  if (layout === null) drawCuts(ctx, scene);
+  else {
+    // The edited view has no cuts to show, only joins: a line where two kept ranges meet.
+    ctx.fillStyle = colors.cutEdge;
+    for (const ms of layout.joins) ctx.fillRect(Math.round(pxAtMs(view, ms)), waveTop, 1, waveHeight);
   }
-  if (scene.edited) {
-    for (let k = 1; k < scene.edited.offsets.length; k += 1) {
-      const x = pxAtMs(view, scene.edited.offsets[k] as number);
-      if (x >= 0 && x <= widthPx) ctx.fillRect(Math.round(x), waveTop, 1, waveHeight);
-    }
-  }
-  ctx.globalAlpha = 1;
 
   // The centre line, then the peaks over it.
   const end = Math.min(widthPx, pxAtMs(view, scene.durationMs));
   ctx.fillStyle = colors.baseline;
   ctx.fillRect(0, Math.round(waveTop + waveHeight / 2), Math.max(0, end), 1);
   if (scene.pyramid !== null) {
-    drawPeaks(ctx, scene, scene.pyramid);
+    drawPeaks(ctx, scene, scene.pyramid, layout === null ? null : layout.pieces);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 

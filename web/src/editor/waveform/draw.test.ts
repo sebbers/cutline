@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { buildPeaksBuffer } from "../testing/peaks";
-import { COL_CUT, COL_EMPTY, COL_KEPT, columnPeaks, columnPeaksEdited, cutSpans, drawPlayhead, drawScene, msAtX, NO_PLAYHEAD, RULER_PX, spanPx, type Colors, type Scene } from "./draw";
+import { COL_CUT, COL_EMPTY, COL_KEPT, HATCH_PX, columnPeaks, columnPeaksEdited, cutSpans, drawPlayhead, drawScene, msAtX, NO_PLAYHEAD, RULER_PX, spanPx, type Colors, type Scene } from "./draw";
+import { editedSourcePieces } from "./editedPieces";
 import { parsePeaks } from "./peaks";
 import { buildPyramid, type Pyramid } from "./pyramid";
 import { RecordingContext } from "./testing/recordingContext";
@@ -85,7 +86,8 @@ describe("columnPeaks", () => {
     const out = new Int16Array(16);
     const n = columnPeaks(p, 0, 4, 8, [], out, new Uint8Array(8)); // 4 ms columns
     expect(n).toBe(8);
-    expect([...out.subarray(0, 8)]).toEqual([-1, 1, -1, 1, -1, 1, -2, 2]);
+    // Bounds round outward (floor/ceil): a column touching two buckets takes both.
+    expect([...out.subarray(0, 8)]).toEqual([-1, 1, -1, 1, -2, 2, -2, 2]);
     const kind = new Uint8Array(2);
     const m = columnPeaks(p, 25, 10, 2, [], out, kind);
     expect(m).toBe(1);
@@ -98,12 +100,13 @@ describe("columnPeaksEdited", () => {
   // Bucket i = [-i, i]. Kept: source 0 … 200 and 500 … 800 → edited 0 … 200, 200 … 500.
   const p = pyramid({ count: 100, bucket: (i) => [-i, i] });
   const axis = { kept: [[0, 200], [500, 800]] as const, offsets: [0, 200] };
+  const pieces = editedSourcePieces(axis, 0, 1000);
 
   it("maps edited columns to the kept source audio, never the cut between", () => {
     const out = new Int16Array(10);
     const kind = new Uint8Array(5);
     // 5 columns of 100 edited ms: source 0-100, 100-200, 500-600, 600-700, 700-800.
-    expect(columnPeaksEdited(p, axis, 0, 100, 5, out, kind)).toBe(5);
+    expect(columnPeaksEdited(p, pieces, 0, 100, 5, out, kind)).toBe(5);
     expect([...out]).toEqual([-9, 9, -19, 19, -59, 59, -69, 69, -79, 79]);
     expect([...kind]).toEqual([COL_KEPT, COL_KEPT, COL_KEPT, COL_KEPT, COL_KEPT]);
   });
@@ -111,14 +114,14 @@ describe("columnPeaksEdited", () => {
   it("combines both sides of a join in one column", () => {
     const out = new Int16Array(2);
     // Edited 150 … 250: source 150 … 200 (buckets 15-19) and 500 … 550 (buckets 50-54).
-    columnPeaksEdited(p, axis, 150, 100, 1, out, new Uint8Array(1));
+    columnPeaksEdited(p, pieces, 150, 100, 1, out, new Uint8Array(1));
     expect([...out]).toEqual([-54, 54]);
   });
 
   it("leaves columns past the edit empty", () => {
     const out = new Int16Array(4);
     const kind = new Uint8Array(2);
-    expect(columnPeaksEdited(p, axis, 450, 100, 2, out, kind)).toBe(1);
+    expect(columnPeaksEdited(p, pieces, 450, 100, 2, out, kind)).toBe(1);
     expect([...kind]).toEqual([COL_KEPT, COL_EMPTY]);
   });
 });
@@ -131,8 +134,46 @@ describe("drawScene", () => {
       [200, RULER_PX, 100, 100 - RULER_PX],
       [800, RULER_PX, 200, 100 - RULER_PX],
     ]);
-    // A hairline at each edge.
-    expect(ctx.rectsIn("cutEdge").map((r) => r.x)).toEqual([200, 299, 800, 999]);
+    // A solid line at each end, at full alpha.
+    expect(ctx.rectsIn("cutEdge").map((r) => [r.x, r.globalAlpha])).toEqual([
+      [200, 1],
+      [299, 1],
+      [800, 1],
+      [999, 1],
+    ]);
+  });
+
+  it("hatches the cut bands (a cue besides hue), clipped to them and anchored to the media", () => {
+    const ctx = new RecordingContext();
+    drawScene(ctx, scene({ removed: [[2000, 3000]] }));
+    const clip = ctx.calls.findIndex((c) => c.op === "clip");
+    expect(clip).toBeGreaterThan(0);
+    const lines = ctx.strokedLines;
+    expect(lines.length).toBeGreaterThan(10);
+    expect(lines.every((l) => l.strokeStyle === "cutEdge" && l.x1 - l.x0 === l.y0 - l.y1)).toBe(true); // 45°
+    // Every band column is crossed by a line within HATCH_PX.
+    const at = (y: number) => lines.map((l) => l.x0 + (l.y0 - y)).sort((a, b) => a - b);
+    const xs = at(RULER_PX + 10).filter((x) => x >= 200 && x <= 300);
+    expect(xs[0]).toBeLessThan(200 + HATCH_PX);
+    xs.slice(1).forEach((x, i) => {
+      expect(x - (xs[i] ?? 0)).toBe(HATCH_PX);
+    });
+    // Scrolling by 3 px moves the hatch by 3 px.
+    const scrolled = new RecordingContext();
+    drawScene(scrolled, scene({ removed: [[2000, 3000]], view: { startMs: 30, msPerPx: 10 } }));
+    const ys = scrolled.strokedLines.map((l) => l.x0 + (l.y0 - (RULER_PX + 10)));
+    expect(ys.some((x) => x === (xs[0] ?? 0) - 3)).toBe(true);
+  });
+
+  it("draws a cut's end lines only where the real end is in view", () => {
+    const ctx = new RecordingContext();
+    // The cut runs off both sides of the view: no end lines.
+    drawScene(ctx, scene({ removed: [[0, 5000]], view: { startMs: 1000, msPerPx: 1 } }));
+    expect(ctx.rectsIn("cutEdge")).toEqual([]);
+    expect(ctx.rectsIn("cutBand").length).toBe(1);
+    ctx.reset();
+    drawScene(ctx, scene({ removed: [[0, 1500]], view: { startMs: 1000, msPerPx: 1 } }));
+    expect(ctx.rectsIn("cutEdge").map((r) => r.x)).toEqual([499]);
   });
 
   it("draws the selection band over the full height", () => {
@@ -158,7 +199,7 @@ describe("drawScene", () => {
     expect(kept.length + cut.length).toBe(2000); // 1000 CSS px at dpr 2
     expect(cut.length).toBe(200);
     expect(cut[0]?.x).toBe(400); // device px
-    expect(cut[0]?.globalAlpha).toBeLessThan(1);
+    expect(cut.every((r) => r.globalAlpha === 1)).toBe(true); // full colour: 3:1 on the band
     // Half scale fills half of the half-height (the scale is the file's loudest peak, here 16384).
     const top = RULER_PX * 2;
     const height = (100 - RULER_PX) * 2;
@@ -180,7 +221,8 @@ describe("drawScene", () => {
     const edited = { kept: [[0, 2000], [3000, 10_000]] as const, offsets: [0, 2000] };
     drawScene(ctx, scene({ pyramid: p, removed: [[2000, 3000]], edited, view: { startMs: 0, msPerPx: 9 }, durationMs: 9000 }));
     expect(ctx.rectsIn("cutBand")).toEqual([]);
-    expect(ctx.rectsIn("cutEdge").map((r) => r.x)).toEqual([Math.round(2000 / 9)]);
+    expect(ctx.rectsIn("cutEdge").map((r) => [r.x, r.globalAlpha])).toEqual([[Math.round(2000 / 9), 1]]);
+    expect(ctx.strokedLines).toEqual([]); // no hatch: nothing is cut in the edit
     expect(ctx.filledRects.filter((r) => r.fillStyle === "cutWave")).toEqual([]);
     expect(ctx.filledRects.length).toBe(1000);
   });

@@ -33,7 +33,9 @@ export class FakeClock extends SimulatedClock {
   }
   override toggle(): void {
     this.calls.push(["toggle"]);
-    super.toggle();
+    // Not super.toggle(), which would log a second call through play()/pause().
+    if (this.state.playing) super.pause();
+    else super.play();
   }
   override seekSource(ms: number): void {
     this.calls.push(["seekSource", ms]);

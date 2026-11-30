@@ -144,6 +144,7 @@ async def seed(
     words: Words = WORDS,
     duration_ms: int = 2000,
     revisions: list[list[dict[str, Any]]] | None = None,
+    language: str | None = None,
 ) -> Seeded:
     """A project with media, transcript version 1 and saved revisions (default: one, uncut)."""
     pid = await new_project(c, title)
@@ -161,8 +162,10 @@ async def seed(
             f"peaks/{pid}/source-peaks",
         )
         tid = await conn.fetchval(
-            "INSERT INTO transcripts (media_id, version, model) VALUES ($1, 1, 'small.en') RETURNING id",
+            """INSERT INTO transcripts (media_id, version, model, language)
+               VALUES ($1, 1, 'small.en', $2) RETURNING id""",
             media_id,
+            language,
         )
         await conn.executemany(
             "INSERT INTO words (transcript_id, idx, text, start_ms, end_ms) VALUES ($1, $2, $3, $4, $5)",
@@ -467,13 +470,17 @@ async def test_revoked_and_unknown_tokens_answer_the_same_404(env: Env) -> None:
     assert revoked.status_code == unknown.status_code == 404
     assert revoked.content == unknown.content
     assert dict(revoked.headers) == dict(unknown.headers)
+    assert revoked.headers["cache-control"] == "no-store"
+    assert revoked.headers["referrer-policy"] == "no-referrer"
 
 
 async def test_public_share_is_rate_limited_per_ip(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(share_routes, "PUBLIC_SHARE_RATE_LIMIT", 3)
     public = await env.client()
-    codes = [(await public.get(f"/v1/public/share/{'y' * 32}")).status_code for _ in range(4)]
-    assert codes == [404, 404, 404, 429]
+    answers = [await public.get(f"/v1/public/share/{'y' * 32}") for _ in range(4)]
+    assert [r.status_code for r in answers] == [404, 404, 404, 429]
+    assert answers[3].json()["error"]["code"] == "rate_limited"
+    assert answers[3].headers["cache-control"] == "no-store"
 
 
 # --- the public view and the privacy rule -------------------------------------------------
@@ -494,7 +501,9 @@ SECRET_CUTS = [
 
 async def test_public_share_shows_only_the_export_and_kept_words(env: Env) -> None:
     c = await env.sign_in()
-    s = await seed(env, c, title="Launch", words=SECRET_WORDS, duration_ms=3000, revisions=[SECRET_CUTS])
+    s = await seed(
+        env, c, title="Launch", words=SECRET_WORDS, duration_ms=3000, revisions=[SECRET_CUTS], language="en"
+    )
     export = await ready_export(env, c, s.project_id, captions="srt")
     link = (await share(c, s.project_id, export["id"])).json()
 
@@ -504,7 +513,7 @@ async def test_public_share_shows_only_the_export_and_kept_words(env: Env) -> No
     assert r.headers["cache-control"] == "no-store"
     body = r.json()
     pid, eid = UUID(s.project_id), UUID(export["id"])
-    assert body["title"] == "Launch" and body["revision"] == 1
+    assert body["title"] == "Launch" and body["revision"] == 1 and body["language"] == "en"
     assert body["media"] == {
         "playback_url": f"memory://{export_media_key(pid, eid, 'mp4')}",
         "mime": "video/mp4",
@@ -529,7 +538,10 @@ async def test_privacy_no_cut_text_and_no_source_in_the_public_view(env: Env) ->
     s = await seed(env, c, words=SECRET_WORDS, duration_ms=3000, revisions=[SECRET_CUTS])
     export = await ready_export(env, c, s.project_id)
     link = (await share(c, s.project_id, export["id"])).json()
-    text = (await (await env.client()).get(f"/v1/public/share/{link['token']}")).text
+    r = await (await env.client()).get(f"/v1/public/share/{link['token']}")
+    # The headers are part of what a viewer receives too.
+    text = r.text + "\n" + "\n".join(f"{k}: {v}" for k, v in r.headers.items())
+    assert r.headers["cache-control"] == "no-store" and r.headers["referrer-policy"] == "no-referrer"
 
     for secret in ("PRIVATEALPHA", "PRIVATEZERO", "PRIVATEBETA", "PRIVATE"):
         assert secret not in text
@@ -539,6 +551,22 @@ async def test_privacy_no_cut_text_and_no_source_in_the_public_view(env: Env) ->
         assert field_name not in text
     # Nothing in storage outside the export's own prefix was presigned.
     assert all(key.startswith(f"exports/{s.project_id}/{export['id']}/") for key, _ in env.storage.presigned)
+
+
+async def test_public_share_uses_the_exports_revision_not_the_newest_edit(env: Env) -> None:
+    c = await env.sign_in()
+    # Revision 1 cuts the PRIVATE words; revision 2, saved after the export, restores them
+    # all and cuts "everyone" instead.
+    newer = [{"kind": "words", "start_word": 3, "end_word": 4}]
+    s = await seed(env, c, words=SECRET_WORDS, duration_ms=3000, revisions=[SECRET_CUTS, newer])
+    export = await ready_export(env, c, s.project_id)  # revision 1
+    link = (await share(c, s.project_id, export["id"])).json()
+    assert link["revision"] == 1
+    r = await (await env.client()).get(f"/v1/public/share/{link['token']}")
+    body = r.json()
+    assert body["revision"] == 1
+    assert [w["text"] for w in body["words"]] == ["Welcome", "everyone", "goodbye"]
+    assert "PRIVATE" not in r.text
 
 
 async def test_public_share_of_an_edit_with_no_kept_words(env: Env) -> None:

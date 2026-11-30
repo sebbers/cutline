@@ -109,6 +109,7 @@ class PublicShareRow:
     cuts: list[Cut]
     transcript_id: UUID | None
     source_duration_ms: int | None
+    language: str | None
 
 
 async def get_public_share(conn: Executor, token: str) -> PublicShareRow | None:
@@ -116,12 +117,13 @@ async def get_public_share(conn: Executor, token: str) -> PublicShareRow | None:
     r = await conn.fetchrow(
         """SELECT p.title, e.revision, e.format, e.storage_key, e.vtt_key, e.duration_ms,
                   e.width, e.height, ed.cuts::text AS cuts, ed.transcript_id,
-                  m.duration_ms AS source_duration_ms
+                  m.duration_ms AS source_duration_ms, t.language
            FROM share_links s
            JOIN exports e ON e.id = s.export_id
            JOIN projects p ON p.id = s.project_id
            JOIN edits ed ON ed.project_id = e.project_id AND ed.revision = e.revision
            LEFT JOIN media m ON m.project_id = e.project_id
+           LEFT JOIN transcripts t ON t.id = ed.transcript_id
            WHERE s.token = $1 AND s.revoked_at IS NULL AND e.state = 'ready'""",
         token,
     )
@@ -139,4 +141,5 @@ async def get_public_share(conn: Executor, token: str) -> PublicShareRow | None:
         cuts=_CUTS.validate_json(r["cuts"]),
         transcript_id=r["transcript_id"],
         source_duration_ms=r["source_duration_ms"],
+        language=r["language"],
     )

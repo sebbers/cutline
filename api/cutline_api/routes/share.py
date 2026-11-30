@@ -18,9 +18,10 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Path, Response, status
+from fastapi.responses import JSONResponse
 
 from cutline_api.deps import AppSettings, ClientIp, DbErrorGuard, IpLimiter, Pool, StorageDep
-from cutline_api.errors import NOT_FOUND, OWNED, ApiError, _error
+from cutline_api.errors import NOT_FOUND, OWNED, ApiError, _error, error_json
 from cutline_api.routes.auth import CurrentUser
 from cutline_core.captions import edited_words
 from cutline_core.models import (
@@ -140,6 +141,7 @@ async def revoke_share_link(
         "edited time; never the source media or a cut word. Unknown and revoked tokens both "
         "return 404 (C8). Rate-limited per client IP (429)."
     ),
+    response_model=PublicShare,
     responses={**NOT_FOUND, 429: _error("Too many requests from this IP")},
 )
 async def get_public_share(
@@ -150,13 +152,13 @@ async def get_public_share(
     settings: AppSettings,
     ip: ClientIp,
     limiter: IpLimiter,
-) -> PublicShare:
+) -> PublicShare | JSONResponse:
     if not limiter.allow(f"share:{ip}", limit=PUBLIC_SHARE_RATE_LIMIT, window_s=PUBLIC_SHARE_RATE_WINDOW_S):
-        raise ApiError(429, "rate_limited", "Too many requests; try again in a minute")
+        return _public_error(429, "rate_limited", "Too many requests; try again in a minute")
     async with pool.acquire() as conn:
         row = await share_q.get_public_share(conn, token)
         if row is None:
-            raise share_not_found()
+            return _public_error(404, "not_found", "Share link not found")
         source_words = await transcripts_q.get_words(conn, row.transcript_id) if row.transcript_id else []
     # No connection held from here: CPU work and presigning only.
     words = kept_words(row, source_words)
@@ -164,11 +166,11 @@ async def get_public_share(
     expires_at = datetime.now(UTC) + timedelta(seconds=expires_s)
     playback_url = await storage.presign_get(row.storage_key, expires_s=expires_s)
     captions_url = await storage.presign_get(row.vtt_key, expires_s=expires_s) if words else None
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers.update(PUBLIC_HEADERS)
     return PublicShare(
         title=row.title,
         revision=row.revision,
+        language=row.language,
         media=PublicMedia(
             playback_url=playback_url,
             mime=EXPORT_MEDIA_CONTENT_TYPE[row.format],
@@ -181,6 +183,17 @@ async def get_public_share(
         words=words,
         expires_at=expires_at,
     )
+
+
+# On every public answer, success or not: never cache a presigned URL or an answer about a
+# token, and never leak the page's URL (the token) to the hosts it loads from.
+PUBLIC_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+
+
+def _public_error(status_code: int, code: str, message: str) -> JSONResponse:
+    response = error_json(status_code, code, message)
+    response.headers.update(PUBLIC_HEADERS)
+    return response
 
 
 def kept_words(row: PublicShareRow, source_words: list[transcripts_q.WordRow]) -> list[PublicWord]:

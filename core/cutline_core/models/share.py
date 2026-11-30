@@ -74,6 +74,10 @@ class PublicShare(ApiModel):
 
     title: str
     revision: int
+    language: str | None = Field(
+        default=None,
+        description="Transcript language (e.g. en) for the captions track; null if unknown",
+    )
     media: PublicMedia
     captions_url: str | None = Field(
         default=None, description="Presigned GET URL of the WebVTT of the edit; null if it has no words"

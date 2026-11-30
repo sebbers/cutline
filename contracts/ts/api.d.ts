@@ -931,6 +931,11 @@ export interface components {
              * @description When the presigned URLs expire; refetch before then
              */
             expires_at: string;
+            /**
+             * Language
+             * @description Transcript language (e.g. en) for the captions track; null if unknown
+             */
+            language?: string | null;
             media: components["schemas"]["PublicMedia"];
             /** Revision */
             revision: number;

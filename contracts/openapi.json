@@ -1156,6 +1156,18 @@
             "title": "Expires At",
             "type": "string"
           },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Transcript language (e.g. en) for the captions track; null if unknown",
+            "title": "Language"
+          },
           "media": {
             "$ref": "#/components/schemas/PublicMedia"
           },

@@ -44,7 +44,8 @@ services:
   # answers NotImplemented) nor the S3 AbortIncompleteMultipartUpload lifecycle action
   # (`mc ilm import` rejects it), so both are set through MinIO's own `api` config,
   # which applies at once and persists in the data volume:
-  # - cors_allow_origin: only the Vite dev server may call the bucket from a browser.
+  # - cors_allow_origin: only the Vite dev server (localhost or 127.0.0.1, port 5173) may
+  #   call the bucket from a browser.
   #   MinIO then allows the requested methods (PUT, GET, HEAD) and headers
   #   (Content-Type), and exposes ETag, which the browser needs to complete the upload.
   # - stale_uploads_expiry: multipart uploads still incomplete after 1 day are aborted
@@ -60,8 +61,8 @@ services:
       - |
         mc alias set local http://minio:9000 cutline cutline-secret
         mc mb --ignore-existing local/cutline-media
-        mc admin config set local api cors_allow_origin=http://localhost:5173 stale_uploads_expiry=24h stale_uploads_cleanup_interval=1h
-        echo "bucket cutline-media ready (browser CORS for http://localhost:5173; incomplete uploads aborted after 1 day)"
+        mc admin config set local api cors_allow_origin=http://localhost:5173,http://127.0.0.1:5173 stale_uploads_expiry=24h stale_uploads_cleanup_interval=1h
+        echo "bucket cutline-media ready (browser CORS for http://localhost:5173 and http://127.0.0.1:5173; incomplete uploads aborted after 1 day)"
     restart: "no"
 
 volumes:

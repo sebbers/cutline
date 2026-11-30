@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: cutline
+          POSTGRES_PASSWORD: cutline
+          POSTGRES_DB: cutline
+        ports:
+          - 5435:5432
+        options: >-
+          --health-cmd "pg_isready -U cutline -d cutline"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      CUTLINE_DATABASE_URL: postgresql://cutline:cutline@localhost:5435/cutline
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        run: make install
+
+      - name: Lint
+        run: make lint
+
+      - name: Migrations (upgrade, downgrade, upgrade)
+        run: |
+          make migrate
+          make downgrade
+          make migrate
+
+      - name: Python tests
+        run: make test-py
+
+      - name: Web tests
+        run: make test-web
+
+      - name: Contracts are fresh
+        run: |
+          make contract-check
+          make contract
+          git diff --exit-code -- contracts/

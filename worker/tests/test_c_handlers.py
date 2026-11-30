@@ -607,11 +607,27 @@ async def test_lying_container_passes_probe_but_decodes_are_capped(liar: World, 
     assert e.value.code == "duration_mismatch"
 
 
-async def test_lying_container_fails_transcribe_and_peaks_permanently(liar: World, rec: Recorder) -> None:
-    await probe_handler(liar.ctx("probe", uuid.uuid4(), settings=Settings(max_duration_ms=60_000)))
+async def test_lying_container_is_stored_with_its_measured_duration(liar: World, rec: Recorder) -> None:
+    await probe_handler(liar.ctx("probe", uuid.uuid4(), settings=Settings(max_duration_ms=300_000)))
     m = await liar.media()
-    assert m.state == "transcribing" and m.duration_ms is not None and m.duration_ms < 11_000
+    assert m.state == "transcribing"
+    assert m.duration_ms is not None and abs(m.duration_ms - 120_000) <= 50  # not the claimed 10 s
 
+
+async def test_lying_container_over_the_limit_is_rejected_too_long(liar: World, rec: Recorder) -> None:
+    # The header claims 10 s, well under the 60 s limit; the audio is 120 s.
+    with pytest.raises(PermanentJobError, match="longer than the 1 minute limit"):
+        await probe_handler(liar.ctx("probe", uuid.uuid4(), settings=Settings(max_duration_ms=60_000)))
+    m = await liar.media()
+    assert m.state == "failed" and m.duration_ms is None
+    assert rec.enqueued == []
+
+
+async def test_decode_disagreeing_with_the_stored_duration_fails_permanently(
+    liar: World, rec: Recorder
+) -> None:
+    """The backstop: if a later decode runs well past the stored duration, the media fails."""
+    await liar.set_state("transcribing", duration_ms=10_000, sample_rate=16000, has_video=False)
     fake = ScriptedFake(MESSY)
     with pytest.raises(PermanentJobError, match="longer than its header"):
         await make_transcribe_handler(lambda s: fake)(liar.ctx("transcribe", await liar.job("transcribe")))

@@ -1,9 +1,9 @@
 """Media checks shared by api and worker (ffprobe limits, C7). Owned by Track C.
 
-Nothing here trusts what the client said about the file: the container format,
-streams and duration all come from ffprobe run on the bytes we stored, and the size
-comes from the file on disk (or the storage HEAD). The client's mime type is never
-consulted.
+Nothing here trusts what the client said about the file: the container format and
+streams come from ffprobe run on the bytes we stored, the duration is measured by
+decoding the audio (a header can be an estimate or a lie), and the size comes from
+the file on disk (or the storage HEAD). The client's mime type is never consulted.
 
 ffprobe and ffmpeg always run with an argument list (never a shell string), a
 timeout, `-protocol_whitelist file` and `-format_whitelist` (only the demuxers we
@@ -19,7 +19,7 @@ import contextlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +28,12 @@ from cutline_core.settings import Settings
 FFPROBE = "ffprobe"
 FFMPEG = "ffmpeg"
 PROBE_TIMEOUT_S = 30.0
+# Measuring the duration decodes the audio: about 0.3 s per 10 minutes on a laptop.
+MEASURE_TIMEOUT_S = 300.0
+MEASURE_RATE = 8000
+# A header claiming more than this many times the limit is rejected without decoding
+# (a VBR estimate is never that far off).
+HEADER_REJECT_FACTOR = 2
 
 # Container formats we accept, by ffprobe's `format.format_name`. The spec allows
 # mp4, mov, m4a, mp3 and wav; ffprobe reports mp4/mov/m4a as one demuxer.
@@ -41,8 +47,9 @@ INPUT_SAFETY_ARGS: tuple[str, ...] = (*PROTOCOL_ARGS, "-format_whitelist", FORMA
 
 # Decodes stop this long after the probed duration ...
 DECODE_SLACK_MS = 1000
-# ... and a decode longer than the probed duration by more than this means the
-# container lied about its length (C7), so the media fails.
+# ... and a decode longer than the probed (measured) duration by more than this
+# means the two decodes disagree, so the media fails. Since probe measures the real
+# length, this is only a backstop.
 DURATION_TOLERANCE_MS = 500
 
 MediaErrorCode = Literal[
@@ -71,6 +78,14 @@ class MediaCheckError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ProbeResult:
+    """What ffprobe says, except duration_ms after `probe_and_check`, which is measured.
+
+    `container_duration_ms` is the length the header claims. It can be wrong: ffprobe
+    estimates a VBR mp3 without a Xing header from its bitrate, and a crafted
+    container can simply lie. `probe_and_check` replaces `duration_ms` with the
+    length of the decoded audio.
+    """
+
     format_name: str
     size_bytes: int
     duration_ms: int
@@ -82,6 +97,7 @@ class ProbeResult:
     video_codec: str | None
     width: int | None
     height: int | None
+    container_duration_ms: int | None = None
 
 
 def ffmpeg_input_args(path: Path) -> list[str]:
@@ -201,18 +217,31 @@ def check_size(size_bytes: int, settings: Settings) -> None:
         raise MediaCheckError("too_large", f"This file is larger than the {limit_mb:g} MB limit.")
 
 
-def check_limits(result: ProbeResult, settings: Settings) -> None:
-    """Every C7 check on a probed file. Raises MediaCheckError with a user-safe message."""
+def check_stream_limits(result: ProbeResult, settings: Settings) -> None:
+    """The C7 checks that don't depend on the duration: size, format, an audio stream."""
     check_size(result.size_bytes, settings)
     if result.format_name not in ALLOWED_FORMATS:
         raise MediaCheckError("unsupported_format", UNSUPPORTED_MESSAGE)
     if not result.has_audio:
         raise MediaCheckError("no_audio", "This file has no audio track, so there is nothing to transcribe.")
-    if result.duration_ms <= 0:
+
+
+def _too_long(settings: Settings) -> MediaCheckError:
+    minutes = settings.max_duration_ms / 60000
+    return MediaCheckError("too_long", f"This file is longer than the {minutes:g} minute limit.")
+
+
+def check_duration(duration_ms: int, settings: Settings) -> None:
+    if duration_ms <= 0:
         raise MediaCheckError("no_duration", "We couldn't read the length of this file.")
-    if result.duration_ms > settings.max_duration_ms:
-        minutes = settings.max_duration_ms / 60000
-        raise MediaCheckError("too_long", f"This file is longer than the {minutes:g} minute limit.")
+    if duration_ms > settings.max_duration_ms:
+        raise _too_long(settings)
+
+
+def check_limits(result: ProbeResult, settings: Settings) -> None:
+    """Every C7 check on a probed file. Raises MediaCheckError with a user-safe message."""
+    check_stream_limits(result, settings)
+    check_duration(result.duration_ms, settings)
 
 
 async def run_process(args: Sequence[str], *, timeout_s: float) -> tuple[int, bytes, bytes]:
@@ -263,11 +292,84 @@ async def probe_file(path: Path, *, timeout_s: float = PROBE_TIMEOUT_S) -> Probe
     return parse_ffprobe(data, size_bytes=size_bytes)
 
 
+async def measure_audio_ms(path: Path, *, cap_ms: int, timeout_s: float = MEASURE_TIMEOUT_S) -> int:
+    """The real length of the first audio stream: decode it and count the samples.
+
+    The decode is mono 8 kHz s16le into a pipe that we count and discard (about
+    0.3 s of CPU per 10 minutes of audio), and it stops at `cap_ms`. Counting
+    samples, rather than reading timestamps, means neither the header nor the
+    container's index can make the file look shorter than the audio it holds.
+    """
+    args = [
+        FFMPEG,
+        "-nostdin",
+        "-v",
+        "error",
+        *ffmpeg_input_args(path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        str(MEASURE_RATE),
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "-t",
+        f"{cap_ms / 1000:.3f}",
+        "pipe:1",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    total = 0
+    try:
+        async with asyncio.timeout(timeout_s):
+            while chunk := await proc.stdout.read(1 << 16):
+                total += len(chunk)
+            code = await proc.wait()
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    if code != 0:
+        raise MediaCheckError("not_media", NOT_MEDIA_MESSAGE)
+    return total // 2 * 1000 // MEASURE_RATE
+
+
 async def probe_and_check(
-    path: Path, settings: Settings, *, timeout_s: float = PROBE_TIMEOUT_S
+    path: Path,
+    settings: Settings,
+    *,
+    timeout_s: float = PROBE_TIMEOUT_S,
+    measure_timeout_s: float = MEASURE_TIMEOUT_S,
 ) -> ProbeResult:
-    """Size check, ffprobe, then every C7 check."""
+    """Size check, ffprobe, the stream checks, then measure the real duration and check it.
+
+    The returned `duration_ms` is the measured one; the header's value is kept in
+    `container_duration_ms`. A header that claims far more than the limit is
+    rejected without decoding anything.
+    """
     check_size(await _file_size(path), settings)
-    result = await probe_file(path, timeout_s=timeout_s)
-    check_limits(result, settings)
+    header = await probe_file(path, timeout_s=timeout_s)
+    check_stream_limits(header, settings)
+    if header.duration_ms > HEADER_REJECT_FACTOR * settings.max_duration_ms:
+        raise _too_long(settings)
+    try:
+        measured = await measure_audio_ms(
+            path, cap_ms=settings.max_duration_ms + DECODE_SLACK_MS, timeout_s=measure_timeout_s
+        )
+    except TimeoutError:
+        raise MediaCheckError("probe_timeout", "Reading this file took too long.") from None
+    result = replace(header, duration_ms=measured, container_duration_ms=header.duration_ms)
+    check_duration(result.duration_ms, settings)
     return result

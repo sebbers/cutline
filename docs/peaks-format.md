@@ -24,9 +24,9 @@ Bucket `i` covers source time `[i × bucket_ms, (i + 1) × bucket_ms)`. The last
 may be partial (it covers whatever audio is left). With `samples` the number of decoded
 16 kHz samples, `count = ceil(samples / 160)` and `decoded_ms = floor(samples / 16)`.
 
-The decode stops 1 s after the media's probed duration, so `count` is at most
-`(duration_ms + 1000) / 10`; a file whose audio runs past its probed duration fails
-instead (C7).
+The decode stops 1 s after the media's `duration_ms` (which probe measured by decoding
+the audio, not read from the header), so `count` is at most `(duration_ms + 1000) / 10`.
+If this decode runs well past `duration_ms` anyway, the media fails instead (C7).
 
 The values are the raw minimum and maximum 16-bit PCM sample in the bucket, on the
 full scale `-32768 … 32767`, with `min <= max`. Divide by 32768 for `[-1, 1)`.

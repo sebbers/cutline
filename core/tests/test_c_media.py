@@ -15,6 +15,7 @@ from cutline_core.media import (
     check_decoded_length,
     check_limits,
     ffprobe_args,
+    measure_audio_ms,
     parse_ffprobe,
     probe_and_check,
     probe_file,
@@ -38,6 +39,7 @@ def clips(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
         "silent_mp4": d / "silent.mp4",
         "ogg": d / "tone.ogg",
         "png": d / "image.png",
+        "vbr": d / "noxing.mp3",
     }
     ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", str(out["m4a"]))
     ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1.5:sample_rate=22050", str(out["wav"]))
@@ -53,6 +55,14 @@ def clips(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     )  # fmt: skip
     ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "libvorbis", str(out["ogg"]))
     ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x64:duration=1", "-frames:v", "1", str(out["png"]))
+    # VBR with no Xing header: 5 s of loud noise (high bitrate) then 55 s of silence
+    # (low bitrate). ffprobe estimates the length from the first frames' bitrate.
+    ffmpeg(
+        "-f", "lavfi", "-i", "anoisesrc=d=5:c=white:a=0.5:r=44100",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=55",
+        "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1",
+        "-c:a", "libmp3lame", "-q:a", "0", "-write_xing", "0", str(out["vbr"]),
+    )  # fmt: skip
     return out
 
 
@@ -232,3 +242,35 @@ def test_decoded_length_check() -> None:
     with pytest.raises(MediaCheckError) as e:
         check_decoded_length(10_501, 10_000)
     assert e.value.code == "duration_mismatch"
+
+
+async def test_vbr_mp3_without_xing_gets_its_measured_duration(clips: dict[str, Path]) -> None:
+    header = await probe_file(clips["vbr"])
+    assert header.duration_ms < 30_000  # ffprobe's bitrate estimate is far off the real 60 s
+    r = await probe_and_check(clips["vbr"], settings(max_duration_ms=61_000))
+    assert abs(r.duration_ms - 60_000) <= 50
+    assert r.container_duration_ms == header.duration_ms
+
+
+async def test_measure_is_capped(clips: dict[str, Path]) -> None:
+    assert await measure_audio_ms(clips["vbr"], cap_ms=7_000) == 7_000
+    assert abs(await measure_audio_ms(clips["wav"], cap_ms=7_000) - 1500) <= 1
+
+
+async def test_vbr_mp3_over_the_limit_is_rejected_on_its_real_length(clips: dict[str, Path]) -> None:
+    # The header says about 18 s, under the 30 s limit; the audio is 60 s.
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(clips["vbr"], settings(max_duration_ms=30_000))
+    assert e.value.code == "too_long"
+
+
+async def test_a_header_far_over_the_limit_is_rejected_without_decoding(
+    clips: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_measure(*args: object, **kwargs: object) -> int:
+        raise AssertionError("decoded a file whose header is already far too long")
+
+    monkeypatch.setattr("cutline_core.media.measure_audio_ms", no_measure)
+    with pytest.raises(MediaCheckError) as e:
+        await probe_and_check(clips["m4a"], settings(max_duration_ms=900))  # header 2 s > 2 x 0.9 s
+    assert e.value.code == "too_long"

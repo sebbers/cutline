@@ -8,7 +8,15 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { computeTimeline, gapBounds, normalizeCuts, TimelineError, type Cut, type TimelineInput } from "./timeline";
+import {
+  computeTimeline,
+  gapBounds,
+  normalizeCuts,
+  removedRanges,
+  TimelineError,
+  type Cut,
+  type TimelineInput,
+} from "./timeline";
 
 const FIXTURE_DIR = fileURLToPath(new URL("../../../contracts/fixtures/timeline", import.meta.url));
 
@@ -96,5 +104,15 @@ describe("gapBounds", () => {
     expect(gapBounds(words, 5000, 4)).toEqual([3900, 5000]);
     expect(gapBounds([], 5000, 0)).toEqual([0, 5000]);
     expect(() => gapBounds(words, 5000, 5)).toThrow(TimelineError);
+  });
+});
+
+describe("removedRanges", () => {
+  it("is the complement of the kept ranges", () => {
+    const tl = computeTimeline({ ...base, cuts: [{ kind: "words", start_word: 0, end_word: 1 }] });
+    expect(removedRanges(tl, 5000)).toEqual([[0, 1500]]);
+    const all = computeTimeline({ ...base, cuts: [{ kind: "words", start_word: 0, end_word: 4 }] });
+    expect(removedRanges(all, 5000)).toEqual([[0, 5000]]);
+    expect(removedRanges(computeTimeline({ ...base, cuts: [] }), 5000)).toEqual([]);
   });
 });

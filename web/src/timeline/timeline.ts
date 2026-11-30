@@ -285,3 +285,18 @@ export function gapBounds(words: readonly TimelineWord[], durationMs: number, g:
   const end = g === n ? durationMs : (words[g] as TimelineWord).start_ms;
   return [start, end];
 }
+
+/**
+ * The removed source spans: the complement of `timeline.kept` within `[0, durationMs)`,
+ * sorted. For drawing cut regions (waveform); it never touches the cuts themselves.
+ */
+export function removedRanges(timeline: Timeline, durationMs: number): Range[] {
+  const out: Range[] = [];
+  let cursor = 0;
+  for (const [s, e] of timeline.kept) {
+    if (s > cursor) out.push([cursor, s]);
+    cursor = e;
+  }
+  if (cursor < durationMs) out.push([cursor, durationMs]);
+  return out;
+}

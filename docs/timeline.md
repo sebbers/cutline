@@ -194,6 +194,8 @@ normalization code above, so they can never disagree with `computeTimeline`:
   part of C3 (the api accepts any well-formed cuts), and it is tested on every fixture:
   the timeline is unchanged and the output is a fixed point.
 - `gapBounds(words, duration_ms, g)` returns gap `g`'s `[gapStart(g), gapEnd(g))`.
+- `removedRanges(timeline, duration_ms)` returns the complement of `kept` within
+  `[0, duration_ms)`: the cut regions the waveform shades.
 
 ## Fixture format
 

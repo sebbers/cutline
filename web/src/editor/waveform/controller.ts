@@ -118,6 +118,8 @@ export class WaveformController {
   /** Start drawing into `els` and listening; returns the teardown. */
   attach(els: WaveformElements): Unsubscribe {
     this.els = els;
+    this.width = 0; // measure afresh (and take the contexts) even if remounted at the same size
+    this.height = 0;
     this.sourceMs = this.clock.state.sourceMs;
     this.editedMs = this.clock.state.editedMs;
     const offs: Unsubscribe[] = [];

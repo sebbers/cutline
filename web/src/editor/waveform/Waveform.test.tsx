@@ -5,13 +5,14 @@
  * so the strip's size, PointerEvent and getContext are stubbed.
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Profiler } from "react";
+import { Profiler, StrictMode } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STORAGE_ORIGIN } from "../../api/testing/fakeBackend";
 import { setupFakeBackend } from "../../api/testing/server";
 import type { Media } from "../../api/types";
 import { buildPeaksBuffer, createTestStore, FIXTURE, presignedUrl } from "../testing";
+import { WaveformController } from "./controller";
 import { RULER_PX } from "./draw";
 import { RecordingContext } from "./testing/recordingContext";
 import { Waveform } from "./Waveform";
@@ -66,12 +67,12 @@ afterEach(() => {
   document.documentElement.removeAttribute("data-theme");
 });
 
-function setup(options: { peaks?: ArrayBuffer | null; media?: Partial<Media> } = {}) {
+function setup(options: { peaks?: ArrayBuffer | null; media?: Partial<Media>; strict?: boolean } = {}) {
   const state = fake.reset();
   const made = createTestStore(options.media ? { media: options.media } : {});
   if (options.peaks !== null) state.peaks.set(made.media.id, options.peaks ?? buildPeaksBuffer({ durationMs: D }));
   let renders = 0;
-  const view = render(
+  const tree = (
     <Profiler
       id="waveform"
       onRender={() => {
@@ -79,8 +80,9 @@ function setup(options: { peaks?: ArrayBuffer | null; media?: Partial<Media> } =
       }}
     >
       <Waveform store={made.store} clock={made.clock} />
-    </Profiler>,
+    </Profiler>
   );
+  const view = render(options.strict ? <StrictMode>{tree}</StrictMode> : tree);
   const strip = screen.getByRole("group", { name: "Waveform" });
   const [base, overlay] = Array.from(strip.querySelectorAll("canvas"));
   if (!base || !overlay) throw new Error("no canvases");
@@ -152,6 +154,21 @@ describe("Waveform", () => {
       expect(ctx().filledRects.some((r) => r.fillStyle !== "")).toBe(true);
     });
     expect(ctx().filledRects.length).toBe(WIDTH); // one bar per column at dpr 1
+  });
+
+  it("draws after StrictMode's unmount and remount", async () => {
+    const attach = vi.spyOn(WaveformController.prototype, "attach");
+    const { ctx, clock, octx } = setup({ strict: true });
+    expect(attach).toHaveBeenCalledTimes(2);
+    await loaded();
+    await settled();
+    expect(lastFrame(ctx()).texts()).toContain("0:00");
+    expect(ctx().filledRects.length).toBeGreaterThan(0);
+    octx().reset();
+    act(() => {
+      clock.seekSource(3000);
+    });
+    expect(octx().calls.some((c) => c.op === "fillRect")).toBe(true);
   });
 
   it("shows a clear error for a bad file", async () => {

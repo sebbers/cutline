@@ -8,6 +8,9 @@ Agents write all of the code here. Hold it to the spec's correctness requirement
 
 - Read, open, search or copy from any other project on this machine (see `CLAUDE.local.md` for the specific list). Everything here is written from scratch.
 - Change a file another track owns (see ROADMAP).
+- Put SQL in route handlers. Queries live in `core/cutline_core/queries/`.
+- Use an ORM. Queries are plain SQL through asyncpg.
+- Edit `contracts/` by hand. Change the Pydantic models, then run `make contract`.
 - Store a modified copy of the transcript as the edit. Edits are cuts over word indices.
 - Compute timeline math anywhere except the shared timeline modules.
 - Run a test without a time limit.

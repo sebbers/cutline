@@ -21,16 +21,22 @@ One kind of user: someone cutting a podcast, interview or talk down to a clip.
 
 ```
 web/      React + TypeScript (Vite). Player, transcript, waveform (canvas), edit state.
-api/      TypeScript (Fastify) + Postgres (pg, SQL migrations). Auth, projects, uploads, jobs, exports.
-worker/   Python 3.12. faster-whisper for transcription with word timestamps; ffmpeg for probing, peaks and export.
-contracts/ OpenAPI schema. TypeScript types for web and api are generated from it, and so are Pydantic models for the worker.
+core/     Python 3.12 package shared by api and worker: Pydantic models, SQL queries (asyncpg),
+          the job queue, storage, ffprobe checks and the Python timeline function.
+api/      FastAPI + asyncpg. Auth, projects, uploads, edits, jobs, exports, share links, SSE.
+          Migrations are Alembic files that hold plain SQL.
+worker/   Python 3.12. faster-whisper for transcription with word timestamps; ffmpeg for probing,
+          peaks and export. Imports core/.
+contracts/ openapi.json exported from the api's Pydantic models, the TypeScript types generated
+          from it for web/, and the shared timeline fixtures.
 mcp/      (phase 4) An MCP server that exposes editing as tools.
 evals/    (phase 4) Eval cases for agent edits.
 ```
 
 - **Job queue:** a Postgres table, claimed with `SELECT … FOR UPDATE SKIP LOCKED`. It has leases with heartbeats, a retry count and backoff, and a dead-letter state. There's no Redis.
 - **Media storage:** an S3-compatible bucket (MinIO locally; Tigris on Fly). The browser uploads straight to it with a presigned multipart upload.
-- **Live progress:** the worker sends Postgres `NOTIFY`, the api relays it to the browser over server-sent events, and the browser polls as a fallback.
+- **Live progress:** the worker sends Postgres `NOTIFY`. The api keeps one asyncpg `LISTEN` connection and fans each message out to that user's open server-sent-event streams. The browser polls as a fallback.
+- **Queries:** plain SQL in `core/` query modules. No ORM, and no SQL in route handlers.
 - **Transcription:** faster-whisper, `small.en` by default, int8 on CPU, run with `word_timestamps=True` and VAD filtering. The model is configurable. Long files are split into chunks at silences and stitched back together using the chunk offsets.
 - **Waveform:** the worker computes peaks once (min/max per 10 ms bucket, stored as a binary file), and the browser draws them on canvas at any zoom.
 

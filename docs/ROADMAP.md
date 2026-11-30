@@ -4,17 +4,19 @@ Built by coding agents in phases, following the agent-workflow rules (~/dev/agen
 
 ## Phase 0: Foundation (one agent, alone)
 - Monorepo layout, docker-compose (Postgres 17, MinIO), Makefile, CI (GitHub Actions).
-- `contracts/`: the OpenAPI schema for every v1 route, codegen for TS and Pydantic, and the timeline fixtures (C3).
-- SQL migrations for the full data model.
+- `core/`: the Pydantic request and response models for every v1 route, the asyncpg pool, and settings.
+- `api/`: a FastAPI app with a stub for every v1 route (each returns 501), so the contract exists before any track starts.
+- `contracts/`: `openapi.json` exported from the api, TS types generated from it (`make contract`), and the timeline fixtures (C3).
+- Alembic migrations (plain SQL) for the full data model.
 - The pure timeline function in TS and Python, and the C3 test running both against the fixtures.
 - Exit: `make test` is green, and `docker compose up` brings everything up empty.
 
 ## Phase 1: Parallel tracks
 | Track | Owns | Delivers |
 |---|---|---|
-| A. API core | `api/src/{auth,projects,media,edits}` | Magic-link auth, projects CRUD, presigned multipart upload, edit save with revision check (C6), ownership checks on every route (C8) |
-| B. Job queue | `api/src/jobs`, `worker/cutline_worker/queue.py` | Leases, heartbeats, retries, dead letter, NOTIFY to SSE (C1, C2, C10) |
-| C. Worker media | `worker/cutline_worker/{probe,peaks,transcribe}` | ffprobe checks (C7), peaks file, chunked faster-whisper with word timestamps |
+| A. API core | `api/cutline_api/routes/{auth,projects,media,edits}.py`, `core/cutline_core/queries/{users,projects,media,edits}.py` | Magic-link auth, projects CRUD, presigned multipart upload, edit save with revision check (C6), ownership checks on every route (C8) |
+| B. Job queue | `core/cutline_core/queue.py`, `api/cutline_api/routes/events.py`, `worker/cutline_worker/runner.py` | Leases, heartbeats, retries, dead letter, LISTEN/NOTIFY to SSE fan-out (C1, C2, C10) |
+| C. Worker media | `worker/cutline_worker/{probe,peaks,transcribe}.py`, `core/cutline_core/media.py` | ffprobe checks (C7), peaks file, chunked faster-whisper with word timestamps |
 | D. Web shell | `web/src/{app,auth,projects,upload}` | Sign-in, project list, upload with progress, live status over SSE |
 
 ## Phase 2: The editor
@@ -27,8 +29,8 @@ Built by coding agents in phases, following the agent-workflow rules (~/dev/agen
 ## Phase 3: Export and share
 | Track | Owns | Delivers |
 |---|---|---|
-| H. Export worker | `worker/cutline_worker/export` | ffmpeg render of the kept ranges, re-timed VTT/SRT, burn-in, 9:16 crop (C4, C5) |
-| I. Export and share UI and API | `api/src/{exports,share}`, `web/src/{export,share}` | Export dialog, download, share page that only plays the edit |
+| H. Export worker | `worker/cutline_worker/export.py`, `core/cutline_core/captions.py` | ffmpeg render of the kept ranges, re-timed VTT/SRT, burn-in, 9:16 crop (C4, C5) |
+| I. Export and share UI and API | `api/cutline_api/routes/{exports,share}.py`, `core/cutline_core/queries/{exports,share}.py`, `web/src/{export,share}` | Export dialog, download, share page that only plays the edit |
 | J. E2E | `e2e/` | Playwright: upload → transcribe → cut → preview → export → share, on a 20 s fixture clip |
 
 ## Phase 4: Agents (core project 2)

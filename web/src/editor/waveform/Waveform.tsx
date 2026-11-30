@@ -30,11 +30,17 @@ export function Waveform({ store, clock }: WaveformProps) {
   const root = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
-  const hintId = useId();
+  const position = useRef<HTMLSpanElement>(null);
+  const id = useId();
 
   useEffect(() => {
     if (!root.current || !canvas.current || !overlay.current) return;
-    return controller.attach({ root: root.current, canvas: canvas.current, overlay: overlay.current });
+    return controller.attach({
+      root: root.current,
+      canvas: canvas.current,
+      overlay: overlay.current,
+      position: position.current,
+    });
   }, [controller]);
 
   const pyramid = peaks.status === "ready" ? peaks.pyramid : null;
@@ -98,17 +104,19 @@ export function Waveform({ store, clock }: WaveformProps) {
       <div
         ref={root}
         className={styles.strip}
-        role="slider"
+        role="group"
+        aria-roledescription="waveform"
         tabIndex={0}
         aria-label="Waveform"
-        aria-orientation="horizontal"
-        aria-describedby={hintId}
+        aria-describedby={`${id}-position ${id}-hint`}
         data-pending={peaks.status === "ready" ? undefined : ""}
       >
         <canvas ref={canvas} className={styles.canvas} aria-hidden="true" />
         <canvas ref={overlay} className={styles.canvas} aria-hidden="true" />
       </div>
-      <span id={hintId} className="visually-hidden">
+      {/* The controller writes the playhead position here (about once a second, not per frame). */}
+      <span ref={position} id={`${id}-position`} className="visually-hidden" />
+      <span id={`${id}-hint`} className="visually-hidden">
         Click to move the playhead; drag to select words. Left and right arrows move the playhead by one second,
         plus and minus zoom, and 0 shows the whole media.
       </span>

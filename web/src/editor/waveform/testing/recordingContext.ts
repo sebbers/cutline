@@ -8,6 +8,8 @@ export interface DrawCall {
   readonly globalAlpha: number;
 }
 
+const styleName = (style: string | CanvasGradient | CanvasPattern): string => (typeof style === "string" ? style : "[gradient]");
+
 export class RecordingContext implements Ctx2D {
   fillStyle: string | CanvasGradient | CanvasPattern = "#000";
   globalAlpha = 1;
@@ -21,7 +23,7 @@ export class RecordingContext implements Ctx2D {
   readonly filledRects: { x: number; y: number; w: number; h: number; fillStyle: string; globalAlpha: number }[] = [];
 
   private record(op: DrawCall["op"], args: (number | string)[]): void {
-    this.calls.push({ op, args, fillStyle: String(this.fillStyle), globalAlpha: this.globalAlpha });
+    this.calls.push({ op, args, fillStyle: styleName(this.fillStyle), globalAlpha: this.globalAlpha });
   }
 
   setTransform(...args: unknown[]): void {
@@ -42,7 +44,7 @@ export class RecordingContext implements Ctx2D {
   }
   fill(): void {
     for (const [x = 0, y = 0, w = 0, h = 0] of this.path) {
-      this.filledRects.push({ x, y, w, h, fillStyle: String(this.fillStyle), globalAlpha: this.globalAlpha });
+      this.filledRects.push({ x, y, w, h, fillStyle: styleName(this.fillStyle), globalAlpha: this.globalAlpha });
     }
     this.record("fill", [this.path.length]);
   }

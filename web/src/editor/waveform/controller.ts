@@ -43,10 +43,12 @@ export interface ZoomState {
 }
 
 export interface WaveformElements {
-  /** The focusable strip: pointer, wheel and key input, and the slider's ARIA values. */
+  /** The focusable strip: pointer, wheel and key input. */
   readonly root: HTMLElement;
   readonly canvas: HTMLCanvasElement;
   readonly overlay: HTMLCanvasElement;
+  /** Where the playhead position is written for assistive tech (the strip's description). */
+  readonly position?: HTMLElement | null;
 }
 
 export interface ControllerOptions {
@@ -353,16 +355,12 @@ export class WaveformController {
   }
 
   private updateAria(): void {
-    const root = this.els?.root;
-    if (!root) return;
+    const position = this.els?.position;
+    if (!position) return;
     const second = Math.floor(this.clock.state.sourceMs / 1000);
     if (second === this.ariaSecond) return;
     this.ariaSecond = second;
-    const total = this.extent();
-    root.setAttribute("aria-valuemin", "0");
-    root.setAttribute("aria-valuemax", String(Math.floor(total / 1000)));
-    root.setAttribute("aria-valuenow", String(second));
-    root.setAttribute("aria-valuetext", `${formatTime(this.clock.state.sourceMs)} of ${formatTime(total)}`);
+    position.textContent = `Playhead at ${formatTime(this.clock.state.sourceMs)} of ${formatTime(this.extent())}.`;
   }
 
   private xOf(e: { clientX: number }): number {

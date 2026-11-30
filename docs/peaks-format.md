@@ -61,7 +61,11 @@ layout bumps the version, and the storage key includes it
 
 ## When it arrives
 
-The peaks job runs alongside transcription and never changes the media state.
+The peaks job runs alongside transcription and never changes the media state. The
+worker runs it in its light lane (probe and peaks, 2 at a time by default), separate
+from the heavy lane (transcribe and export, 1 at a time), so it never waits behind a long
+transcription (`worker/cutline_worker/runner.py`, `CUTLINE_WORKER_LIGHT_*` /
+`CUTLINE_WORKER_HEAVY_CONCURRENCY`).
 "ready" means the transcript is written; `peaks_url` is set whenever peaks finish,
 before or after that, and a MediaEvent is published when it is. The waveform view
 should show a placeholder while `peaks_url` is null.

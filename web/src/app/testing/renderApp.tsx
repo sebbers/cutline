@@ -1,7 +1,7 @@
 /** Render the whole app at a route, wired to MSW (via the api client) and a fake EventSource. */
 import { render } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
-import { StrictMode, useEffect } from "react";
+import { StrictMode, useLayoutEffect } from "react";
 import { vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router";
 
@@ -16,7 +16,9 @@ let currentPath = "";
 
 function LocationProbe() {
   const location = useLocation();
-  useEffect(() => {
+  // A layout effect, so the path is current as soon as the navigation's commit is: a passive
+  // effect can run after a test's waitFor has already read the old path (a flake under load).
+  useLayoutEffect(() => {
     currentPath = location.pathname + location.search;
   }, [location]);
   return null;

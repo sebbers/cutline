@@ -31,7 +31,7 @@ from cutline_core.models.jobs import JobKind
 from cutline_core.queue import Handler, JobContext, PermanentJobError
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage
-from cutline_worker.runner import Worker, serve
+from cutline_worker.runner import Lane, Worker, WorkerSettings, lanes_from_settings, serve
 
 pytestmark = pytest.mark.db
 
@@ -414,6 +414,104 @@ async def test_notify_wakes_an_idle_worker(pool: asyncpg.Pool, dsn: str) -> None
         await asyncio.wait_for(started.wait(), 15)
 
 
+async def test_peaks_does_not_wait_behind_a_long_transcription(pool: asyncpg.Pool, dsn: str) -> None:
+    """The light lane runs peaks while the heavy lane is busy with a transcription."""
+    transcribing = asyncio.Event()
+    let_transcribe_finish = asyncio.Event()
+
+    async def transcribe(ctx: JobContext) -> None:
+        transcribing.set()
+        await asyncio.wait_for(let_transcribe_finish.wait(), 30)
+
+    async def peaks(ctx: JobContext) -> None:
+        await asyncio.sleep(0.05)
+
+    handlers: dict[JobKind, Handler] = {"transcribe": transcribe, "peaks": peaks, "probe": peaks}
+    lanes = lanes_from_settings(WorkerSettings(), sorted(handlers))
+    assert [(lane.name, sorted(lane.kinds), lane.concurrency) for lane in lanes] == [
+        ("light", ["peaks", "probe"], 2),
+        ("heavy", ["transcribe"], 1),
+    ]
+    transcribe_id = await _enqueue(pool, "transcribe")
+    try:
+        async with _worker(pool, dsn, handlers, lanes=lanes) as worker:
+            await asyncio.wait_for(transcribing.wait(), 10)
+            # Enqueued after the transcription started, with the heavy lane full.
+            peaks_id = await _enqueue(pool, "peaks")
+            second_transcribe = await _enqueue(pool, "transcribe")
+            await _eventually(_state_is(pool, peaks_id, "succeeded"), 10, "the peaks job")
+            assert (await _job(pool, transcribe_id))["state"] == "running"
+            # The heavy lane stays at its limit of one.
+            assert (await _job(pool, second_transcribe))["state"] == "queued"
+            assert worker.running == 1
+            let_transcribe_finish.set()
+            await _eventually(_state_is(pool, second_transcribe, "succeeded"), 10, "the second transcription")
+            assert (await _job(pool, transcribe_id))["state"] == "succeeded"
+    finally:
+        let_transcribe_finish.set()
+
+
+async def test_single_lane_would_have_blocked_peaks(pool: asyncpg.Pool, dsn: str) -> None:
+    """The control for the test above: one lane of one blocks peaks behind transcribe."""
+    let_go = asyncio.Event()
+    started = asyncio.Event()
+
+    async def transcribe(ctx: JobContext) -> None:
+        started.set()
+        await asyncio.wait_for(let_go.wait(), 30)
+
+    async def peaks(ctx: JobContext) -> None:
+        pass
+
+    await _enqueue(pool, "transcribe")
+    try:
+        async with _worker(pool, dsn, {"transcribe": transcribe, "peaks": peaks}, concurrency=1):
+            await asyncio.wait_for(started.wait(), 10)
+            peaks_id = await _enqueue(pool, "peaks")
+            await asyncio.sleep(0.5)
+            assert (await _job(pool, peaks_id))["state"] == "queued"
+            let_go.set()
+            await _eventually(_state_is(pool, peaks_id, "succeeded"), 10, "peaks after the transcription")
+    finally:
+        let_go.set()
+
+
+def test_lane_settings_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CUTLINE_WORKER_LIGHT_KINDS", '["peaks"]')
+    monkeypatch.setenv("CUTLINE_WORKER_LIGHT_CONCURRENCY", "3")
+    monkeypatch.setenv("CUTLINE_WORKER_HEAVY_CONCURRENCY", "2")
+    ws = WorkerSettings()
+    lanes = lanes_from_settings(ws, ["export", "peaks", "probe", "transcribe"])
+    assert [(lane.name, sorted(lane.kinds), lane.concurrency) for lane in lanes] == [
+        ("light", ["peaks"], 3),
+        ("heavy", ["export", "probe", "transcribe"], 2),
+    ]
+    # Only light kinds handled: one lane.
+    assert [lane.name for lane in lanes_from_settings(ws, ["peaks"])] == ["light"]
+
+    async def noop(ctx: JobContext) -> None:
+        pass
+
+    def build(lanes: list[Lane]) -> Worker:
+        return Worker(
+            None,  # type: ignore[arg-type]  # never touched: the constructor rejects bad lanes first
+            settings=Settings(),
+            storage=InMemoryStorage(),
+            handlers={"probe": noop, "peaks": noop},
+            lanes=lanes,
+        )
+
+    with pytest.raises(ValueError, match="kinds in no lane"):
+        build([Lane("a", frozenset({"probe"}), 1)])
+    with pytest.raises(ValueError, match="repeats"):
+        build([Lane("a", frozenset({"probe", "peaks"}), 1), Lane("b", frozenset({"peaks"}), 1)])
+    with pytest.raises(ValueError, match="no handler"):
+        build([Lane("a", frozenset({"probe", "peaks", "export"}), 1)])
+    with pytest.raises(ValueError, match="at least 1"):
+        build([Lane("a", frozenset({"probe", "peaks"}), 0)])
+    assert build([Lane("a", frozenset({"probe"}), 2), Lane("b", frozenset({"peaks"}), 1)]).concurrency == 3
+
+
 async def test_serve_returns_1_when_storage_is_unavailable(dsn: str) -> None:
     def broken(_: Settings) -> InMemoryStorage:
         raise RuntimeError("no bucket")
@@ -479,7 +577,8 @@ WORKER_SCRIPT = textwrap.dedent(
 
     handler = transcribe if MODE == "c10" else record
     ws = WorkerSettings(
-        concurrency=int(os.environ.get("B_CONCURRENCY", "1")),
+        light_concurrency=int(os.environ.get("B_CONCURRENCY", "1")),
+        heavy_concurrency=int(os.environ.get("B_CONCURRENCY", "1")),
         lease_seconds=int(os.environ.get("B_LEASE", "60")),
         grace_seconds=float(os.environ.get("B_GRACE", "5")),
         cancel_wait_seconds=1,

@@ -1,0 +1,248 @@
+/* The transcript: a calm, document-like reading column. */
+
+.view {
+  position: relative;
+}
+
+/* View controls stay reachable while the page scrolls. */
+.bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: 40rem;
+  margin: 0 auto var(--space-4);
+  padding: var(--space-2) 0;
+  background: var(--color-surface);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.barButton,
+.followButton,
+.miniButton {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2rem;
+  padding: 0 var(--space-3);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.barButton:hover,
+.miniButton:hover {
+  background: var(--color-surface-sunken);
+}
+
+.barButton[aria-pressed="true"] {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+.followButton {
+  margin-left: auto;
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-accent-text);
+}
+
+.followButton:hover {
+  background: var(--color-accent-hover);
+}
+
+.barHint {
+  margin-left: auto;
+  color: var(--color-text-subtle);
+  font-size: var(--text-xs);
+}
+
+.body {
+  position: relative;
+}
+
+.transcript {
+  max-width: 40rem;
+  margin: 0 auto;
+  font-size: var(--text-lg);
+  line-height: 1.8;
+  user-select: none;
+  -webkit-user-select: none;
+  border-radius: var(--radius-md);
+}
+
+/* Focus ring: keyboard focus, including keys pressed after a mouse focus (data-keyboard). */
+.transcript:focus-visible,
+.transcript:focus[data-keyboard] {
+  outline: 2px solid var(--color-focus);
+  outline-offset: var(--space-2);
+}
+
+.block + .block {
+  margin-top: var(--space-5);
+}
+
+.paragraph {
+  margin: 0;
+  overflow-wrap: break-word;
+}
+
+.word {
+  padding: 0.08em 0.05em;
+  border-radius: 3px;
+  cursor: text;
+  /* Keep scrolled-to words clear of the sticky bar and the player:
+     FOLLOW_TOP_PX and FOLLOW_BOTTOM_PX in TranscriptView.tsx. */
+  scroll-margin-top: 80px;
+  scroll-margin-bottom: 180px;
+}
+
+.word:hover {
+  background: var(--color-overlay);
+}
+
+.word[data-filler] {
+  background-image: linear-gradient(transparent 62%, var(--color-warning-soft) 62%);
+}
+
+/* Cut: struck through in the cut colour (4.8:1 light, 6.0:1 dark), no opacity. */
+.word[data-cut] {
+  color: var(--color-cut);
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+}
+
+/* Selected: a soft fill plus an accent underline (6.3:1 against the surface), which is the
+   cue that carries the selection; the space between selected words joins the band. */
+.word[data-selected],
+.space[data-selected] {
+  border-radius: 0;
+  background: var(--color-accent-soft);
+  box-shadow: inset 0 -2px 0 var(--color-accent);
+}
+
+.word[data-selected][data-cut] {
+  color: var(--color-cut-hover);
+}
+
+/* The playhead: a stronger accent tint that moves with playback. */
+.word[data-playing] {
+  background-color: color-mix(in srgb, var(--color-accent) 28%, var(--color-surface));
+}
+
+.word[data-playing][data-cut] {
+  background-color: var(--color-accent-soft);
+  color: var(--color-cut-hover);
+}
+
+/* The selection focus (the active descendant) while the transcript has keyboard focus. */
+.transcript:focus-visible .word[data-focus],
+.transcript:focus[data-keyboard] .word[data-focus] {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 1px;
+}
+
+.pause {
+  display: inline-block;
+  padding: 0 0.45em;
+  margin: 0 0.1em;
+  border: var(--border-width) dashed var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--color-text-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  vertical-align: 0.15em;
+  cursor: pointer;
+}
+
+.pause:hover {
+  border-color: var(--color-cut-hover);
+  color: var(--color-cut-hover);
+}
+
+/* Cut pause: cut-hover on cut-soft is 5.2:1 light, 6.5:1 dark. */
+.pause[data-cut] {
+  border-style: solid;
+  border-color: transparent;
+  background: var(--color-cut-soft);
+  color: var(--color-cut-hover);
+  text-decoration: line-through;
+}
+
+.pause[data-disabled] {
+  cursor: default;
+}
+
+.pause[data-disabled]:not([data-cut]):hover {
+  border-color: var(--color-border-strong);
+  color: var(--color-text-subtle);
+}
+
+.collapsed {
+  display: inline-block;
+  padding: 0 0.4em;
+  border-radius: var(--radius-pill);
+  background: var(--color-cut-soft);
+  color: var(--color-cut-hover);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  vertical-align: 0.1em;
+  cursor: pointer;
+}
+
+.collapsed:hover {
+  background: var(--color-cut-hover);
+  color: var(--color-cut-text);
+}
+
+/* The floating toolbar over a selection. */
+.mini {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 3;
+  display: flex;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-md);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.miniButton {
+  min-height: 1.75rem;
+  border-color: transparent;
+}
+
+.miniButton[data-tone="cut"] {
+  color: var(--color-cut);
+}
+
+.miniButton[data-tone="cut"]:hover {
+  background: var(--color-cut-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .barButton,
+  .followButton,
+  .miniButton {
+    transition: none;
+  }
+}
+
+/* A cut filler needs no filler mark, and the band would lower the cut colour's contrast. */
+.word[data-filler][data-cut] {
+  background-image: none;
+}

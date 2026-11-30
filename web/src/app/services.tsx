@@ -10,6 +10,8 @@ import type { BackoffOptions } from "../upload/plan";
 import { xhrPutPart, type PutPart } from "../upload/putPart";
 import type { AbortUpload } from "../upload/uploadMedia";
 import { browserEventSource, type EventSourceFactory } from "../projects/live/mediaFeed";
+import type { PlaybackClock } from "../editor/core/clock";
+import type { PlayerClockOptions } from "../editor/player";
 
 export interface Services {
   api: Api;
@@ -19,6 +21,14 @@ export interface Services {
   abortUpload: AbortUpload;
   upload?: { concurrency?: number; retries?: number; backoff?: BackoffOptions };
   feed?: { staleMs?: number; pollMs?: number; reconnectMs?: number };
+  /** Editor overrides for tests (a fake clock, a short autosave debounce). */
+  editor?: EditorServices;
+}
+
+export interface EditorServices {
+  /** Defaults to the player's createPlayerClock. */
+  createClock?: (options: PlayerClockOptions) => PlaybackClock;
+  autosaveDebounceMs?: number;
 }
 
 /**

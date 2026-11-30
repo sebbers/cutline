@@ -26,5 +26,9 @@ export function setupFakeBackend(initial: Partial<FakeState> = {}) {
       server.resetHandlers(...box.backend.handlers);
       return box.backend.state;
     },
+    /** Save an edit as if from another tab (bumps the revision), for 409 tests. */
+    saveAsAnotherTab(...args: Parameters<ReturnType<typeof createFakeBackend>["saveAsAnotherTab"]>) {
+      return box.backend.saveAsAnotherTab(...args);
+    },
   };
 }

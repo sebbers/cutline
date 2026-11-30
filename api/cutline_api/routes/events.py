@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
 from cutline_api.deps import Pool
-from cutline_api.errors import AUTHED, NOT_IMPLEMENTED, OWNED, ApiError
+from cutline_api.errors import AUTHED, OWNED, ApiError
 from cutline_api.events_hub import EventsHub, get_events_hub
 from cutline_api.routes.auth import CurrentUser
 from cutline_core import queue
@@ -30,8 +30,7 @@ STREAM_PREAMBLE = ": connected\nretry: 3000\n\n"
 # quiet stream from a dead one.
 PING = "event: ping\ndata: {}\n\n"
 
-# 501 stays documented while current_user (Track A) is still a Phase 0 stub.
-router = APIRouter(prefix="/v1", tags=["events"], responses=NOT_IMPLEMENTED)
+router = APIRouter(prefix="/v1", tags=["events"])
 
 
 @router.get("/jobs/{job_id}", summary="Job status (the polling fallback for SSE)", responses=OWNED)

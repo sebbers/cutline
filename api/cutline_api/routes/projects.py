@@ -15,7 +15,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Response, status
 
 from cutline_api.deps import DbErrorGuard, Pool, StorageDep
-from cutline_api.errors import AUTHED, NOT_IMPLEMENTED, OWNED, ApiError, _error
+from cutline_api.errors import AUTHED, OWNED, ApiError, _error
 from cutline_api.routes.auth import CurrentUser
 from cutline_core.models import Project, ProjectCreate, ProjectList, ProjectUpdate
 from cutline_core.queries import projects as projects_q
@@ -23,9 +23,7 @@ from cutline_core.queries.projects import PageKey
 
 log = logging.getLogger("cutline.api.projects")
 
-router = APIRouter(
-    prefix="/v1/projects", tags=["projects"], responses=NOT_IMPLEMENTED, dependencies=[DbErrorGuard]
-)
+router = APIRouter(prefix="/v1/projects", tags=["projects"], dependencies=[DbErrorGuard])
 
 
 def project_not_found() -> ApiError:

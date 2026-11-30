@@ -14,7 +14,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 from cutline_api.deps import DbErrorGuard, Pool
-from cutline_api.errors import NOT_IMPLEMENTED, OWNED, ApiError, _error
+from cutline_api.errors import OWNED, ApiError, _error
 from cutline_api.routes.auth import CurrentUser
 from cutline_core.models import Edit, EditConflictResponse, EditSaveRequest, ErrorBody
 from cutline_core.queries import edits as edits_q
@@ -25,7 +25,6 @@ from cutline_core.timeline import TimelineError, compute_timeline
 router = APIRouter(
     prefix="/v1/projects/{project_id}/edit",
     tags=["edits"],
-    responses=NOT_IMPLEMENTED,
     dependencies=[DbErrorGuard],
 )
 

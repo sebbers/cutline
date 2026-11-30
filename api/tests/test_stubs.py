@@ -1,12 +1,17 @@
-"""Every v1 route exists, takes a valid request, and answers 501 in the error envelope.
+"""Every v1 route exists, and the routes still stubbed answer 501 in the error envelope.
 
 The table below must list every route the app serves (the first test enforces that),
-so adding a route without a test fails. Owning tracks replace the 501 expectation for
-their routes with real tests as they implement them.
+so adding a route without a test fails. Routes in STUBBED (exports and share links,
+Phase 3) must answer 501; the implemented routes have real tests elsewhere
+(test_a_api.py, test_b_events.py and the e2e flow).
+
+`current_user` is overridden with a fixed user and `get_pool` with a dummy, so the
+stubs are reached without a database or a session.
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -14,6 +19,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cutline_api.app import create_app
+from cutline_api.deps import get_pool
+from cutline_api.routes.auth import current_user
+from cutline_core.models import User
 
 U = str(uuid4())
 TOKEN = "t" * 32
@@ -74,7 +82,31 @@ ROUTES: list[tuple[str, str, str, dict[str, Any] | None]] = [
     ("GET", "/v1/public/share/{token}", f"/v1/public/share/{TOKEN}", None),
 ]
 
+# Routes that are part of the contract but not built yet (Phase 3: exports and share).
+STUBBED: set[tuple[str, str]] = {
+    ("POST", "/v1/projects/{project_id}/exports"),
+    ("GET", "/v1/exports/{export_id}"),
+    ("GET", "/v1/exports/{export_id}/download"),
+    ("POST", "/v1/projects/{project_id}/share-links"),
+    ("GET", "/v1/projects/{project_id}/share-links"),
+    ("POST", "/v1/share-links/{share_link_id}/revoke"),
+    ("GET", "/v1/public/share/{token}"),
+}
+STUB_ROUTES = [r for r in ROUTES if (r[0], r[1]) in STUBBED]
+
+FIXED_USER = User(id=uuid4(), email="stub@example.com", created_at=datetime(2026, 1, 1, tzinfo=UTC))
+
+
+class _NoPool:
+    """Stands in for the asyncpg pool. A stub that touched it would fail loudly."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"a stub used the database pool ({name})")
+
+
 app = create_app()
+app.dependency_overrides[current_user] = lambda: FIXED_USER
+app.dependency_overrides[get_pool] = lambda: _NoPool()
 # No `with`: the lifespan (and so the database pool) is not started. Stubs need neither.
 client = TestClient(app)
 
@@ -87,10 +119,11 @@ def test_table_covers_every_v1_route() -> None:
         for method in item
     }
     assert served == {(m, t) for m, t, _, _ in ROUTES}
+    assert {(m, t) for m, t, _, _ in STUB_ROUTES} == STUBBED
 
 
 @pytest.mark.parametrize(
-    ("method", "template", "path", "body"), ROUTES, ids=[f"{r[0]} {r[1]}" for r in ROUTES]
+    ("method", "template", "path", "body"), STUB_ROUTES, ids=[f"{r[0]} {r[1]}" for r in STUB_ROUTES]
 )
 def test_stub_returns_501(method: str, template: str, path: str, body: dict[str, Any] | None) -> None:
     del template
@@ -105,8 +138,7 @@ def test_stub_returns_501(method: str, template: str, path: str, body: dict[str,
 
 
 def test_invalid_body_is_422_not_501() -> None:
-    # On an authed route the session check runs first (401, or 501 while stubbed),
-    # so check validation on a public route.
+    # Validation runs before the handler, so a bad body never reaches a stub or the pool.
     resp = client.post("/v1/auth/magic-link", json={"email": "not-an-email"})
     assert resp.status_code == 422
 

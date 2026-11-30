@@ -21,12 +21,24 @@ def _ops() -> list[tuple[str, str, dict[str, Any]]]:
     return [(m, p, op) for p, item in doc["paths"].items() for m, op in item.items()]
 
 
-def test_every_v1_route_documents_its_success_body_and_the_stub() -> None:
+# Routes still stubbed (Phase 3). Only these document 501; implemented routes must not.
+STUBBED_PREFIXES = ("/v1/exports", "/v1/share-links", "/v1/public/share")
+STUBBED_SUFFIXES = ("/exports", "/share-links")
+
+
+def _stubbed(path: str) -> bool:
+    return path.startswith(STUBBED_PREFIXES) or path.endswith(STUBBED_SUFFIXES)
+
+
+def test_every_v1_route_documents_its_success_body() -> None:
     for method, path, op in _ops():
         if not path.startswith("/v1/"):
             continue
         responses = op["responses"]
-        assert "501" in responses, f"{method} {path} does not document 501"
+        if _stubbed(path):
+            assert "501" in responses, f"{method} {path} is a stub but does not document 501"
+        else:
+            assert "501" not in responses, f"{method} {path} is implemented but still documents 501"
         success = [code for code in responses if code.startswith("2")]
         assert len(success) == 1, f"{method} {path}: {success}"
         if success[0] == "204":

@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Response, Security, status
 from fastapi.security import APIKeyCookie
 
 from cutline_api.deps import AppSettings, ClientIp, DbErrorGuard, Email, IpLimiter, Pool
-from cutline_api.errors import AUTHED, NOT_IMPLEMENTED, ApiError, _error
+from cutline_api.errors import AUTHED, ApiError, _error
 from cutline_core.email import EmailUnavailable
 from cutline_core.models import MagicLinkRequest, MagicLinkVerifyRequest, OkResponse, SessionResponse, User
 from cutline_core.models.auth import SESSION_COOKIE
@@ -45,7 +45,7 @@ async def current_user(token: SessionToken, pool: Pool) -> User:
 
 CurrentUser = Annotated[User, Depends(current_user)]
 
-router = APIRouter(prefix="/v1/auth", tags=["auth"], responses=NOT_IMPLEMENTED, dependencies=[DbErrorGuard])
+router = APIRouter(prefix="/v1/auth", tags=["auth"], dependencies=[DbErrorGuard])
 
 # Purge old links on about one request in this many.
 PURGE_ONE_IN = 20

@@ -24,7 +24,7 @@ import asyncpg
 from fastapi import APIRouter, status
 
 from cutline_api.deps import AppSettings, DbErrorGuard, Pool, StorageDep, track_a_startup
-from cutline_api.errors import NOT_IMPLEMENTED, OWNED, ApiError, _error
+from cutline_api.errors import OWNED, ApiError, _error
 from cutline_api.routes.auth import CurrentUser
 from cutline_core import queue
 from cutline_core.models import (
@@ -52,7 +52,6 @@ log = logging.getLogger("cutline.api.media")
 router = APIRouter(
     prefix="/v1",
     tags=["media"],
-    responses=NOT_IMPLEMENTED,
     dependencies=[DbErrorGuard],
     lifespan=track_a_startup,
 )

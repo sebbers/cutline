@@ -360,20 +360,48 @@ def _bound(ms: int) -> str:
     return f"{ms / 1000 - _EPS_S:.7f}"
 
 
-def audio_chain(kept: Sequence[tuple[int, int]], source_duration_ms: int, out_label: str) -> list[str]:
+def _batches(n: int) -> list[range]:
+    """Split n ranges into about sqrt(n) consecutive batches of about sqrt(n) each."""
+    size = math.isqrt(n - 1) + 1 if n > 1 else 1
+    return [range(i, min(i + size, n)) for i in range(0, n, size)]
+
+
+def audio_chain(
+    kept: Sequence[tuple[int, int]], source_duration_ms: int, out_label: str, *, lead: str = ""
+) -> list[str]:
     """Sample-accurate audio: one atrim per kept range, faded at cuts, then concatenated.
 
-    `asplit` hands every decoded frame to each range's atrim, which drops what isn't
-    in its range. The ranges are sorted and disjoint, so only the range being written
-    ever holds frames: the graph streams, whatever the number of ranges.
+    Every decoded frame must reach the atrim of the range it belongs to. Handing each
+    frame to all N atrims (one big `asplit`) costs O(N) filter calls per frame, which
+    for 1000 ranges dominates the render. So the ranges are cut into about sqrt(N)
+    batches: an `asplit` feeds one `aselect` gate per batch, which passes only frames
+    overlapping that batch's span, and the gate's own `asplit` feeds the batch's
+    atrims. A frame costs about 2 sqrt(N) calls. The ranges are sorted and disjoint, so
+    only the range being written ever holds frames: the graph streams.
+
+    `lead` is a chain applied to the source audio first (padding to the container clock).
     """
     n = len(kept)
     parts: list[str] = []
-    labels = [f"s{i}" for i in range(n)]
-    if n > 1:
-        parts.append("[0:a:0]asplit=" + str(n) + "".join(f"[{x}]" for x in labels))
+    head = "[0:a:0]" + (lead + "," if lead else "")
+    src_of: dict[int, str] = {i: f"[s{i}]" for i in range(n)}
+    batches = _batches(n)
+    if n == 1:
+        src_of = {0: head}
+    elif len(batches) == 1:
+        parts.append(head + f"asplit={n}" + "".join(src_of.values()))
+    else:
+        parts.append(head + f"asplit={len(batches)}" + "".join(f"[b{j}]" for j in range(len(batches))))
+        for j, batch in enumerate(batches):
+            lo, hi = kept[batch[0]][0], kept[batch[-1]][1]
+            # Frames overlapping [lo, hi): end after lo and start before hi.
+            gate = f"aselect='gt(t+samples_n/sample_rate,{_secs(lo)})*lt(t,{_secs(hi)})'"
+            if len(batch) == 1:
+                parts.append(f"[b{j}]{gate}{src_of[batch[0]]}")
+            else:
+                outs = "".join(src_of[i] for i in batch)
+                parts.append(f"[b{j}]{gate},asplit={len(batch)}{outs}")
     for i, (start, end) in enumerate(kept):
-        src = f"[{labels[i]}]" if n > 1 else "[0:a:0]"
         length = end - start
         fade = min(FADE_MS, length / 2)
         chain = [f"atrim=start={_secs(start)}:end={_secs(end)}", "asetpts=PTS-STARTPTS"]
@@ -382,10 +410,39 @@ def audio_chain(kept: Sequence[tuple[int, int]], source_duration_ms: int, out_la
         if end < source_duration_ms:  # a cut after it
             chain.append(f"afade=t=out:st={_secs(length - fade)}:d={_secs(fade)}")
         dst = f"[c{i}]" if n > 1 else f"[{out_label}]"
-        parts.append(src + ",".join(chain) + dst)
+        parts.append(src_of[i] + ",".join(chain) + dst)
     if n > 1:
         parts.append("".join(f"[c{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[{out_label}]")
     return parts
+
+
+def _search(var: str, starts: Sequence[int], leaves: Sequence[str], lo: int, hi: int) -> str:
+    """A balanced binary search over ranges [lo, hi): `leaves[i]` for the range holding `var`.
+
+    ffmpeg's if() evaluates only the branch it takes, so a frame costs O(log N), not O(N).
+    """
+    if hi - lo == 1:
+        return leaves[lo]
+    mid = (lo + hi) // 2
+    left = _search(var, starts, leaves, lo, mid)
+    right = _search(var, starts, leaves, mid, hi)
+    return f"if(lt({var},{_bound(starts[mid])}),{left},{right})"
+
+
+def keep_expr(kept: Sequence[tuple[int, int]]) -> str:
+    """1 for a frame time inside a kept range [s, e), else 0 (for `select`, variable t)."""
+    leaves = [f"gte(t,{_bound(s)})*lt(t,{_bound(e)})" for s, e in kept]
+    return _search("t", [s for s, _ in kept], leaves, 0, len(kept))
+
+
+def shift_expr(kept: Sequence[tuple[int, int]]) -> str:
+    """Seconds cut before the kept range holding T (for `setpts`; only kept frames reach it)."""
+    leaves: list[str] = []
+    offset = 0
+    for s, e in kept:
+        leaves.append(_secs(s - offset))
+        offset += e - s
+    return _search("T", [s for s, _ in kept], leaves, 0, len(kept))
 
 
 def video_chain(plan: RenderPlan, out_label: str) -> str:
@@ -398,22 +455,10 @@ def video_chain(plan: RenderPlan, out_label: str) -> str:
     output's `-t` stops it at the edit's length.
     """
     assert plan.frame is not None and plan.fps is not None
-    keep = "+".join(f"gte(t,{_bound(s)})*lt(t,{_bound(e)})" for s, e in plan.kept)
-    steps: list[str] = []
-    removed_before = 0  # ms cut before the current range
-    offset = 0
-    prev = 0
-    for s, e in plan.kept:
-        removed_before = s - offset
-        if removed_before != prev:
-            steps.append(f"gte(T,{_bound(s)})*{_secs(removed_before - prev)}")
-        prev = removed_before
-        offset += e - s
-    shift = "+".join(steps) if steps else "0"
     f = plan.frame
     chain = [
-        f"select='{keep}'",
-        f"setpts='PTS-({shift})/TB'",
+        f"select='{keep_expr(plan.kept)}'",
+        f"setpts='PTS-({shift_expr(plan.kept)})/TB'",
         f"fps=fps={plan.fps.numerator}/{plan.fps.denominator}",
         "tpad=stop_mode=clone:stop=2",
         f"crop={f.crop_w}:{f.crop_h}:(iw-{f.crop_w})/2:(ih-{f.crop_h})/2",

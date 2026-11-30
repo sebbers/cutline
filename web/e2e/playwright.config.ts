@@ -33,7 +33,9 @@ export default defineConfig({
     channel: "chrome",
     headless: true,
     trace: "retain-on-failure",
-    video: "retain-on-failure",
+    // Video recording needs a Playwright-downloaded ffmpeg; we use the installed Chrome and
+    // download no Playwright binaries, so rely on traces (which include screenshots) instead.
+    video: "off",
     screenshot: "only-on-failure",
     launchOptions: {
       // The player tests play audio without a click first in some paths; never let

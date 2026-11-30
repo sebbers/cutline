@@ -13,6 +13,8 @@ dev = [
   "ruff>=0.8",
   "mypy>=1.13",
   "asyncpg-stubs>=0.30",
+  "moto[s3]>=5.0",
+  "boto3-stubs[s3]>=1.35",
 ]
 
 [tool.uv]

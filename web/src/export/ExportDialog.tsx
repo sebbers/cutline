@@ -53,7 +53,7 @@ export interface ExportDialogProps {
   onClose: () => void;
   /** While open, editor shortcuts are paused (the dialog's scope is pushed). */
   registry?: ShortcutRegistry;
-  /** Starts a download. Defaults to navigating to the URL (the file is sent as an attachment). */
+  /** Starts a download. Defaults to opening the URL in this tab: the file comes as an attachment, so the page stays. */
   openUrl?: (url: string) => void;
   /** Defaults to the Clipboard API. */
   copyText?: (text: string) => Promise<void>;
@@ -67,7 +67,7 @@ class ExportBlocked extends Error {
 const CHANGED_ELSEWHERE = "This project was changed in another tab. Choose Load latest or Keep mine, then export.";
 
 function defaultOpenUrl(url: string): void {
-  window.location.assign(url);
+  window.open(url, "_self");
 }
 
 function defaultCopyText(text: string): Promise<void> {

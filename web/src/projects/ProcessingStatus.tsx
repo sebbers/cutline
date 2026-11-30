@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+
 import type { Job, Media } from "../api/types";
 import type { FeedMode } from "./live/mediaFeed";
 import { useMediaFeed } from "./live/useMediaFeed";
@@ -73,9 +75,19 @@ export function EditorSlot({ media }: { media: Media }) {
   );
 }
 
-export function ProcessingStatus({ initialMedia, jobId }: { initialMedia: Media; jobId: string | null }) {
+export function ProcessingStatus({
+  initialMedia,
+  jobId,
+  renderUnfinished,
+}: {
+  initialMedia: Media;
+  jobId: string | null;
+  /** Shown instead when the media goes back to "uploading" (a dead completion claim reverted). */
+  renderUnfinished?: (media: Media) => ReactNode;
+}) {
   const { media: liveMedia, job, mode, error } = useMediaFeed(initialMedia, jobId);
   const media = liveMedia ?? initialMedia;
+  if (media.state === "uploading" && renderUnfinished) return <>{renderUnfinished(media)}</>;
   const statuses = stepStatuses(media, job);
   const connection = connectionText(mode);
   const failure = media.state === "failed" ? (media.error ?? job?.last_error ?? "Processing failed.") : null;

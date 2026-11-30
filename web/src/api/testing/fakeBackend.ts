@@ -88,6 +88,8 @@ export interface FakeState {
   media: Map<string, Media>;
   jobs: Map<string, Job>;
   uploads: Map<string, FakeUpload>;
+  /** Media whose project has saved edits: the api refuses to abort (or replace) them. */
+  mediaWithEdits: Set<string>;
   partSize: number;
   /** part number → how many of its PUTs should fail before one succeeds */
   failPart: Map<number, number>;
@@ -134,6 +136,7 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
     media: new Map(),
     jobs: new Map(),
     uploads: new Map(),
+    mediaWithEdits: new Set(),
     partSize: 8 * 1024 * 1024,
     failPart: new Map(),
     failStatus: new Map(),
@@ -313,6 +316,9 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       if (!media) return reply(404, notFound());
       if (media.state !== "uploading" && media.state !== "failed") {
         return reply(409, errorBody("upload_finished", `The upload has finished (media is ${media.state})`));
+      }
+      if (state.mediaWithEdits.has(media.id)) {
+        return reply(409, errorBody("media_has_edits", "This project has saved edits; create a new project instead"));
       }
       state.media.delete(media.id);
       state.uploads.delete(media.id);

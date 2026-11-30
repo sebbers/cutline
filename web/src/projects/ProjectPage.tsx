@@ -103,6 +103,28 @@ export function ProjectPage() {
     );
   }
 
+  /** An upload started but never completed: found on load, or reverted by the server's backstop. */
+  const unfinished = (item: Media) => (
+    <section className={`surface ${styles.status}`} aria-labelledby="unfinished-heading">
+      <div className={styles.fileInfo}>
+        <h2 id="unfinished-heading">Upload not finished</h2>
+        <p className="muted">
+          An upload of {item.original_filename} was started but never completed. Start over to upload a file again.
+        </p>
+      </div>
+      {resetError !== null && (
+        <p className="notice notice-error" role="alert">
+          {resetError}
+        </p>
+      )}
+      <div>
+        <button type="button" className="btn btn-primary" disabled={resetting} onClick={() => void startOver(item.id)}>
+          {resetting ? "Resetting…" : "Start over"}
+        </button>
+      </div>
+    </section>
+  );
+
   const { project, media, jobId } = state;
   return (
     <div className={styles.page}>
@@ -118,32 +140,9 @@ export function ProjectPage() {
       {media === null ? (
         <UploadArea projectId={project.id} onUploaded={onUploaded} />
       ) : media.state === "uploading" ? (
-        <section className={`surface ${styles.status}`} aria-labelledby="unfinished-heading">
-          <div className={styles.fileInfo}>
-            <h2 id="unfinished-heading">Upload not finished</h2>
-            <p className="muted">
-              An upload of {media.original_filename} was started but never completed. Start over to upload a file
-              again.
-            </p>
-          </div>
-          {resetError !== null && (
-            <p className="notice notice-error" role="alert">
-              {resetError}
-            </p>
-          )}
-          <div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={resetting}
-              onClick={() => void startOver(media.id)}
-            >
-              {resetting ? "Resetting…" : "Start over"}
-            </button>
-          </div>
-        </section>
+        unfinished(media)
       ) : (
-        <ProcessingStatus key={media.id} initialMedia={media} jobId={jobId} />
+        <ProcessingStatus key={media.id} initialMedia={media} jobId={jobId} renderUnfinished={unfinished} />
       )}
     </div>
   );

@@ -63,6 +63,17 @@ describe("abort through DELETE /v1/media/{id}/upload", () => {
     expect(state.uploads.get(second ?? "")?.completedWith?.map((p) => p.part_number)).toEqual([1, 2, 3]);
   });
 
+  it("reports media_has_edits from the server", async () => {
+    const project = makeProject();
+    const item = makeMedia({ project_id: project.id, state: "failed", original_filename: "old.mp3" });
+    project.media_id = item.id;
+    const state = fake.reset({ projects: [project], media: new Map([[item.id, item]]) });
+    state.mediaWithEdits.add(item.id);
+    const api = createApi({ baseUrl: TEST_ORIGIN });
+    await expect(apiAbortUpload(api)(item.id)).rejects.toMatchObject({ status: 409, code: "media_has_edits" });
+    expect(state.media.has(item.id)).toBe(true);
+  });
+
   it("surfaces a refused abort instead of pretending the project is free", async () => {
     const project = makeProject();
     const item = makeMedia({ project_id: project.id, state: "uploading", original_filename: "old.mp3" });
@@ -141,5 +152,34 @@ describe("the completing state", () => {
       sources.latest.send({ type: "media", media: { ...item, state: "uploaded", updated_at: "2026-11-29T12:00:05Z" } });
     });
     expect(step("Uploaded").textContent).toContain("(done)");
+  });
+});
+
+describe("a completion claim reverted by the server", () => {
+  it("goes from Finishing… to Start over when the media event says uploading", async () => {
+    const project = makeProject();
+    const item = makeMedia({ project_id: project.id, state: "completing", original_filename: "talk.mp3" });
+    project.media_id = item.id;
+    project.media_state = "completing";
+    const state = fake.reset({ projects: [project], media: new Map([[item.id, item]]) });
+    const api = createApi({ baseUrl: TEST_ORIGIN });
+    const { user, sources } = renderApp(`/projects/${project.id}`, { api, abortUpload: apiAbortUpload(api) });
+    await screen.findByRole("heading", { name: "talk.mp3" });
+    expect(step("Finishing…").getAttribute("aria-current")).toBe("step");
+
+    await waitFor(() => {
+      expect(sources.created.length).toBeGreaterThan(0);
+    });
+    item.state = "uploading"; // what the worker's backstop did to the stale claim
+    act(() => {
+      sources.latest.open();
+      sources.latest.send({ type: "media", media: { ...item, updated_at: "2026-11-29T12:10:00Z" } });
+    });
+    expect(await screen.findByRole("heading", { name: "Upload not finished" })).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Start over" }));
+    expect(await screen.findByLabelText("Choose a file")).toBeTruthy();
+    expect(state.media.has(item.id)).toBe(false);
+    expect(project.media_id).toBeNull();
   });
 });

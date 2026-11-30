@@ -4,7 +4,7 @@ from cutline_core.models.auth import MagicLinkRequest, MagicLinkVerifyRequest, S
 from cutline_core.models.common import ErrorBody, ErrorResponse, OkResponse
 from cutline_core.models.edits import Cut, Edit, EditConflictResponse, EditSaveRequest, PauseCut, WordCut
 from cutline_core.models.events import ExportEvent, JobEvent, MediaEvent, ServerEvent
-from cutline_core.models.exports import Export, ExportCreate, ExportDownload, ExportJobPayload
+from cutline_core.models.exports import Export, ExportCreate, ExportDownload, ExportJobPayload, ExportList
 from cutline_core.models.health import Health
 from cutline_core.models.jobs import Job
 from cutline_core.models.media import (
@@ -43,6 +43,7 @@ __all__ = [
     "ExportDownload",
     "ExportEvent",
     "ExportJobPayload",
+    "ExportList",
     "Health",
     "Job",
     "JobEvent",

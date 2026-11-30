@@ -52,6 +52,19 @@ viewer                             │                                  │
 6. **Public page.** `GET /v1/public/share/{token}` needs no session. Unknown and revoked
    tokens are 404 (C8). It returns `PublicShare`.
 
+Track I's choices on top of the above:
+
+- **Reuse.** Creating an export identical to one that is `queued`, `rendering` or `ready`
+  (same revision, format, captions and aspect) returns that export (still 201) and queues
+  nothing. A `failed` one is not reused, so asking again retries. Concurrent identical
+  requests are serialized by locking the edit revision row, so they yield one export.
+- **List.** `GET /v1/projects/{id}/exports` returns the newest 100 exports (`ExportList`).
+  `Export.job_id` names the render job, so the dialog can show its JobEvent progress.
+- **Rate limit.** The public route allows 60 requests per minute per client IP, in process
+  (like the sign-in limit), and answers 429 beyond that.
+- **Saving first.** The export dialog flushes autosave, then exports the saved revision; a
+  project that was never saved gets its uncut edit saved as revision 1.
+
 ## Privacy rule
 
 A share link never lets a viewer fetch the uncut source or read a cut word.

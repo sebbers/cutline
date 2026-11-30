@@ -60,8 +60,17 @@ class Export(ApiModel):
     height: int | None = Field(default=None, description="Rendered picture height (mp4 only)")
     size_bytes: int | None = Field(default=None, description="Size of the rendered file")
     error: str | None = None
+    job_id: UUID | None = Field(
+        default=None, description="The render job, so a client can follow its JobEvent progress"
+    )
     created_at: datetime
     updated_at: datetime
+
+
+class ExportList(ApiModel):
+    """A project's exports, newest first."""
+
+    items: list[Export]
 
 
 class ExportDownload(ApiModel):

@@ -21,13 +21,13 @@ def _ops() -> list[tuple[str, str, dict[str, Any]]]:
     return [(m, p, op) for p, item in doc["paths"].items() for m, op in item.items()]
 
 
-# Routes still stubbed (Phase 3). Only these document 501; implemented routes must not.
-STUBBED_PREFIXES = ("/v1/exports", "/v1/share-links", "/v1/public/share")
-STUBBED_SUFFIXES = ("/exports", "/share-links")
+# Routes still stubbed. Only these document 501; implemented routes must not. None are
+# left since Phase 3 (exports and share links).
+STUBBED_PATHS: frozenset[str] = frozenset()
 
 
 def _stubbed(path: str) -> bool:
-    return path.startswith(STUBBED_PREFIXES) or path.endswith(STUBBED_SUFFIXES)
+    return path in STUBBED_PATHS
 
 
 def test_every_v1_route_documents_its_success_body() -> None:

@@ -1260,6 +1260,42 @@ def _json(value: dict[str, Any]) -> Body:
     return body
 
 
+async def _export_id_body(owned: Owned) -> dict[str, Any]:
+    return {"export_id": owned.ids["export_id"]}
+
+
+def _needs_export(path: str) -> bool:
+    return "export" in path or "share-link" in path
+
+
+async def seed_export_and_link(pool: asyncpg.Pool, project_id: str) -> dict[str, str]:
+    """Revision 1 of the edit, a ready m4a export of it and a share link (Track I's routes)."""
+    pid = UUID(project_id)
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "INSERT INTO edits (project_id, revision, base_transcript_version) VALUES ($1, 1, 1)", pid
+        )
+        export_id = uuid4()
+        prefix = f"exports/{pid}/{export_id}/"
+        await conn.execute(
+            """INSERT INTO exports (id, project_id, revision, format, state, storage_key, vtt_key,
+                                    duration_ms, size_bytes)
+               VALUES ($1, $2, 1, 'm4a', 'ready', $3, $4, 1000, 10)""",
+            export_id,
+            pid,
+            prefix + "media.m4a",
+            prefix + "edit.vtt",
+        )
+        link_id = await conn.fetchval(
+            """INSERT INTO share_links (project_id, export_id, revision, token)
+               VALUES ($1, $2, 1, $3) RETURNING id""",
+            pid,
+            export_id,
+            uuid4().hex,
+        )
+    return {"export_id": str(export_id), "share_link_id": str(link_id)}
+
+
 # Every authed route that addresses one resource: (method, path) -> request body.
 # B calls it with A's ids and must get 404 not_found, exactly as for a missing id.
 OWNERSHIP_CASES: dict[tuple[str, str], Body] = {
@@ -1276,6 +1312,14 @@ OWNERSHIP_CASES: dict[tuple[str, str], Body] = {
     ("GET", "/v1/media/{media_id}/transcript"): _no_body,
     ("GET", "/v1/projects/{project_id}/edit"): _no_body,
     ("PUT", "/v1/projects/{project_id}/edit"): _json(save_body(0)),
+    # Track I (export and share). These paths get a seeded ready export and share link.
+    ("POST", "/v1/projects/{project_id}/exports"): _json({"revision": 1, "format": "m4a"}),
+    ("GET", "/v1/projects/{project_id}/exports"): _no_body,
+    ("GET", "/v1/exports/{export_id}"): _no_body,
+    ("GET", "/v1/exports/{export_id}/download"): _no_body,
+    ("POST", "/v1/projects/{project_id}/share-links"): _export_id_body,
+    ("GET", "/v1/projects/{project_id}/share-links"): _no_body,
+    ("POST", "/v1/share-links/{share_link_id}/revoke"): _no_body,
 }
 
 # Authed routes with no foreign resource to reach: they act on the caller themselves.
@@ -1289,12 +1333,6 @@ SELF_ONLY: dict[tuple[str, str], str] = {
 OTHER_TRACKS: dict[tuple[str, str], str] = {
     ("GET", "/v1/jobs/{job_id}"): "Track B (job queue)",
     ("GET", "/v1/events"): "Track B (job queue): streams only the caller's events",
-    ("POST", "/v1/projects/{project_id}/exports"): "Track I (export and share)",
-    ("GET", "/v1/exports/{export_id}"): "Track I (export and share)",
-    ("GET", "/v1/exports/{export_id}/download"): "Track I (export and share)",
-    ("POST", "/v1/projects/{project_id}/share-links"): "Track I (export and share)",
-    ("GET", "/v1/projects/{project_id}/share-links"): "Track I (export and share)",
-    ("POST", "/v1/share-links/{share_link_id}/revoke"): "Track I (export and share)",
 }
 
 
@@ -1359,6 +1397,8 @@ async def owned(env: Env) -> Owned:
 
 @pytest.mark.parametrize(("method", "path"), sorted(OWNERSHIP_CASES))
 async def test_other_users_resource_is_404(env: Env, owned: Owned, method: str, path: str) -> None:
+    if _needs_export(path):
+        owned.ids.update(await seed_export_and_link(env.pool, owned.ids["project_id"]))
     url = path.format(**owned.ids)
     body = await OWNERSHIP_CASES[(method, path)](owned)
     before = await snapshot(env, owned)
@@ -1383,6 +1423,20 @@ async def snapshot(env: Env, owned: Owned) -> tuple[Any, ...]:
         "SELECT id, state, upload_id, error, updated_at FROM media WHERE project_id = $1", pid
     )
     edits = await env.pool.fetchval("SELECT count(*) FROM edits WHERE project_id = $1", pid)
+    exports = await env.pool.fetch(
+        "SELECT id, state, updated_at FROM exports WHERE project_id = $1 ORDER BY id", pid
+    )
+    links = await env.pool.fetch(
+        "SELECT id, revoked_at FROM share_links WHERE project_id = $1 ORDER BY id", pid
+    )
     stored = {k: v for k, v in env.storage.objects.items()}
     uploads = {k: dict(v) for k, v in env.storage.uploads.items()}
-    return (tuple(project) if project else None, [tuple(m) for m in media], edits, stored, uploads)
+    return (
+        tuple(project) if project else None,
+        [tuple(m) for m in media],
+        edits,
+        [tuple(e) for e in exports],
+        [tuple(x) for x in links],
+        stored,
+        uploads,
+    )

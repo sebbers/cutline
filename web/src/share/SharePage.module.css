@@ -1,0 +1,128 @@
+.page {
+  display: grid;
+  grid-template-rows: 1fr auto;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--color-bg);
+}
+
+.main {
+  width: min(56rem, 100%);
+  margin-inline: auto;
+  padding: var(--space-8) var(--space-4) var(--space-6);
+}
+
+.center {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  min-height: 40vh;
+  align-content: center;
+  text-align: center;
+}
+
+.share {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.title {
+  font-size: var(--text-2xl);
+  letter-spacing: var(--tracking-tight);
+  overflow-wrap: anywhere;
+}
+
+.videoFrame {
+  width: 100%;
+  max-height: 75vh;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: #000;
+  box-shadow: var(--shadow-md);
+}
+
+.video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.audio {
+  width: 100%;
+}
+
+.transcript {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-5);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+
+.help {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.words {
+  max-height: 22rem;
+  overflow-y: auto;
+  font-size: var(--text-lg);
+  line-height: 1.7;
+}
+
+.word {
+  display: inline;
+  margin: 0;
+  padding: 0.05em 0.12em;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.word:hover {
+  background: var(--color-overlay);
+}
+
+.word:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 1px;
+}
+
+.word[data-active] {
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+  box-shadow: inset 0 -2px 0 var(--color-accent);
+}
+
+.footer {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-6) var(--space-4);
+  border-top: var(--border-width) solid var(--color-border);
+}
+
+.madeWith {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+
+.madeWith:hover {
+  color: var(--color-text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .word {
+    transition: background-color var(--duration-fast) var(--ease-out);
+  }
+}

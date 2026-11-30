@@ -66,6 +66,7 @@ def test_public_share_carries_only_the_rendered_export() -> None:
     assert set(PublicShare.model_fields) == {
         "title",
         "revision",
+        "language",  # the transcript's language, for the captions track (Track I)
         "media",
         "captions_url",
         "words",

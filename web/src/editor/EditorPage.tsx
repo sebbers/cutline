@@ -13,6 +13,7 @@ import { Link } from "react-router";
 import { describeError } from "../api/errors";
 import type { Media, Project } from "../api/types";
 import { focusOnMount } from "../app/focus";
+import { ExportDialog } from "../export/ExportDialog";
 import { Spinner } from "../app/FullPage";
 import { useServices } from "../app/services";
 import { createAutosave, type Autosave } from "./core/autosave";
@@ -141,6 +142,7 @@ function EditorSession({ project, doc, liveMedia }: { project: Project; doc: Edi
   const [slot] = useState(createSlot<Runtime>);
   const runtime = useSyncExternalStore(slot.subscribe, slot.get, slot.get);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const createClock = editor?.createClock ?? createPlayerClock;
   const debounceMs = editor?.autosaveDebounceMs;
 
@@ -202,6 +204,16 @@ function EditorSession({ project, doc, liveMedia }: { project: Project; doc: Edi
     <>
       <EditorHeader project={project}>
         <HeaderStatus store={store} />
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          aria-haspopup="dialog"
+          onClick={() => {
+            setExportOpen(true);
+          }}
+        >
+          Export
+        </button>
       </EditorHeader>
       <SaveNotices store={store} autosave={autosave} />
       <Toolbar
@@ -217,6 +229,17 @@ function EditorSession({ project, doc, liveMedia }: { project: Project; doc: Edi
       <div className={`surface ${styles.player}`} role="region" aria-label="Player">
         <PlayerBar store={store} clock={clock} />
       </div>
+      {exportOpen && (
+        <ExportDialog
+          project={project}
+          store={store}
+          autosave={autosave}
+          registry={registry}
+          onClose={() => {
+            setExportOpen(false);
+          }}
+        />
+      )}
       {helpOpen && (
         <ShortcutHelp
           registry={registry}

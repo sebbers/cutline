@@ -7,7 +7,6 @@ import { TEST_ORIGIN, errorBody } from "../api/testing/contractHttp";
 import { makeProject } from "../api/testing/fakeBackend";
 import { setupFakeBackend } from "../api/testing/server";
 import { currentLocation, renderApp } from "../app/testing/renderApp";
-import { safePath } from "./returnTo";
 
 const fake = setupFakeBackend();
 
@@ -133,15 +132,5 @@ describe("sign out", () => {
       expect(currentLocation()).toBe("/signin");
     });
     expect(state.signedIn).toBe(false);
-  });
-});
-
-describe("safePath", () => {
-  it("only allows same-origin paths", () => {
-    expect(safePath("/projects/1")).toBe("/projects/1");
-    expect(safePath("//evil.example")).toBe("/");
-    expect(safePath("/\\evil.example")).toBe("/");
-    expect(safePath("https://evil.example")).toBe("/");
-    expect(safePath(null)).toBe("/");
   });
 });

@@ -158,6 +158,12 @@ export function createApi(options: ApiOptions = {}) {
           body: { parts },
         }),
       ),
+    /** DELETE /v1/media/{id}/upload: abort an unfinished upload and free the project. */
+    abortUpload: async (mediaId: string, opts?: CallOptions): Promise<void> => {
+      await call(() =>
+        client.DELETE("/v1/media/{media_id}/upload", { ...init(opts), params: { path: { media_id: mediaId } } }),
+      );
+    },
   };
 }
 

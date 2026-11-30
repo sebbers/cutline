@@ -30,6 +30,8 @@ function stepStatuses(media: Media, job: Job | null): StepStatus[] {
       i === 0 ? "done" : failedAt === null ? "pending" : i < failedAt ? "done" : i === failedAt ? "failed" : "pending",
     );
   }
+  // "completing": the server is still assembling the uploaded parts (step 0, not done yet).
+  if (media.state === "completing") return STEPS.map((_, i) => (i === 0 ? "active" : "pending"));
   const index = STEPS.findIndex((s) => s.state === media.state);
   return STEPS.map((step, i) => {
     if (index < 0 || i > index) return "pending";
@@ -37,6 +39,15 @@ function stepStatuses(media: Media, job: Job | null): StepStatus[] {
     return step.state === "uploaded" || step.state === "ready" ? "done" : "active";
   });
 }
+
+/** Transcription progress (0..1) when the server reports it, else null (unknown). */
+export function transcribeProgress(job: Job | null): number | null {
+  if (job?.kind !== "transcribe" || job.state !== "running") return null;
+  const p = job.progress;
+  return typeof p === "number" && Number.isFinite(p) ? Math.min(1, Math.max(0, p)) : null;
+}
+
+const FINISHING = "Finishing…";
 
 function connectionText(mode: FeedMode): string | null {
   switch (mode) {
@@ -68,6 +79,8 @@ export function ProcessingStatus({ initialMedia, jobId }: { initialMedia: Media;
   const statuses = stepStatuses(media, job);
   const connection = connectionText(mode);
   const failure = media.state === "failed" ? (media.error ?? job?.last_error ?? "Processing failed.") : null;
+  const progress = transcribeProgress(job);
+  const percent = progress === null ? null : Math.floor(progress * 100);
 
   return (
     <div className={styles.stack}>
@@ -107,13 +120,30 @@ export function ProcessingStatus({ initialMedia, jobId }: { initialMedia: Media;
                 aria-current={status === "active" ? "step" : undefined}
               >
                 <span className={styles.dot} aria-hidden="true" />
-                <span className={styles.stepLabel}>{step.label}</span>
+                <span className={styles.stepLabel}>
+                  {i === 0 && media.state === "completing" ? FINISHING : step.label}
+                  {status === "active" && step.state === "transcribing" && percent !== null && (
+                    <span className={`mono ${styles.stepPercent}`}> {percent}%</span>
+                  )}
+                </span>
                 <span className="visually-hidden">
                   {status === "done" ? "(done)" : status === "active" ? "(in progress)" : status === "failed" ? "(failed)" : ""}
                 </span>
-                {status === "active" && step.state === "transcribing" && (
-                  <span className={styles.indeterminate} aria-hidden="true" />
-                )}
+                {status === "active" && step.state === "transcribing" &&
+                  (progress === null ? (
+                    <span className={styles.indeterminate} aria-hidden="true" />
+                  ) : (
+                    <span
+                      className={styles.determinate}
+                      role="progressbar"
+                      aria-label="Transcription progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={percent ?? 0}
+                    >
+                      <span className={styles.determinateFill} style={{ transform: `scaleX(${progress})` }} />
+                    </span>
+                  ))}
               </li>
             );
           })}
@@ -125,7 +155,9 @@ export function ProcessingStatus({ initialMedia, jobId }: { initialMedia: Media;
             ? "Ready to edit"
             : media.state === "failed"
               ? ""
-              : (STEPS.find((s) => s.state === media.state)?.label ?? "")}
+              : media.state === "completing"
+                ? FINISHING
+                : (STEPS.find((s) => s.state === media.state)?.label ?? "")}
         </p>
 
         {failure !== null && (

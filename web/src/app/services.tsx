@@ -5,6 +5,7 @@
 import { createContext, useContext, type ReactNode } from "react";
 
 import { createApi, type Api } from "../api/client";
+import { ApiError } from "../api/errors";
 import type { BackoffOptions } from "../upload/plan";
 import { xhrPutPart, type PutPart } from "../upload/putPart";
 import type { AbortUpload } from "../upload/uploadMedia";
@@ -21,17 +22,28 @@ export interface Services {
 }
 
 /**
- * MERGE: the abort-upload endpoint isn't in this branch's contract yet. At the merge, replace
- * this stub with a call through the generated client (see the Track D report).
+ * DELETE /v1/media/{id}/upload through the generated client. A 404 means the media is
+ * already gone (aborted from another tab, or the project was deleted), which is the
+ * outcome we wanted, so it counts as success.
  */
-export const noopAbortUpload: AbortUpload = () => Promise.resolve();
+export function apiAbortUpload(api: Api): AbortUpload {
+  return async (mediaId) => {
+    try {
+      await api.abortUpload(mediaId);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return;
+      throw error;
+    }
+  };
+}
 
 export function createBrowserServices(): Services {
+  const api = createApi();
   return {
-    api: createApi(),
+    api,
     createEventSource: browserEventSource,
     putPart: xhrPutPart,
-    abortUpload: noopAbortUpload,
+    abortUpload: apiAbortUpload(api),
   };
 }
 

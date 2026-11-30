@@ -12,6 +12,8 @@ export function mediaStateLabel(state: MediaState | null | undefined): StateLabe
       return { label: "No media", tone: "neutral" };
     case "uploading":
       return { label: "Uploading", tone: "progress" };
+    case "completing":
+      return { label: "Finishing…", tone: "progress" };
     case "uploaded":
       return { label: "Uploaded", tone: "progress" };
     case "probing":

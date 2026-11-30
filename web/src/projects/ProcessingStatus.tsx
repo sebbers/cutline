@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
-import type { Job, Media } from "../api/types";
+import type { Job, Media, Project } from "../api/types";
+import { EditorPage } from "../editor/EditorPage";
 import type { FeedMode } from "./live/mediaFeed";
 import { useMediaFeed } from "./live/useMediaFeed";
 import styles from "./ProjectPage.module.css";
@@ -64,30 +65,36 @@ function connectionText(mode: FeedMode): string | null {
   }
 }
 
-/** Phase 2: the editor (transcript, player, waveform) mounts in this slot once media is ready. */
-export function EditorSlot({ media }: { media: Media }) {
-  return (
-    <section className={`surface ${styles.editorSlot}`} aria-label="Editor" data-slot="editor" data-media-id={media.id}>
-      {/* PHASE 2 EDITOR SLOT: replace this placeholder with <Editor media={media} />. */}
-      <h2>Ready to edit</h2>
-      <p className="muted">The transcript editor arrives in the next phase. Your recording is transcribed and waiting.</p>
-    </section>
-  );
-}
-
+/**
+ * The processing panel while the media is being probed and transcribed; once it is ready,
+ * the editor takes the whole page (it has its own header, so `header` is not shown then).
+ */
 export function ProcessingStatus({
+  project,
   initialMedia,
   jobId,
+  header,
   renderUnfinished,
 }: {
+  project: Project;
   initialMedia: Media;
   jobId: string | null;
+  /** The page header, shown above the panel until the editor (with its own header) takes over. */
+  header?: ReactNode;
   /** Shown instead when the media goes back to "uploading" (a dead completion claim reverted). */
   renderUnfinished?: (media: Media) => ReactNode;
 }) {
   const { media: liveMedia, job, mode, error } = useMediaFeed(initialMedia, jobId);
   const media = liveMedia ?? initialMedia;
-  if (media.state === "uploading" && renderUnfinished) return <>{renderUnfinished(media)}</>;
+  if (media.state === "uploading" && renderUnfinished) {
+    return (
+      <>
+        {header}
+        {renderUnfinished(media)}
+      </>
+    );
+  }
+  if (media.state === "ready") return <EditorPage project={project} media={media} />;
   const statuses = stepStatuses(media, job);
   const connection = connectionText(mode);
   const failure = media.state === "failed" ? (media.error ?? job?.last_error ?? "Processing failed.") : null;
@@ -95,92 +102,91 @@ export function ProcessingStatus({
   const percent = progress === null ? null : Math.floor(progress * 100);
 
   return (
-    <div className={styles.stack}>
-      <section className={`surface ${styles.status}`} aria-labelledby="processing-heading">
-        <div className={styles.statusHeader}>
-          <div className={styles.fileInfo}>
-            <h2 id="processing-heading">{media.original_filename}</h2>
-            <p className="muted">
-              {[
-                media.duration_ms != null ? formatDuration(media.duration_ms) : null,
-                media.has_video === true
-                  ? media.width != null && media.height != null
-                    ? `Video ${media.width}×${media.height}`
-                    : "Video"
-                  : media.has_video === false
-                    ? "Audio"
-                    : null,
-              ]
-                .filter((x) => x !== null)
-                .join(" · ") || "Processing your upload"}
-            </p>
+    <>
+      {header}
+      <div className={styles.stack}>
+        <section className={`surface ${styles.status}`} aria-labelledby="processing-heading">
+          <div className={styles.statusHeader}>
+            <div className={styles.fileInfo}>
+              <h2 id="processing-heading">{media.original_filename}</h2>
+              <p className="muted">
+                {[
+                  media.duration_ms != null ? formatDuration(media.duration_ms) : null,
+                  media.has_video === true
+                    ? media.width != null && media.height != null
+                      ? `Video ${media.width}×${media.height}`
+                      : "Video"
+                    : media.has_video === false
+                      ? "Audio"
+                      : null,
+                ]
+                  .filter((x) => x !== null)
+                  .join(" · ") || "Processing your upload"}
+              </p>
+            </div>
+            {connection !== null && (
+              <span className={`${styles.connection} ${mode === "live" ? styles.connectionLive : ""}`}>
+                {connection}
+              </span>
+            )}
           </div>
-          {connection !== null && (
-            <span className={`${styles.connection} ${mode === "live" ? styles.connectionLive : ""}`}>
-              {connection}
-            </span>
-          )}
-        </div>
 
-        <ol className={styles.steps} aria-label="Processing steps">
-          {STEPS.map((step, i) => {
-            const status = statuses[i] ?? "pending";
-            return (
-              <li
-                key={step.state}
-                className={`${styles.step} ${styles[status] ?? ""}`}
-                aria-current={status === "active" ? "step" : undefined}
-              >
-                <span className={styles.dot} aria-hidden="true" />
-                <span className={styles.stepLabel}>
-                  {i === 0 && media.state === "completing" ? FINISHING : step.label}
-                  {status === "active" && step.state === "transcribing" && percent !== null && (
-                    <span className={`mono ${styles.stepPercent}`}> {percent}%</span>
-                  )}
-                </span>
-                <span className="visually-hidden">
-                  {status === "done" ? "(done)" : status === "active" ? "(in progress)" : status === "failed" ? "(failed)" : ""}
-                </span>
-                {status === "active" && step.state === "transcribing" &&
-                  (progress === null ? (
-                    <span className={styles.indeterminate} aria-hidden="true" />
-                  ) : (
-                    <span
-                      className={styles.determinate}
-                      role="progressbar"
-                      aria-label="Transcription progress"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={percent ?? 0}
-                    >
-                      <span className={styles.determinateFill} style={{ transform: `scaleX(${progress})` }} />
-                    </span>
-                  ))}
-              </li>
-            );
-          })}
-        </ol>
+          <ol className={styles.steps} aria-label="Processing steps">
+            {STEPS.map((step, i) => {
+              const status = statuses[i] ?? "pending";
+              return (
+                <li
+                  key={step.state}
+                  className={`${styles.step} ${styles[status] ?? ""}`}
+                  aria-current={status === "active" ? "step" : undefined}
+                >
+                  <span className={styles.dot} aria-hidden="true" />
+                  <span className={styles.stepLabel}>
+                    {i === 0 && media.state === "completing" ? FINISHING : step.label}
+                    {status === "active" && step.state === "transcribing" && percent !== null && (
+                      <span className={`mono ${styles.stepPercent}`}> {percent}%</span>
+                    )}
+                  </span>
+                  <span className="visually-hidden">
+                    {status === "done" ? "(done)" : status === "active" ? "(in progress)" : status === "failed" ? "(failed)" : ""}
+                  </span>
+                  {status === "active" && step.state === "transcribing" &&
+                    (progress === null ? (
+                      <span className={styles.indeterminate} aria-hidden="true" />
+                    ) : (
+                      <span
+                        className={styles.determinate}
+                        role="progressbar"
+                        aria-label="Transcription progress"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={percent ?? 0}
+                      >
+                        <span className={styles.determinateFill} style={{ transform: `scaleX(${progress})` }} />
+                      </span>
+                    ))}
+                </li>
+              );
+            })}
+          </ol>
 
-        <p className="visually-hidden" role="status" aria-live="polite">
-          {/* A failure is announced once, by the alert below. */}
-          {media.state === "ready"
-            ? "Ready to edit"
-            : media.state === "failed"
+          <p className="visually-hidden" role="status" aria-live="polite">
+            {/* A failure is announced once, by the alert below. */}
+            {media.state === "failed"
               ? ""
               : media.state === "completing"
                 ? FINISHING
                 : (STEPS.find((s) => s.state === media.state)?.label ?? "")}
-        </p>
-
-        {failure !== null && (
-          <p className="notice notice-error" role="alert">
-            {failure}
           </p>
-        )}
-        {error !== null && mode === "polling" && <p className="notice notice-warning">{error}</p>}
-      </section>
 
-      {media.state === "ready" && <EditorSlot media={media} />}
-    </div>
+          {failure !== null && (
+            <p className="notice notice-error" role="alert">
+              {failure}
+            </p>
+          )}
+          {error !== null && mode === "polling" && <p className="notice notice-warning">{error}</p>}
+        </section>
+      </div>
+    </>
   );
 }

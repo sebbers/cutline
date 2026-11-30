@@ -18,8 +18,8 @@ type PageState =
   | { status: "ready"; project: Project; media: Media | null; jobId: string | null };
 
 /**
- * /projects/:projectId. Phase 1 shows the upload area or the processing status; once the
- * media is ready, ProcessingStatus renders the EditorSlot that Phase 2 fills.
+ * /projects/:projectId: the upload area, the processing status, or (once the media is
+ * ready) the editor, which ProcessingStatus renders in place of the processing panel.
  */
 export function ProjectPage() {
   const { projectId = "" } = useParams();
@@ -126,23 +126,38 @@ export function ProjectPage() {
   );
 
   const { project, media, jobId } = state;
+  // Once the media is ready the editor replaces this header with its own.
+  const header = (
+    <div className={styles.header}>
+      <Link to="/" className={styles.back}>
+        ← All projects
+      </Link>
+      <h1 ref={focusOnMount} tabIndex={-1}>
+        {project.title}
+      </h1>
+    </div>
+  );
   return (
     <div className={styles.page}>
-      <div className={styles.header}>
-        <Link to="/" className={styles.back}>
-          ← All projects
-        </Link>
-        <h1 ref={focusOnMount} tabIndex={-1}>
-          {project.title}
-        </h1>
-      </div>
-
       {media === null ? (
-        <UploadArea projectId={project.id} onUploaded={onUploaded} />
+        <>
+          {header}
+          <UploadArea projectId={project.id} onUploaded={onUploaded} />
+        </>
       ) : media.state === "uploading" ? (
-        unfinished(media)
+        <>
+          {header}
+          {unfinished(media)}
+        </>
       ) : (
-        <ProcessingStatus key={media.id} initialMedia={media} jobId={jobId} renderUnfinished={unfinished} />
+        <ProcessingStatus
+          key={media.id}
+          project={project}
+          initialMedia={media}
+          jobId={jobId}
+          header={header}
+          renderUnfinished={unfinished}
+        />
       )}
     </div>
   );

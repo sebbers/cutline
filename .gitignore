@@ -10,3 +10,4 @@ web/coverage/
 *.tsbuildinfo
 .env
 .DS_Store
+.clean-check/

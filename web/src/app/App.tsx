@@ -7,6 +7,7 @@ import { SignInPage } from "../auth/SignInPage";
 import { VerifyPage } from "../auth/VerifyPage";
 import { ProjectPage } from "../projects/ProjectPage";
 import { ProjectsPage } from "../projects/ProjectsPage";
+import { SharePage } from "../share/SharePage";
 import { AppShell } from "./AppShell";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FullPageMessage } from "./FullPage";
@@ -29,6 +30,8 @@ export function App({ services }: { services: Services }) {
           <Routes>
             <Route path="/signin" element={<SignInPage />} />
             <Route path="/auth/verify" element={<VerifyPage />} />
+            {/* Public: a share link plays only its rendered export, no sign-in needed. */}
+            <Route path="/s/:token" element={<SharePage />} />
             {PlayerHarness !== null && (
               <Route
                 path="/__dev/player"

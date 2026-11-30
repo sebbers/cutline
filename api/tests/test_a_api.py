@@ -146,7 +146,9 @@ async def env(pool: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     monkeypatch.setattr(queue, "enqueue", recorder.enqueue)
     monkeypatch.setattr(queue, "publish_event", recorder.publish_event)
     async with AsyncExitStack() as stack:
-        e = Env(app, pool, storage, sender, recorder, Settings(), stack)
+        # The test database persists across runs, so the global magic-link cap (counted in
+        # Postgres) would trip after a few runs. Tests of that cap set it explicitly.
+        e = Env(app, pool, storage, sender, recorder, Settings(magic_link_global_rate_limit=10**9), stack)
         app.dependency_overrides[get_app_settings] = lambda: e.settings
         yield e
 

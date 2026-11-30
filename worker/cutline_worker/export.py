@@ -91,6 +91,7 @@ AUDIO_BITRATE = 160_000
 MAXRATE_HD = 8_000_000
 MAXRATE_LARGE = 16_000_000
 AUDIO_TOLERANCE_MS = 10  # C4
+AAC_FRAME_SAMPLES = 1024
 TIMEOUT_BASE_S = 300.0
 TIMEOUT_PER_SOURCE_S = 4.0  # seconds of render time allowed per second of source
 DISK_MARGIN_BYTES = 64 * 1024 * 1024
@@ -188,8 +189,9 @@ class SourceInfo:
 
 
 def _fraction(raw: object) -> Fraction | None:
+    """ "30000/1001", "16:9" or "25" -> a positive Fraction, else None."""
     try:
-        value = Fraction(str(raw))
+        value = Fraction(str(raw).replace(":", "/"))
     except (ValueError, ZeroDivisionError):
         return None
     return value if value > 0 else None
@@ -663,7 +665,7 @@ async def run_ffmpeg(
 @dataclass(frozen=True, slots=True)
 class OutputFacts:
     duration_ms: int  # the file's duration
-    audio_ms: int  # decoded audio length
+    audio_ms: int  # the audio track's duration
     video_ms: float | None
     width: int | None
     height: int | None
@@ -687,9 +689,25 @@ async def verify_output(path: Path, plan: RenderPlan) -> OutputFacts:
 
     if len(audio) != 1 or audio[0].get("codec_name") != "aac":
         raise mismatch(f"expected one AAC audio stream, got {[s.get('codec_name') for s in audio]}")
-    audio_ms = await measure_audio_ms(path, cap_ms=plan.total_ms + 5000)
+    # The audio track's duration (the mp4 edit list: what players play) must match the
+    # edit. A decoder that ignores the edit list's end also plays the encoder's padding,
+    # at most one AAC frame of silence after the end, so the decoded audio may run on by
+    # that much, never more, and is never shorter.
+    try:
+        audio_ms = round(float(audio[0]["duration"]) * 1000)
+        rate = int(audio[0]["sample_rate"])
+    except (KeyError, ValueError):
+        raise mismatch("the audio stream has no duration") from None
     if abs(audio_ms - plan.total_ms) > AUDIO_TOLERANCE_MS:
         raise mismatch(f"audio is {audio_ms} ms, the edit is {plan.total_ms} ms")
+    decoded_ms = await measure_audio_ms(path, cap_ms=plan.total_ms + 5000)
+    padding_ms = AAC_FRAME_SAMPLES * 1000 / rate
+    if (
+        not plan.total_ms - AUDIO_TOLERANCE_MS
+        <= decoded_ms
+        <= plan.total_ms + padding_ms + AUDIO_TOLERANCE_MS
+    ):
+        raise mismatch(f"decoded audio is {decoded_ms} ms, the edit is {plan.total_ms} ms")
     video_ms: float | None = None
     width = height = None
     if plan.fmt == "mp4":

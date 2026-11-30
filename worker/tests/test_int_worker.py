@@ -743,7 +743,14 @@ async def test_serve_with_the_default_wiring(
                 "SELECT id, state FROM media WHERE id = ANY($1::uuid[])", [dies, works, orphan, stale]
             )
             states = {r["id"]: r["state"] for r in rows}
-            return states == {dies: "failed", works: "ready", orphan: "failed", stale: "uploading"}
+            # Peaks run as their own job and may land after "ready" (by design), so wait for them too.
+            peaks = await pool.fetchval("SELECT peaks_key FROM media WHERE id = $1", works)
+            return peaks is not None and states == {
+                dies: "failed",
+                works: "ready",
+                orphan: "failed",
+                stale: "uploading",
+            }
 
         await eventually(settled, 60, "the default worker to settle every media")
     finally:

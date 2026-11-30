@@ -4,6 +4,11 @@ The browser uploads straight to the bucket. The api only starts the upload, sign
 URLs and finishes it. The object key is always `media/{project_id}/{uuid}`, never derived
 from the filename (C7). Declared size and type are checked here, the real size again on
 completion, and the contents by the probe job (ffprobe).
+
+No database transaction or pooled connection is held across an S3 call: a slow bucket
+must not exhaust the pool. Init creates the multipart upload first, then records it in a
+short transaction. Complete claims the row (see queries/media.py), calls S3 with no
+transaction open, then finishes in one short transaction: uploaded, probe job, event.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from uuid import UUID
 import asyncpg
 from fastapi import APIRouter, status
 
-from cutline_api.deps import AppSettings, Pool, StorageDep
+from cutline_api.deps import AppSettings, DbErrorGuard, Pool, StorageDep, track_a_startup
 from cutline_api.errors import NOT_IMPLEMENTED, OWNED, ApiError, _error
 from cutline_api.routes.auth import CurrentUser
 from cutline_core import queue
@@ -35,6 +40,7 @@ from cutline_core.models import (
     UploadInitRequest,
     UploadInitResponse,
 )
+from cutline_core.queries import edits as edits_q
 from cutline_core.queries import media as media_q
 from cutline_core.queries import projects as projects_q
 from cutline_core.queries.media import MediaRow
@@ -43,7 +49,13 @@ from cutline_core.storage import CompletedPart, ObjectInfo, Storage
 
 log = logging.getLogger("cutline.api.media")
 
-router = APIRouter(prefix="/v1", tags=["media"], responses=NOT_IMPLEMENTED)
+router = APIRouter(
+    prefix="/v1",
+    tags=["media"],
+    responses=NOT_IMPLEMENTED,
+    dependencies=[DbErrorGuard],
+    lifespan=track_a_startup,
+)
 
 _CONFLICT: dict[int | str, dict[str, Any]] = {
     409: _error("The project already has media, or the upload is not in progress")
@@ -92,20 +104,29 @@ async def to_api_media(row: MediaRow, storage: Storage, settings: Settings, *, u
         height=row.height,
         playback_url=playback_url,
         peaks_url=peaks_url,
-        error=row.error,
+        error=row.public_error,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
 
 
 async def _discard(storage: Storage, row: MediaRow) -> None:
-    """Best-effort removal of a replaced media's upload or object."""
+    """Best-effort removal of a replaced media's upload, object and peaks."""
     try:
         if row.upload_id:
             await storage.abort_multipart_upload(row.storage_key, upload_id=row.upload_id)
         await storage.delete(row.storage_key)
+        if row.peaks_key:
+            await storage.delete(row.peaks_key)
     except Exception:
         log.exception("could not clean up replaced media %s", row.id)
+
+
+def _check_replaceable(existing: MediaRow, settings: Settings) -> None:
+    if existing.state not in _REPLACEABLE:
+        raise ApiError(409, "media_exists", "This project already has media")
+    if existing.claimed_within(settings.upload_complete_claim_ttl_s):
+        raise ApiError(409, "upload_completing", "The current upload is being completed")
 
 
 @router.post(
@@ -139,20 +160,34 @@ async def init_upload(
     if count > 10000:
         raise ApiError(413, "too_large", "Too many upload parts for this size")
 
+    # Fast checks without locks, so a request that will be refused never touches S3.
+    if not await projects_q.is_owner(pool, owner_id=user.id, project_id=project_id):
+        raise ApiError(404, "not_found", "Project not found")
+    current = await media_q.get_project_media(pool, project_id)
+    if current is not None:
+        _check_replaceable(current, settings)
+
     media_id = uuid.uuid4()
     key = storage_key_for(project_id)
+    upload_id = await storage.create_multipart_upload(key, content_type=body.mime)  # no transaction open
     replaced: MediaRow | None = None
-    async with pool.acquire() as conn, conn.transaction():
-        if not await projects_q.is_owner(conn, owner_id=user.id, project_id=project_id):
-            raise ApiError(404, "not_found", "Project not found")
-        existing = await media_q.lock_project_media(conn, project_id)
-        if existing is not None:
-            if existing.state not in _REPLACEABLE:
-                raise ApiError(409, "media_exists", "This project already has media")
-            await media_q.delete_media(conn, existing.id)
-            replaced = existing
-        upload_id = await storage.create_multipart_upload(key, content_type=body.mime)
-        try:
+    row: MediaRow | None = None
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            # Project first, then media: the same lock order as deleting the project.
+            if not await projects_q.lock_owned_project(conn, owner_id=user.id, project_id=project_id):
+                raise ApiError(404, "not_found", "Project not found")
+            existing = await media_q.lock_project_media(conn, project_id)
+            if existing is not None:
+                _check_replaceable(existing, settings)
+                # Edits name a transcript version, not a media file, so after a replacement
+                # they would point at a different recording. Refuse instead.
+                if await edits_q.has_revisions(conn, project_id):
+                    raise ApiError(
+                        409, "media_has_edits", "This project has saved edits; create a new project instead"
+                    )
+                await media_q.delete_media(conn, existing.id)
+                replaced = existing
             row = await media_q.insert_uploading_media(
                 conn,
                 media_id=media_id,
@@ -163,12 +198,14 @@ async def init_upload(
                 mime=body.mime,
                 size_bytes=body.size_bytes,
             )
-        except BaseException:
-            await storage.abort_multipart_upload(key, upload_id=upload_id)
-            raise
-        if row is None:  # a concurrent init won the unique (project_id)
-            await storage.abort_multipart_upload(key, upload_id=upload_id)
-            raise ApiError(409, "media_exists", "This project already has media")
+            if row is None:  # a concurrent init won the unique (project_id)
+                raise ApiError(409, "media_exists", "This project already has media")
+    finally:
+        if row is None:  # nothing committed: drop the multipart upload we started
+            try:
+                await storage.abort_multipart_upload(key, upload_id=upload_id)
+            except Exception:
+                log.exception("could not abort unused upload %s", upload_id)
     if replaced is not None:
         await _discard(storage, replaced)
     return UploadInitResponse(
@@ -244,61 +281,104 @@ async def complete_upload(
     storage: StorageDep,
     settings: AppSettings,
 ) -> UploadCompleteResponse:
-    failure: ApiError | None = None
-    uploaded: MediaRow | None = None
-    job_id: UUID | None = None
-    async with pool.acquire() as conn:
-        # The row lock is held across the storage calls, so a second concurrent complete
-        # waits, then sees the media is no longer uploading and gets a 409.
-        async with conn.transaction():
-            row = await media_q.get_owned_media(conn, owner_id=user.id, media_id=media_id, for_update=True)
-            if row is None:
-                raise media_not_found()
-            _check_uploading(row, settings)
-            assert row.upload_id is not None
-            parts = [CompletedPart(part_number=p.part_number, etag=p.etag) for p in body.parts]
-            numbers = [p.part_number for p in parts]
-            if len(set(numbers)) != len(numbers):
-                # A client bug, not a failed upload: nothing changes, the client can fix and retry.
-                raise ApiError(400, "invalid_parts", "A part number is listed twice")
-            info: ObjectInfo | None = None
-            try:
-                await storage.complete_multipart_upload(row.storage_key, upload_id=row.upload_id, parts=parts)
-            except Exception:
-                log.warning("completing upload for media %s failed", media_id, exc_info=True)
-                failure = ApiError(400, "upload_incomplete", "The storage rejected the uploaded parts")
-            if failure is None:
-                info = await storage.head(row.storage_key)
-                if info is None:
-                    failure = ApiError(400, "upload_incomplete", "The uploaded object is missing")
-                elif info.size_bytes > settings.max_upload_bytes:
-                    failure = ApiError(
-                        413, "too_large", f"Uploads are limited to {settings.max_upload_bytes} bytes"
-                    )
-            if failure is not None:
-                await _abandon(storage, row)
-                await media_q.mark_upload_failed(conn, media_id=media_id, error=failure.message)
-            else:
-                assert info is not None
-                uploaded = await media_q.mark_uploaded(conn, media_id=media_id, size_bytes=info.size_bytes)
-                assert uploaded is not None  # the row is locked and was uploading
-                # queue's signatures say asyncpg.Connection; a pool connection is a proxy for one.
-                qconn = cast(asyncpg.Connection, conn)
-                job_id = await queue.enqueue(
-                    qconn,
-                    kind="probe",
-                    payload={"media_id": str(media_id)},
-                    project_id=uploaded.project_id,
-                    dedupe_key=f"probe:{media_id}",
-                )
-                event_media = await to_api_media(uploaded, storage, settings, urls=False)
-                await queue.publish_event(
-                    qconn, user.id, ServerEvent(MediaEvent(type="media", media=event_media))
-                )
+    numbers = [p.part_number for p in body.parts]
+    if len(set(numbers)) != len(numbers):
+        # A client bug, not a failed upload: nothing changes, the client can fix and retry.
+        raise ApiError(400, "invalid_parts", "A part number is listed twice")
+    parts = [CompletedPart(part_number=p.part_number, etag=p.etag) for p in body.parts]
+
+    # 1. Claim (one autocommitted statement).
+    current = await media_q.get_owned_media(pool, owner_id=user.id, media_id=media_id)
+    if current is None:
+        raise media_not_found()
+    _check_uploading(current, settings)
+    token = uuid.uuid4().hex
+    row = await media_q.claim_completion(
+        pool, owner_id=user.id, media_id=media_id, token=token, ttl_s=settings.upload_complete_claim_ttl_s
+    )
+    if row is None:
+        raise ApiError(409, "not_uploading", "The upload is not in progress, or is being completed")
+    assert row.upload_id is not None
+
+    # 2. S3, with no transaction or connection held.
+    try:
+        info, failure = await _finish_in_storage(storage, row, parts, settings)
+    except BaseException:
+        await media_q.release_claim(pool, media_id=media_id, token=token)  # S3 is down: retry later
+        raise
     if failure is not None:
-        raise failure  # after the commit, so the failed state sticks
-    assert uploaded is not None and job_id is not None
+        if await media_q.mark_upload_failed(pool, media_id=media_id, error=failure.message, token=token):
+            await _abandon(storage, row)  # after the commit; only if we still held the claim
+        raise failure
+    assert info is not None
+
+    # 3. One short transaction: uploaded, probe job, event.
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            if not await projects_q.lock_owned_project(conn, owner_id=user.id, project_id=row.project_id):
+                raise _ProjectGone
+            uploaded = await media_q.mark_uploaded(
+                conn, media_id=media_id, size_bytes=info.size_bytes, token=token
+            )
+            if uploaded is None:
+                raise ApiError(409, "not_uploading", "Another request took over this upload")
+            # queue's signatures say asyncpg.Connection; a pool connection is a proxy for one.
+            qconn = cast(asyncpg.Connection, conn)
+            job_id = await queue.enqueue(
+                qconn,
+                kind="probe",
+                payload={"media_id": str(media_id)},
+                project_id=uploaded.project_id,
+                dedupe_key=f"probe:{media_id}",
+            )
+            event_media = await to_api_media(uploaded, storage, settings, urls=False)
+            await queue.publish_event(
+                qconn, user.id, ServerEvent(MediaEvent(type="media", media=event_media))
+            )
+    except _ProjectGone:
+        # Deleted while we were in S3. Its cleanup ran before the object existed.
+        try:
+            await storage.delete(row.storage_key)
+        except Exception:
+            log.exception("could not delete orphaned %s", row.storage_key)
+        raise media_not_found() from None
+    except BaseException:
+        # Rolled back: the object is complete in the bucket, the row still says uploading.
+        # Give the claim back so a retry finds the object (see _finish_in_storage).
+        try:
+            await media_q.release_claim(pool, media_id=media_id, token=token)
+        except Exception:
+            log.exception("could not release the completion claim on %s", media_id)
+        raise
     return UploadCompleteResponse(media=await to_api_media(uploaded, storage, settings), job_id=job_id)
+
+
+class _ProjectGone(Exception):
+    pass
+
+
+async def _finish_in_storage(
+    storage: Storage, row: MediaRow, parts: list[CompletedPart], settings: Settings
+) -> tuple[ObjectInfo | None, ApiError | None]:
+    """Complete the multipart upload and check the object. Returns (info, failure)."""
+    assert row.upload_id is not None
+    try:
+        await storage.complete_multipart_upload(row.storage_key, upload_id=row.upload_id, parts=parts)
+    except Exception:
+        # Maybe an earlier attempt completed it and failed afterwards (the upload id is then
+        # gone). If the object is there, that attempt's work stands.
+        info = await storage.head(row.storage_key)
+        if info is None:
+            log.warning("completing upload for media %s failed", row.id, exc_info=True)
+            return None, ApiError(400, "upload_incomplete", "The storage rejected the uploaded parts")
+        log.info("upload for media %s was already complete", row.id)
+    else:
+        info = await storage.head(row.storage_key)
+        if info is None:
+            return None, ApiError(400, "upload_incomplete", "The uploaded object is missing")
+    if info.size_bytes > settings.max_upload_bytes:
+        return info, ApiError(413, "too_large", f"Uploads are limited to {settings.max_upload_bytes} bytes")
+    return info, None
 
 
 async def _abandon(storage: Storage, row: MediaRow) -> None:

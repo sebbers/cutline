@@ -1601,6 +1601,7 @@
     },
     "/v1/auth/logout": {
       "post": {
+        "description": "Revokes the session if there is one, and always clears the cookie.",
         "operationId": "logout",
         "responses": {
           "200": {
@@ -1612,16 +1613,6 @@
               }
             },
             "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "No valid session cookie"
           },
           "501": {
             "content": {
@@ -1647,7 +1638,7 @@
     },
     "/v1/auth/magic-link": {
       "post": {
-        "description": "Always 202, whether or not the address has an account, and also when the address has asked for too many links recently (then no email is sent).",
+        "description": "202 whether or not the address has an account, and also when the address (or the whole service) has asked for too many links recently, in which case no email is sent. Too many requests from one IP get 429.",
         "operationId": "request_magic_link",
         "requestBody": {
           "content": {
@@ -1680,6 +1671,16 @@
             },
             "description": "Validation Error"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many sign-in requests from this IP"
+          },
           "501": {
             "content": {
               "application/json": {
@@ -1689,6 +1690,16 @@
               }
             },
             "description": "Not implemented yet (Phase 0 stub)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No email provider is configured"
           }
         },
         "summary": "Email a sign-in link",
@@ -1745,7 +1756,7 @@
     },
     "/v1/auth/verify": {
       "post": {
-        "description": "A token works once. The account is created on first sign-in.",
+        "description": "A token works once, and using it also cancels the address's other outstanding links. The account is created on first sign-in.",
         "operationId": "verify_magic_link",
         "requestBody": {
           "content": {

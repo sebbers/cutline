@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 import asyncpg
@@ -27,6 +28,9 @@ def _user(row: asyncpg.Record) -> User:
     return User(id=row["id"], email=row["email"], created_at=row["created_at"])
 
 
+LinkOutcome = Literal["created", "email_limited", "global_limited"]
+
+
 async def create_magic_link_if_allowed(
     conn: Conn,
     *,
@@ -35,22 +39,38 @@ async def create_magic_link_if_allowed(
     ttl_s: int,
     rate_limit: int,
     rate_window_s: int,
-) -> bool:
-    """Insert a magic link unless `email` already has `rate_limit` links in the window.
+    global_limit: int,
+    purge: bool = False,
+) -> LinkOutcome:
+    """Insert a magic link unless the address or the whole system is over its limit.
 
-    Returns False (and inserts nothing) when rate limited. A transaction-scoped advisory
-    lock on the address makes the count-then-insert exact under concurrent requests.
+    A transaction-scoped advisory lock on the address makes the per-address
+    count-then-insert exact under concurrent requests. The global count is a soft cap
+    (different addresses don't serialize). `purge` also deletes a batch of used or expired
+    links that are older than the rate window, so the table stays small.
     """
     async with conn.transaction():
+        if purge:
+            await conn.execute(
+                """DELETE FROM magic_links WHERE id IN (
+                       SELECT id FROM magic_links
+                       WHERE (used_at IS NOT NULL OR expires_at < now())
+                         AND created_at < now() - make_interval(secs => $1)
+                       LIMIT 500)""",
+                float(rate_window_s),
+            )
         await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('magic_link:' || $1, 0))", email)
-        recent = await conn.fetchval(
-            """SELECT count(*) FROM magic_links
-               WHERE email = $1 AND created_at > now() - make_interval(secs => $2)""",
+        counts = await conn.fetchrow(
+            """SELECT count(*) FILTER (WHERE email = $1) AS mine, count(*) AS everyone FROM magic_links
+               WHERE created_at > now() - make_interval(secs => $2)""",
             email,
             float(rate_window_s),
         )
-        if recent >= rate_limit:
-            return False
+        assert counts is not None
+        if counts["mine"] >= rate_limit:
+            return "email_limited"
+        if counts["everyone"] >= global_limit:
+            return "global_limited"
         await conn.execute(
             """INSERT INTO magic_links (email, token_hash, expires_at)
                VALUES ($1, $2, now() + make_interval(secs => $3))""",
@@ -58,14 +78,16 @@ async def create_magic_link_if_allowed(
             token_hash,
             float(ttl_s),
         )
-    return True
+    return "created"
 
 
 async def consume_magic_link(conn: Conn, token_hash: bytes) -> str | None:
     """Mark an unused, unexpired link used and return its email, or None.
 
     A single conditional UPDATE: of two concurrent calls with the same token, the second
-    waits on the row lock, then sees used_at set and matches nothing.
+    waits on the row lock, then sees used_at set and matches nothing. On success every
+    other outstanding link for the address is used up too; call it inside the transaction
+    that creates the session.
     """
     email: str | None = await conn.fetchval(
         """UPDATE magic_links SET used_at = now()
@@ -73,6 +95,10 @@ async def consume_magic_link(conn: Conn, token_hash: bytes) -> str | None:
            RETURNING email""",
         token_hash,
     )
+    if email is not None:
+        await conn.execute(
+            "UPDATE magic_links SET used_at = now() WHERE email = $1 AND used_at IS NULL", email
+        )
     return email
 
 

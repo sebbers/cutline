@@ -2,6 +2,17 @@
 
 Lookups by media id join the project and take the owner id, so media in someone
 else's project reads as missing (C8).
+
+Lock order: any transaction that locks a media row and then writes rows referencing the
+project (media, jobs) first takes `projects_q.lock_owned_project` (FOR KEY SHARE), the same
+order as deleting a project (project, then the media through the cascade). Otherwise a
+delete racing an upload completion deadlocks.
+
+Completing an upload runs S3 calls, so it never holds a transaction open across them.
+Instead it claims the row: with no 'completing' state in the schema, the claim is the
+`error` column set to `completing:<token>` while the state stays 'uploading'. The token
+makes every later transition conditional on still holding the claim, and `updated_at`
+(set by the trigger) dates it, so a claim whose request died can be taken over.
 """
 
 from __future__ import annotations
@@ -52,24 +63,45 @@ class MediaRow:
     updated_at: datetime
     db_now: datetime  # the database's clock when read, so deadlines never mix two clocks
 
+    @property
+    def public_error(self) -> str | None:
+        """`error` without the internal completion claim marker."""
+        return None if is_claim(self.error) else self.error
+
+    def claimed_within(self, ttl_s: int) -> bool:
+        """A completion claim taken less than `ttl_s` ago is still held."""
+        return is_claim(self.error) and (self.db_now - self.updated_at).total_seconds() < ttl_s
+
+
+CLAIM_PREFIX = "completing:"
+
+
+def is_claim(error: str | None) -> bool:
+    return error is not None and error.startswith(CLAIM_PREFIX)
+
 
 def _row(r: asyncpg.Record) -> MediaRow:
     return MediaRow(**dict(r.items()))
 
 
-async def get_owned_media(
-    conn: Executor, *, owner_id: UUID, media_id: UUID, for_update: bool = False
-) -> MediaRow | None:
-    """The media, if its project belongs to `owner_id`. `for_update` locks the media row."""
-    lock = " FOR UPDATE OF m" if for_update else ""
+async def get_owned_media(conn: Executor, *, owner_id: UUID, media_id: UUID) -> MediaRow | None:
+    """The media, if its project belongs to `owner_id`."""
     r = await conn.fetchrow(
-        f"SELECT {_COLUMNS} {_FROM} WHERE m.id = $1 AND p.owner_id = $2{lock}", media_id, owner_id
+        f"SELECT {_COLUMNS} {_FROM} WHERE m.id = $1 AND p.owner_id = $2", media_id, owner_id
     )
     return _row(r) if r is not None else None
 
 
+async def get_project_media(conn: Executor, project_id: UUID) -> MediaRow | None:
+    r = await conn.fetchrow(f"SELECT {_COLUMNS} {_FROM} WHERE m.project_id = $1", project_id)
+    return _row(r) if r is not None else None
+
+
 async def lock_project_media(conn: Conn, project_id: UUID) -> MediaRow | None:
-    """The project's media row, locked for the rest of the transaction."""
+    """The project's media row, locked for the rest of the transaction.
+
+    Take the project lock (projects_q.lock_owned_project) first.
+    """
     r = await conn.fetchrow(f"SELECT {_COLUMNS} {_FROM} WHERE m.project_id = $1 FOR UPDATE OF m", project_id)
     return _row(r) if r is not None else None
 
@@ -110,13 +142,48 @@ async def insert_uploading_media(
     return _row(r) if r is not None else None
 
 
-async def mark_uploaded(conn: Conn, *, media_id: UUID, size_bytes: int) -> MediaRow | None:
-    """uploading -> uploaded, recording the real size. None if it wasn't uploading."""
+async def claim_completion(
+    conn: Executor, *, owner_id: UUID, media_id: UUID, token: str, ttl_s: int
+) -> MediaRow | None:
+    """Claim an uploading media for completion. None if it isn't claimable.
+
+    One autocommitted UPDATE: it locks the media row only for the statement, so it can't
+    take part in a lock cycle. A claim older than `ttl_s` is taken over.
+    """
+    r = await conn.fetchrow(
+        f"""WITH m AS (
+                UPDATE media m SET error = $3
+                FROM projects p
+                WHERE m.id = $1 AND p.id = m.project_id AND p.owner_id = $2
+                  AND m.state = 'uploading' AND m.upload_id IS NOT NULL
+                  AND (m.error IS NULL OR m.error NOT LIKE '{CLAIM_PREFIX}%'
+                       OR m.updated_at < now() - make_interval(secs => $4))
+                RETURNING m.*
+            )
+            SELECT {_COLUMNS} FROM m JOIN projects p ON p.id = m.project_id""",
+        media_id,
+        owner_id,
+        CLAIM_PREFIX + token,
+        float(ttl_s),
+    )
+    return _row(r) if r is not None else None
+
+
+async def release_claim(conn: Executor, *, media_id: UUID, token: str) -> None:
+    """Give the claim back (the upload stays 'uploading', so the client can retry)."""
+    await conn.execute(
+        "UPDATE media SET error = NULL WHERE id = $1 AND error = $2", media_id, CLAIM_PREFIX + token
+    )
+
+
+async def mark_uploaded(conn: Conn, *, media_id: UUID, size_bytes: int, token: str) -> MediaRow | None:
+    """uploading -> uploaded with the real size, if `token` still holds the claim."""
     updated = await conn.fetchval(
         """UPDATE media SET state = 'uploaded', upload_id = NULL, size_bytes = $2, error = NULL
-           WHERE id = $1 AND state = 'uploading' RETURNING id""",
+           WHERE id = $1 AND state = 'uploading' AND error = $3 RETURNING id""",
         media_id,
         size_bytes,
+        CLAIM_PREFIX + token,
     )
     if updated is None:
         return None
@@ -125,13 +192,16 @@ async def mark_uploaded(conn: Conn, *, media_id: UUID, size_bytes: int) -> Media
     return _row(r)
 
 
-async def mark_upload_failed(conn: Conn, *, media_id: UUID, error: str) -> None:
-    await conn.execute(
+async def mark_upload_failed(conn: Executor, *, media_id: UUID, error: str, token: str) -> bool:
+    """uploading -> failed, if `token` still holds the claim."""
+    status: str = await conn.execute(
         """UPDATE media SET state = 'failed', upload_id = NULL, error = $2
-           WHERE id = $1 AND state = 'uploading'""",
+           WHERE id = $1 AND state = 'uploading' AND error = $3""",
         media_id,
         error,
+        CLAIM_PREFIX + token,
     )
+    return status != "UPDATE 0"
 
 
 async def latest_transcript(conn: Executor, media_id: UUID) -> Transcript | None:

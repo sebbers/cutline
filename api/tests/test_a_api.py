@@ -21,15 +21,22 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute, iter_route_contexts
 
 from cutline_api.app import create_app
-from cutline_api.deps import get_app_settings
+from cutline_api.deps import BodySizeLimit, DbErrorGuard, SlidingWindowLimiter, client_ip, get_app_settings
+from cutline_api.errors import install_error_handlers
 from cutline_api.routes.auth import current_user
 from cutline_core import queue
-from cutline_core.email import RecordingEmailSender
+from cutline_core.email import (
+    RecordingEmailSender,
+    UnconfiguredEmailSender,
+    UnsafeEmailConfig,
+    check_email_config,
+    sender_for,
+)
 from cutline_core.models import ServerEvent
 from cutline_core.queries import edits as edits_q
 from cutline_core.queries import users as users_q
@@ -116,7 +123,7 @@ class Env:
         self.settings = self.settings.model_copy(update=changes)
 
     async def client(self) -> httpx.AsyncClient:
-        c = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://testserver")
+        c = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="https://testserver")
         return await self.stack.enter_async_context(c)
 
     async def sign_in(self, email: str | None = None) -> tuple[httpx.AsyncClient, dict[str, Any]]:
@@ -243,7 +250,7 @@ async def test_verify_sets_session_cookie_and_me_returns_user(env: Env) -> None:
     cookie = r.headers["set-cookie"]
     assert cookie.startswith("cutline_session=")
     assert "HttpOnly" in cookie and "SameSite=lax" in cookie and "Path=/" in cookie
-    assert "Secure" not in cookie
+    assert "Secure" in cookie  # the default
     session_token = c.cookies["cutline_session"]
     stored = await env.pool.fetchval(
         "SELECT count(*) FROM sessions WHERE token_hash = $1", users_q.hash_token(session_token)
@@ -254,13 +261,13 @@ async def test_verify_sets_session_cookie_and_me_returns_user(env: Env) -> None:
     assert me.json() == r.json()["user"]
 
 
-async def test_secure_cookie_is_configurable(env: Env) -> None:
-    env.configure(session_cookie_secure=True)
+async def test_secure_cookie_can_be_turned_off_for_plain_http(env: Env) -> None:
+    env.configure(session_cookie_secure=False)
     email = new_email()
     c = await env.client()
     await c.post("/v1/auth/magic-link", json={"email": email})
     r = await c.post("/v1/auth/verify", json={"token": token_of(env.email.last_link_to(email))})
-    assert "Secure" in r.headers["set-cookie"]
+    assert "Secure" not in r.headers["set-cookie"]
 
 
 async def test_token_is_single_use_and_user_is_created_once(env: Env) -> None:
@@ -308,7 +315,13 @@ async def test_consume_is_atomic_across_two_open_transactions(env: Env) -> None:
     token_hash = users_q.hash_token(uuid4().hex)
     async with env.pool.acquire() as c0:
         await users_q.create_magic_link_if_allowed(
-            c0, email=email, token_hash=token_hash, ttl_s=900, rate_limit=5, rate_window_s=900
+            c0,
+            email=email,
+            token_hash=token_hash,
+            ttl_s=900,
+            rate_limit=5,
+            rate_window_s=900,
+            global_limit=10**6,
         )
     async with env.pool.acquire() as a, env.pool.acquire() as b:
         tx_a = a.transaction()
@@ -346,6 +359,112 @@ async def test_logout_revokes_the_session(env: Env) -> None:
         "SELECT revoked_at FROM sessions WHERE token_hash = $1", users_q.hash_token(token)
     )
     assert revoked is not None
+
+
+async def test_logout_with_a_dead_session_still_clears_the_cookie(env: Env) -> None:
+    c = await env.client()
+    for cookie in (None, "garbage"):
+        if cookie:
+            c.cookies.set("cutline_session", cookie)
+        r = await c.post("/v1/auth/logout")
+        assert r.status_code == 200
+        assert "cutline_session=" in r.headers["set-cookie"] and "Max-Age=0" in r.headers["set-cookie"]
+
+
+async def test_verify_cancels_the_addresses_other_links(env: Env) -> None:
+    email = new_email()
+    c = await env.client()
+    await c.post("/v1/auth/magic-link", json={"email": email})
+    older = token_of(env.email.last_link_to(email))
+    await c.post("/v1/auth/magic-link", json={"email": email})
+    newer = token_of(env.email.last_link_to(email))
+    assert (await c.post("/v1/auth/verify", json={"token": newer})).status_code == 200
+    assert (await c.post("/v1/auth/verify", json={"token": older})).status_code == 400
+
+
+async def test_magic_link_rate_limit_per_ip(env: Env) -> None:
+    env.configure(magic_link_ip_rate_limit=3)
+    c = await env.client()
+    codes = [(await c.post("/v1/auth/magic-link", json={"email": new_email()})).status_code for _ in range(5)]
+    assert codes == [202, 202, 202, 429, 429]
+    assert len(env.email.sent) == 3
+
+
+def test_client_ip_trusts_proxy_headers_only_when_configured() -> None:
+    from starlette.requests import Request
+
+    headers = [(b"x-forwarded-for", b"6.6.6.6, 10.0.0.1"), (b"fly-client-ip", b"1.2.3.4")]
+    req = Request({"type": "http", "headers": headers, "client": ("10.9.9.9", 1)})
+    assert client_ip(req, Settings(trust_proxy=False)) == "10.9.9.9"
+    assert client_ip(req, Settings(trust_proxy=True)) == "1.2.3.4"
+    no_fly = Request({"type": "http", "headers": headers[:1], "client": ("10.9.9.9", 1)})
+    assert client_ip(no_fly, Settings(trust_proxy=True)) == "10.0.0.1"  # never the spoofable leftmost
+
+
+def test_sliding_window_limiter() -> None:
+    lim = SlidingWindowLimiter()
+    assert [lim.allow("k", limit=2, window_s=10, now=t) for t in (0, 1, 2)] == [True, True, False]
+    assert lim.allow("k", limit=2, window_s=10, now=10.5)  # the first hit has left the window
+    assert lim.allow("other", limit=2, window_s=10, now=2)
+
+
+async def test_magic_link_global_cap(env: Env) -> None:
+    window_count = await env.pool.fetchval(
+        "SELECT count(*) FROM magic_links WHERE created_at > now() - make_interval(secs => $1)",
+        float(env.settings.magic_link_rate_window_s),
+    )
+    env.configure(magic_link_global_rate_limit=window_count + 1)
+    c = await env.client()
+    first, second = new_email(), new_email()
+    assert (await c.post("/v1/auth/magic-link", json={"email": first})).status_code == 202
+    assert (await c.post("/v1/auth/magic-link", json={"email": second})).status_code == 202
+    assert [m.to for m in env.email.sent] == [first]
+
+
+async def test_old_used_and_expired_links_are_purged(env: Env) -> None:
+    email = new_email()
+    await env.pool.executemany(
+        """INSERT INTO magic_links (email, token_hash, created_at, expires_at, used_at)
+           VALUES ($1, $2, now() - interval '2 hours', now() - interval '1 hour', $3)""",
+        [(email, users_q.hash_token(uuid4().hex), None), (email, users_q.hash_token(uuid4().hex), None)],
+    )
+    async with env.pool.acquire() as conn:
+        for _ in range(10):  # each purge removes a batch; other tests may have left old rows
+            await users_q.create_magic_link_if_allowed(
+                conn,
+                email=new_email(),
+                token_hash=users_q.hash_token(uuid4().hex),
+                ttl_s=900,
+                rate_limit=5,
+                rate_window_s=900,
+                global_limit=10**6,
+                purge=True,
+            )
+    assert await env.pool.fetchval("SELECT count(*) FROM magic_links WHERE email = $1", email) == 0
+
+
+async def test_no_email_provider_is_503(env: Env) -> None:
+    env.app.state.email_sender = UnconfiguredEmailSender()
+    c = await env.client()
+    r = await c.post("/v1/auth/magic-link", json={"email": new_email()})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "email_unavailable"
+
+
+def test_log_email_backend_is_refused_outside_local_dev() -> None:
+    check_email_config(Settings())  # dev, localhost: fine
+    check_email_config(Settings(env="prod", email_backend="none"))
+    for bad in (Settings(env="prod"), Settings(public_base_url="https://cutline.example.com")):
+        with pytest.raises(UnsafeEmailConfig):
+            check_email_config(bad)
+    assert isinstance(sender_for(Settings(email_backend="none")), UnconfiguredEmailSender)
+
+
+async def test_api_refuses_to_start_with_an_unsafe_email_backend() -> None:
+    app = create_app()
+    app.state.settings = Settings(env="prod")
+    with pytest.raises(UnsafeEmailConfig):
+        async with app.router.lifespan_context(app):
+            pass
 
 
 async def test_missing_garbage_and_expired_sessions_are_401(env: Env) -> None:
@@ -496,8 +615,19 @@ async def test_a_failure_after_enqueue_rolls_everything_back(env: Env) -> None:
         await upload(env, c, p["id"], b"abc")
     [job] = env.queue.jobs
     assert await env.pool.fetchval("SELECT count(*) FROM jobs WHERE id = $1", job["job_id"]) == 0
-    state = await env.pool.fetchval("SELECT state FROM media WHERE project_id = $1", UUID(p["id"]))
-    assert state == "uploading"
+    row = await env.pool.fetchrow("SELECT id, state, error FROM media WHERE project_id = $1", UUID(p["id"]))
+    assert row is not None
+    assert row["state"] == "uploading" and row["error"] is None  # claim given back
+
+    # The retry: S3 already completed the upload (its id is gone), the object is kept.
+    env.queue.fail_publish = False
+    key = await key_of(env, str(row["id"]))
+    r = await c.post(
+        f"/v1/media/{row['id']}/upload/complete", json={"parts": [{"part_number": 1, "etag": "etag-1-3"}]}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["media"]["state"] == "uploaded"
+    assert env.storage.objects[key][0] == b"abc"
 
 
 async def test_complete_rejects_an_object_over_the_real_limit(env: Env) -> None:
@@ -597,6 +727,216 @@ async def test_transcript_get(env: Env) -> None:
     ]
     media = (await c.get(f"/v1/media/{media_id}")).json()
     assert media["state"] == "ready" and media["duration_ms"] == 2000 and media["playback_url"]
+
+
+class GatedStorage(InMemoryStorage):
+    """InMemoryStorage whose create_multipart_upload / head can be paused mid-call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate: str | None = None  # the method to pause in
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _maybe_wait(self, name: str) -> None:
+        if self.gate == name:
+            self.gate = None
+            self.reached.set()
+            await asyncio.wait_for(self.release.wait(), 10)
+
+    async def create_multipart_upload(self, key: str, *, content_type: str) -> str:
+        await self._maybe_wait("create_multipart_upload")
+        return await super().create_multipart_upload(key, content_type=content_type)
+
+    async def head(self, key: str) -> Any:
+        await self._maybe_wait("head")
+        return await super().head(key)
+
+
+def in_use(pool: asyncpg.Pool) -> int:
+    return pool.get_size() - pool.get_idle_size()
+
+
+@pytest.fixture
+def gated(env: Env) -> GatedStorage:
+    storage = GatedStorage()
+    env.storage = env.app.state.storage = storage
+    return storage
+
+
+async def test_no_connection_is_held_during_s3_calls(env: Env, gated: GatedStorage) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    gated.gate = "create_multipart_upload"
+    task = asyncio.create_task(init_upload(c, p["id"], size=3))
+    await asyncio.wait_for(gated.reached.wait(), 5)
+    assert in_use(env.pool) == 0
+    gated.release.set()
+    init = (await task).json()
+
+    etag = gated.put_part(init["upload_id"], 1, b"abc")
+    gated.gate, gated.reached, gated.release = "head", asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(
+        c.post(
+            f"/v1/media/{init['media_id']}/upload/complete",
+            json={"parts": [{"part_number": 1, "etag": etag}]},
+        )
+    )
+    await asyncio.wait_for(gated.reached.wait(), 5)
+    assert in_use(env.pool) == 0
+    # Meanwhile the claim keeps a second completion (and a replacing init) out.
+    again = await c.post(
+        f"/v1/media/{init['media_id']}/upload/complete", json={"parts": [{"part_number": 1, "etag": etag}]}
+    )
+    assert again.status_code == 409
+    assert (await init_upload(c, p["id"])).json()["error"]["code"] == "upload_completing"
+    assert (await c.get(f"/v1/media/{init['media_id']}")).json()["error"] is None  # marker stays internal
+    gated.release.set()
+    assert (await task).status_code == 200
+
+
+async def test_delete_racing_complete_does_not_deadlock(env: Env, gated: GatedStorage) -> None:
+    """delete_project's order is project then media. Complete used to lock the media row and
+    then need the project (for the jobs FK) while the delete held it: a deadlock (500)."""
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"], size=3)).json()
+    etag = gated.put_part(init["upload_id"], 1, b"abc")
+    gated.gate = "head"
+    task = asyncio.create_task(
+        c.post(
+            f"/v1/media/{init['media_id']}/upload/complete",
+            json={"parts": [{"part_number": 1, "etag": etag}]},
+        )
+    )
+    await asyncio.wait_for(gated.reached.wait(), 5)
+    async with env.pool.acquire() as deleter:
+        tx = deleter.transaction()
+        await tx.start()
+        await deleter.execute("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE", UUID(p["id"]))
+        gated.release.set()
+        await asyncio.sleep(0.3)  # complete now waits for the project
+        assert not task.done()
+        await deleter.execute("DELETE FROM projects WHERE id = $1", UUID(p["id"]))
+        await tx.commit()
+    r = await asyncio.wait_for(task, 10)
+    assert r.status_code == 404, r.text
+    assert gated.objects == {}  # the object finished after the delete's cleanup is removed too
+    assert env.queue.jobs == []
+
+
+async def test_delete_and_complete_race_never_500(env: Env) -> None:
+    for _ in range(5):
+        c, _ = await env.sign_in()
+        p = await new_project(c)
+        init = (await init_upload(c, p["id"], size=3)).json()
+        etag = env.storage.put_part(init["upload_id"], 1, b"abc")
+        done, deleted = await asyncio.gather(
+            c.post(
+                f"/v1/media/{init['media_id']}/upload/complete",
+                json={"parts": [{"part_number": 1, "etag": etag}]},
+            ),
+            c.delete(f"/v1/projects/{p['id']}"),
+        )
+        assert done.status_code in (200, 404, 409), done.text
+        assert deleted.status_code == 204
+
+
+async def test_complete_after_the_upload_expired(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"], size=3)).json()
+    etag = env.storage.put_part(init["upload_id"], 1, b"abc")
+    env.configure(upload_expires_s=0)
+    r = await c.post(
+        f"/v1/media/{init['media_id']}/upload/complete", json={"parts": [{"part_number": 1, "etag": etag}]}
+    )
+    assert r.status_code == 409 and r.json()["error"]["code"] == "upload_expired"
+    assert env.queue.jobs == []
+
+
+async def test_failed_media_with_saved_edits_is_not_replaced(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    await seed_transcript(env.pool, p["id"], WORDS, 2000)
+    assert (await c.put(f"/v1/projects/{p['id']}/edit", json=save_body(0))).status_code == 200
+    await env.pool.execute("UPDATE media SET state = 'failed' WHERE project_id = $1", UUID(p["id"]))
+    r = await init_upload(c, p["id"])
+    assert r.status_code == 409 and r.json()["error"]["code"] == "media_has_edits"
+    assert env.storage.uploads == {}  # the multipart upload it started was aborted
+
+
+async def test_replacing_media_deletes_its_peaks(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"])).json()
+    await env.storage.put_bytes("peaks/old", b"p", content_type="application/octet-stream")
+    await env.pool.execute(
+        "UPDATE media SET state = 'failed', peaks_key = 'peaks/old' WHERE id = $1", UUID(init["media_id"])
+    )
+    assert (await init_upload(c, p["id"])).status_code == 201
+    assert "peaks/old" not in env.storage.objects
+
+
+async def test_transcript_of_someone_elses_media_is_404(env: Env) -> None:
+    a, _ = await env.sign_in()
+    b, _ = await env.sign_in()
+    p = await new_project(a)
+    await seed_transcript(env.pool, p["id"], WORDS, 2000)
+    media_id = (await a.get(f"/v1/projects/{p['id']}")).json()["media_id"]
+    assert (await a.get(f"/v1/media/{media_id}/transcript")).status_code == 200
+    for url in (f"/v1/media/{media_id}/transcript", f"/v1/media/{media_id}"):
+        r = await b.get(url)
+        assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+        assert "hello" not in r.text
+
+
+# --- shared plumbing ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("exc", "status"),
+    [
+        (asyncpg.DeadlockDetectedError("deadlock detected"), 409),
+        (asyncpg.SerializationError("could not serialize"), 409),
+        (asyncpg.ForeignKeyViolationError("gone"), 404),
+    ],
+)
+async def test_db_error_guard_maps_lost_races(exc: Exception, status: int) -> None:
+    app = FastAPI()
+    install_error_handlers(app)
+    router = APIRouter(dependencies=[DbErrorGuard])
+
+    @router.get("/boom")
+    async def boom() -> None:
+        raise exc
+
+    app.include_router(router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.get("/boom")
+    assert r.status_code == status
+    assert r.json()["error"]["code"] in ("conflict", "not_found")
+
+
+async def test_body_size_limit_middleware() -> None:
+    app = FastAPI()
+
+    @app.post("/echo")
+    async def echo(body: dict[str, Any]) -> dict[str, Any]:
+        return body
+
+    app.add_middleware(BodySizeLimit, max_bytes=100)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        assert (await c.post("/echo", json={"a": "x" * 10})).status_code == 200
+        r = await c.post("/echo", json={"a": "x" * 200})
+        assert r.status_code == 413 and r.json()["error"]["code"] == "body_too_large"
+
+        async def chunks() -> Any:  # streamed, no Content-Length
+            for _ in range(10):
+                yield b"x" * 50
+
+        r = await c.post("/echo", content=chunks(), headers={"content-type": "application/json"})
+        assert r.status_code == 413
 
 
 # --- edits ----------------------------------------------------------------------------
@@ -768,7 +1108,6 @@ OWNERSHIP_CASES: dict[tuple[str, str], Body] = {
 # Authed routes with no foreign resource to reach: they act on the caller themselves.
 SELF_ONLY: dict[tuple[str, str], str] = {
     ("GET", "/v1/auth/me"): "returns the caller",
-    ("POST", "/v1/auth/logout"): "revokes the caller's own cookie",
     ("GET", "/v1/projects"): "lists only the caller's projects (test_project_list_is_paged_...)",
     ("POST", "/v1/projects"): "creates a project owned by the caller",
 }
@@ -794,6 +1133,7 @@ def _needs_auth(dependant: Dependant) -> bool:
 PUBLIC: set[tuple[str, str]] = {
     ("POST", "/v1/auth/magic-link"),
     ("POST", "/v1/auth/verify"),
+    ("POST", "/v1/auth/logout"),  # revokes whatever session the cookie names, clears the cookie
     ("GET", "/v1/public/share/{token}"),  # Track I: a revoked or unknown token is 404
 }
 
@@ -866,6 +1206,10 @@ async def test_other_users_resource_is_404(env: Env, owned: Owned, method: str, 
 async def snapshot(env: Env, owned: Owned) -> tuple[Any, ...]:
     pid = UUID(owned.ids["project_id"])
     project = await env.pool.fetchrow("SELECT title, updated_at FROM projects WHERE id = $1", pid)
-    media = await env.pool.fetch("SELECT id, state, upload_id FROM media WHERE project_id = $1", pid)
+    media = await env.pool.fetch(
+        "SELECT id, state, upload_id, error, updated_at FROM media WHERE project_id = $1", pid
+    )
     edits = await env.pool.fetchval("SELECT count(*) FROM edits WHERE project_id = $1", pid)
-    return (tuple(project) if project else None, [tuple(m) for m in media], edits, len(env.storage.uploads))
+    stored = {k: v for k, v in env.storage.objects.items()}
+    uploads = {k: dict(v) for k, v in env.storage.uploads.items()}
+    return (tuple(project) if project else None, [tuple(m) for m in media], edits, stored, uploads)

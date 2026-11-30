@@ -48,6 +48,11 @@ async def current_edit(conn: Executor, project_id: UUID) -> Edit:
     return _edit(r) if r is not None else empty_edit(project_id)
 
 
+async def has_revisions(conn: Executor, project_id: UUID) -> bool:
+    found = await conn.fetchval("SELECT 1 FROM edits WHERE project_id = $1 LIMIT 1", project_id)
+    return found is not None
+
+
 async def insert_revision(
     conn: Conn,
     *,

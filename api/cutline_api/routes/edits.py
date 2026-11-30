@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
-from cutline_api.deps import Pool
+from cutline_api.deps import DbErrorGuard, Pool
 from cutline_api.errors import NOT_IMPLEMENTED, OWNED, ApiError, _error
 from cutline_api.routes.auth import CurrentUser
 from cutline_core.models import Edit, EditConflictResponse, EditSaveRequest, ErrorBody
@@ -22,7 +22,12 @@ from cutline_core.queries import media as media_q
 from cutline_core.queries import projects as projects_q
 from cutline_core.timeline import TimelineError, compute_timeline
 
-router = APIRouter(prefix="/v1/projects/{project_id}/edit", tags=["edits"], responses=NOT_IMPLEMENTED)
+router = APIRouter(
+    prefix="/v1/projects/{project_id}/edit",
+    tags=["edits"],
+    responses=NOT_IMPLEMENTED,
+    dependencies=[DbErrorGuard],
+)
 
 
 def project_not_found() -> ApiError:

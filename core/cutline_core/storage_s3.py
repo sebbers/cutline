@@ -52,12 +52,19 @@ class S3Storage:
         secret_key: str,
         public_endpoint_url: str | None = None,
         force_path_style: bool = True,
+        connect_timeout_s: float = 5.0,
+        read_timeout_s: float = 60.0,
+        max_attempts: int = 3,
+        max_pool_connections: int = 32,
     ) -> None:
         self.bucket = bucket
         config = Config(
             signature_version="s3v4",
             s3={"addressing_style": "path" if force_path_style else "auto"},
-            retries={"max_attempts": 3, "mode": "standard"},
+            connect_timeout=connect_timeout_s,
+            read_timeout=read_timeout_s,
+            retries={"total_max_attempts": max_attempts, "mode": "standard"},
+            max_pool_connections=max_pool_connections,
         )
 
         def make(endpoint: str | None) -> S3Client:
@@ -83,6 +90,10 @@ class S3Storage:
             secret_key=settings.s3_secret_key,
             public_endpoint_url=settings.s3_public_endpoint_url,
             force_path_style=settings.s3_force_path_style,
+            connect_timeout_s=settings.s3_connect_timeout_s,
+            read_timeout_s=settings.s3_read_timeout_s,
+            max_attempts=settings.s3_max_attempts,
+            max_pool_connections=settings.s3_max_pool_connections,
         )
 
     async def create_multipart_upload(self, key: str, *, content_type: str) -> str:

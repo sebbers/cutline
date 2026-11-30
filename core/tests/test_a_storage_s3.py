@@ -8,6 +8,7 @@ from __future__ import annotations
 import socket
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -119,6 +120,9 @@ def test_from_settings() -> None:
     )
     assert s._client.meta.endpoint_url == "http://minio:9000"
     assert s._presigner.meta.endpoint_url == "http://localhost:9010"
+    cfg: Any = s._client.meta.config
+    assert (cfg.connect_timeout, cfg.read_timeout, cfg.max_pool_connections) == (5.0, 60.0, 32)
+    assert cfg.retries == {"total_max_attempts": 3, "mode": "standard"}
     same = S3Storage.from_settings(Settings(s3_endpoint_url="http://localhost:9010"))
     assert same._presigner is same._client
 

@@ -30,7 +30,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** End the current session */
+        /**
+         * End the current session
+         * @description Revokes the session if there is one, and always clears the cookie.
+         */
         post: operations["logout"];
         delete?: never;
         options?: never;
@@ -49,7 +52,7 @@ export interface paths {
         put?: never;
         /**
          * Email a sign-in link
-         * @description Always 202, whether or not the address has an account, and also when the address has asked for too many links recently (then no email is sent).
+         * @description 202 whether or not the address has an account, and also when the address (or the whole service) has asked for too many links recently, in which case no email is sent. Too many requests from one IP get 429.
          */
         post: operations["request_magic_link"];
         delete?: never;
@@ -86,7 +89,7 @@ export interface paths {
         put?: never;
         /**
          * Exchange a magic-link token for a session cookie
-         * @description A token works once. The account is created on first sign-in.
+         * @description A token works once, and using it also cancels the address's other outstanding links. The account is created on first sign-in.
          */
         post: operations["verify_magic_link"];
         delete?: never;
@@ -1095,15 +1098,6 @@ export interface operations {
                     "application/json": components["schemas"]["OkResponse"];
                 };
             };
-            /** @description No valid session cookie */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
             /** @description Not implemented yet (Phase 0 stub) */
             501: {
                 headers: {
@@ -1146,8 +1140,26 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Too many sign-in requests from this IP */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not implemented yet (Phase 0 stub) */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No email provider is configured */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

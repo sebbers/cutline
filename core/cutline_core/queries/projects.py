@@ -87,6 +87,18 @@ async def is_owner(conn: Executor, *, owner_id: UUID, project_id: UUID) -> bool:
     return found is not None
 
 
+async def lock_owned_project(conn: Conn, *, owner_id: UUID, project_id: UUID) -> bool:
+    """FOR KEY SHARE on the project: it can't be deleted until this transaction ends.
+
+    Every transaction that locks media and then inserts rows referencing the project takes
+    this first, matching delete_project's order (project, then its media).
+    """
+    found = await conn.fetchval(
+        "SELECT 1 FROM projects WHERE id = $1 AND owner_id = $2 FOR KEY SHARE", project_id, owner_id
+    )
+    return found is not None
+
+
 async def rename_project(conn: Conn, *, owner_id: UUID, project_id: UUID, title: str) -> Project | None:
     async with conn.transaction():
         updated = await conn.fetchval(

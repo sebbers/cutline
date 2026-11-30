@@ -117,7 +117,8 @@ export function createBrowserAudioGraph(hooks: GraphHooks = {}): AudioGraph | nu
     },
     master: master.gain,
     outputLatency() {
-      const output = (context as AudioContext & { outputLatency?: number }).outputLatency ?? 0;
+      // Safari has no outputLatency.
+      const output = "outputLatency" in context ? context.outputLatency : 0;
       return output + context.baseLatency;
     },
     resume() {

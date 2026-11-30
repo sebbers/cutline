@@ -112,7 +112,10 @@ type DeckPhase = "idle" | "busy" | "seeking" | "ready" | "prerolling";
 interface Deck {
   readonly index: 0 | 1;
   readonly media: MediaLike;
+  /** The deck's gain: Web Audio once the graph exists, else `soft`. */
   gain: ParamLike;
+  /** The element-volume gain used without Web Audio. */
+  readonly soft: SoftGain;
   loaded: boolean;
   seekPending: boolean;
   phase: DeckPhase;
@@ -323,9 +326,10 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     for (const deck of this.decks) {
       if (deck.videoFrameHandle !== null) deck.media.cancelVideoFrameCallback?.(deck.videoFrameHandle);
       for (const off of deck.off) off();
-      deck.media.pause();
+      if (!deck.media.paused) deck.media.pause();
       deck.media.removeAttribute("src");
-      deck.media.load();
+      // Reloading with no src releases the network connection and the decoder.
+      if (deck.media.readyState > 0) deck.media.load();
     }
     this.graph?.close();
     this.graph = null;
@@ -386,10 +390,12 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
     // Cross-origin media must be CORS-enabled to be routed through Web Audio (else silence).
     media.crossOrigin = "anonymous";
     media.preload = "auto";
+    const soft = new SoftGain(media, () => this.masterVolume());
     const deck: Deck = {
       index,
       media,
-      gain: new SoftGain(media, () => this.masterVolume()),
+      gain: soft,
+      soft,
       loaded: false,
       seekPending: false,
       phase: "idle",
@@ -403,7 +409,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       videoFrameHandle: null,
       off: [],
     };
-    (deck.gain as SoftGain).value = index === 0 ? 1 : 0;
+    soft.value = index === 0 ? 1 : 0;
     const on = (type: string, handler: () => void) => {
       media.addEventListener(type, handler);
       deck.off.push(() => {
@@ -490,7 +496,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
       master.setValueAtTime(master.value, now);
       master.linearRampToValueAtTime(v, now + 0.02);
     } else {
-      for (const deck of this.decks) (deck.gain as SoftGain).sync();
+      for (const deck of this.decks) deck.soft.sync();
     }
   }
 
@@ -616,7 +622,7 @@ export class PlayerClock implements PlaybackClock, PlayerControls {
   tick(): void {
     if (this.disposed) return;
     const now = this.audioNow();
-    if (this.graph === null) for (const deck of this.decks) (deck.gain as SoftGain).apply(now);
+    if (this.graph === null) for (const deck of this.decks) deck.soft.apply(now);
     for (const deck of this.decks) this.observe(deck);
 
     this.runTransition(now);

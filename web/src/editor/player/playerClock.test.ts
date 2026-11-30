@@ -18,12 +18,12 @@ function timelineWithout(removed: readonly (readonly [number, number])[], durati
 }
 
 function setup(timeline: Timeline, envOptions: FakeEnvOptions = {}, opts: { hasVideo?: boolean; url?: string | null } = {}) {
-  const env = new FakeEnv({ durationMs: timeline.kept.length > 0 ? D : D, ...envOptions });
+  const env = new FakeEnv({ durationMs: D, ...envOptions });
   const boundaries: BoundaryEvent[] = [];
   const getPlaybackUrl = vi.fn(() => Promise.resolve("https://media.test/fresh"));
   const url = opts.url === undefined ? "https://media.test/first" : opts.url;
   const clock = createPlayerClock({
-    media: { ...fixtureMedia({ duration_ms: D, has_video: opts.hasVideo ?? false }), playback_url: url as string },
+    media: { ...fixtureMedia({ duration_ms: D, has_video: opts.hasVideo ?? false }), playback_url: url },
     timeline,
     getPlaybackUrl,
     env,

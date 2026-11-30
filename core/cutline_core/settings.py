@@ -76,9 +76,12 @@ class Settings(BaseSettings):
     # Browsers accept Secure cookies on http://localhost, so this stays true in local dev too.
     # Set false only for a plain-http host that is not localhost.
     session_cookie_secure: bool = True
-    # "log" writes sign-in links to the log (dev only); "none" means no provider is configured
-    # yet (sign-in answers 503). A real provider arrives in Phase 5.
-    email_backend: Literal["log", "none"] = "log"
+    # "log" writes sign-in links to the log (dev only); "outbox" writes each one as a JSON file
+    # into `email_outbox_dir` (the browser end-to-end tests read them; dev and test only);
+    # "none" means no provider is configured yet (sign-in answers 503). A real provider
+    # arrives in Phase 5.
+    email_backend: Literal["log", "outbox", "none"] = "log"
+    email_outbox_dir: str | None = None
 
     whisper_model: str = "small.en"
     whisper_compute_type: str = "int8"

@@ -12,3 +12,4 @@ web/coverage/
 .DS_Store
 .clean-check/
 CLAUDE.local.md
+web/e2e/.tmp/

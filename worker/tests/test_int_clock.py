@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -212,19 +213,24 @@ def test_the_audio_offset_check(offset: int, ok: bool) -> None:
 # --- the handlers, against Postgres --------------------------------------------------
 
 
-@pytest.mark.db
-async def test_the_handlers_store_the_offset_and_container_times(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe -> transcribe -> peaks through the real handlers: the offset is recorded, and
-    the stored words and peaks put the burst at its container time."""
+@dataclass
+class Processed:
+    row: media_worker.MediaRow
+    words: list[asyncpg.Record]
+    stored: bytes
+    peaks: bytes | None
+
+
+async def run_handlers(data: bytes, monkeypatch: pytest.MonkeyPatch) -> Processed:
+    """probe -> transcribe -> peaks through the real handlers, against Postgres."""
 
     async def no_enqueue(*args: object, **kwargs: object) -> None:
         return None
 
-    monkeypatch.setattr(queue, "enqueue", no_enqueue)  # this test runs the follow-ups itself
+    monkeypatch.setattr(queue, "enqueue", no_enqueue)  # the test runs the follow-ups itself
     pool = await asyncpg.create_pool(get_settings().database_url, min_size=1, max_size=2)
     assert pool is not None
     storage = InMemoryStorage()
-    data = FIXTURE.read_bytes()
     user_id = await pool.fetchval(
         "INSERT INTO users (email) VALUES ($1) RETURNING id", f"clock-{uuid4().hex}@x.io"
     )
@@ -235,7 +241,7 @@ async def test_the_handlers_store_the_offset_and_container_times(monkeypatch: py
         key = f"media/{uuid4()}"
         media_id = await pool.fetchval(
             """INSERT INTO media (project_id, state, storage_key, original_filename, mime, size_bytes)
-               VALUES ($1, 'uploaded', $2, 'late.mp4', 'video/mp4', $3) RETURNING id""",
+               VALUES ($1, 'uploaded', $2, 'clip.mp4', 'video/mp4', $3) RETURNING id""",
             project_id,
             key,
             len(data),
@@ -263,25 +269,159 @@ async def test_the_handlers_store_the_offset_and_container_times(monkeypatch: py
             return JobContext(job=job, pool=pool, storage=storage, settings=Settings(), worker_id="test")
 
         await probe_handler(await ctx("probe"))
+        stored_after_probe = await storage.get_bytes(key)
         await make_transcribe_handler(lambda s: BurstTranscriber())(await ctx("transcribe"))
         await peaks_handler(await ctx("peaks"))
 
         async with pool.acquire() as conn:
             row = await media_worker.get_media(conn, media_id)
-        assert row is not None and row.state == "ready"
-        assert row.audio_offset_ms == 256
+        assert row is not None and row.state == "ready", row
         words = await pool.fetch(
             """SELECT w.start_ms, w.end_ms FROM words w JOIN transcripts t ON t.id = w.transcript_id
                WHERE t.media_id = $1 ORDER BY w.idx""",
             media_id,
         )
-        assert len(words) == 1
-        assert abs(words[0]["start_ms"] - BURST_MS[0]) <= TOLERANCE_MS
-        assert abs(words[0]["end_ms"] - BURST_MS[1]) <= TOLERANCE_MS
-        assert row.peaks_key is not None
-        bucket_ms, _, _, pairs = parse_peaks(await storage.get_bytes(row.peaks_key))
-        loud = np.nonzero(pairs[:, 1] > LOUD * 32768)[0]
-        assert abs(loud[0] * bucket_ms - BURST_MS[0]) <= bucket_ms + TOLERANCE_MS
+        assert await storage.get_bytes(key) == stored_after_probe  # only probe writes the source
+        peaks = await storage.get_bytes(row.peaks_key) if row.peaks_key else None
+        return Processed(row=row, words=list(words), stored=stored_after_probe, peaks=peaks)
     finally:
         await pool.execute("DELETE FROM users WHERE id = $1", user_id)
         await pool.close()
+
+
+@pytest.mark.db
+async def test_the_handlers_store_the_offset_and_container_times(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The offset is recorded, and the stored words and peaks put the burst at its
+    container time. The file itself starts at 0, so it is stored untouched."""
+    done = await run_handlers(FIXTURE.read_bytes(), monkeypatch)
+    assert done.stored == FIXTURE.read_bytes()
+    assert done.row.audio_offset_ms == 256
+    assert len(done.words) == 1
+    assert abs(done.words[0]["start_ms"] - BURST_MS[0]) <= TOLERANCE_MS
+    assert abs(done.words[0]["end_ms"] - BURST_MS[1]) <= TOLERANCE_MS
+    assert done.peaks is not None
+    bucket_ms, _, _, pairs = parse_peaks(done.peaks)
+    loud = np.nonzero(pairs[:, 1] > LOUD * 32768)[0]
+    assert abs(loud[0] * bucket_ms - BURST_MS[0]) <= bucket_ms + TOLERANCE_MS
+
+
+# --- a container that starts after 0: normalized at probe ------------------------------
+#
+# `fixtures/late_container_burst.mp4`: every stream starts late (video 1.000 s, audio
+# 0.978 s with the AAC priming, so format.start_time is 0.978 s). The same 1 kHz burst sits
+# 1.0 s into the audio's own samples. Made like late_audio_burst.mp4, without -itsoffset,
+# with `-c:a aac ... -output_ts_offset 1.0`, `d=3` for the audio.
+#
+# Chrome counts currentTime from timestamp 0 (it played the burst at 1.999 s), ffmpeg from
+# format.start_time (1.021 s). Probe remuxes the file so the container starts at 0; then
+# both say 1.021 s (checked in Chrome on the normalized file: docs/timeline.md, "Clock").
+
+LATE_CONTAINER = Path(__file__).parent / "fixtures" / "late_container_burst.mp4"
+LATE_CONTAINER_BURST_MS = (1021, 1221)
+
+
+def _starts(path: Path) -> tuple[float, dict[str, float]]:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    ).stdout
+    data = json.loads(out)
+    return float(data["format"]["start_time"]), {
+        s["codec_type"]: float(s["start_time"]) for s in data["streams"]
+    }
+
+
+@pytest.mark.parametrize(
+    ("fmt", "container", "earliest", "expected"),
+    [
+        (core_media.MP4_FAMILY, 0.978, 0.978, True),
+        (core_media.MP4_FAMILY, 0.0008, 0.0008, False),  # within the 1 ms tolerance
+        (core_media.MP4_FAMILY, 0.0, 0.0, False),
+        (core_media.MP4_FAMILY, -0.021, -0.021, True),
+        (core_media.MP4_FAMILY, 0.0, -0.05, True),  # a stream before the format start
+        (core_media.MP4_FAMILY, 0.0, None, False),
+        ("mp3", 0.025057, 0.025057, False),  # the decoder delay, dropped by ffmpeg and browsers
+        ("wav", 0.0, None, False),
+    ],
+)
+def test_which_files_are_normalized(
+    fmt: str, container: float, earliest: float | None, expected: bool
+) -> None:
+    result = core_media.ProbeResult(
+        format_name=fmt,
+        size_bytes=1,
+        duration_ms=1000,
+        has_audio=True,
+        audio_codec="aac",
+        sample_rate=48000,
+        channels=1,
+        has_video=False,
+        video_codec=None,
+        width=None,
+        height=None,
+        container_start_s=container,
+        earliest_stream_start_s=earliest,
+    )
+    assert core_media.needs_normalizing(result) is expected
+
+
+def test_the_late_container_fixture_starts_late() -> None:
+    fmt_start, starts = _starts(LATE_CONTAINER)
+    assert fmt_start == pytest.approx(0.978)
+    assert starts == {"video": pytest.approx(1.0), "audio": pytest.approx(0.978)}
+
+
+async def test_normalizing_starts_the_container_at_0_and_keeps_the_content_times(tmp_path: Path) -> None:
+    out = await core_media.normalize_container(LATE_CONTAINER, tmp_path, Settings())
+    assert out is not None
+    fmt_start, starts = _starts(out)
+    assert fmt_start == 0.0 and starts["audio"] == 0.0
+    assert starts["video"] < 0.05  # the video keeps its own 22 ms lead over the audio
+    # Idempotent: a normalized file needs nothing more.
+    assert await core_media.normalize_container(out, tmp_path / "again", Settings()) is None
+    assert await core_media.normalize_container(FIXTURE, tmp_path, Settings()) is None
+    probed = await probe_and_check(out, Settings())
+    result = await transcribe_file(
+        out, duration_ms=probed.duration_ms, transcriber=BurstTranscriber(), workdir=tmp_path
+    )
+    word = result.words[0]
+    assert abs(word.start_ms - LATE_CONTAINER_BURST_MS[0]) <= TOLERANCE_MS, word
+    assert abs(word.end_ms - LATE_CONTAINER_BURST_MS[1]) <= TOLERANCE_MS, word
+
+
+async def test_a_normalized_file_over_the_upload_limit_is_refused(tmp_path: Path) -> None:
+    # The remux adds an edit list and moves the index, so this file grows by a few bytes.
+    limit = LATE_CONTAINER.stat().st_size
+    with pytest.raises(MediaCheckError) as err:
+        await core_media.normalize_container(LATE_CONTAINER, tmp_path, Settings(max_upload_bytes=limit))
+    assert err.value.code == "too_large"
+    assert "Once prepared for editing" in err.value.message
+
+
+async def test_a_failed_remux_fails_the_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(src: Path, dest: Path, muxer: str) -> list[str]:
+        return ["ffmpeg", "-v", "error", "-i", f"file:{src}", "-f", "no_such_muxer", f"file:{dest}"]
+
+    monkeypatch.setattr(core_media, "remux_args", broken)
+    with pytest.raises(MediaCheckError) as err:
+        await core_media.normalize_container(LATE_CONTAINER, tmp_path, Settings())
+    assert err.value.code == "normalize_failed"
+
+
+@pytest.mark.db
+async def test_probe_stores_the_normalized_file_and_the_transcript_matches_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    original = LATE_CONTAINER.read_bytes()
+    done = await run_handlers(original, monkeypatch)
+    stored = tmp_path / "stored.mp4"
+    stored.write_bytes(done.stored)
+    fmt_start, starts = _starts(stored)
+    assert fmt_start == 0.0 and starts["audio"] == 0.0
+    assert done.row.size_bytes == len(done.stored) != len(original)
+    assert done.row.audio_offset_ms == 0
+    assert len(done.words) == 1
+    assert abs(done.words[0]["start_ms"] - LATE_CONTAINER_BURST_MS[0]) <= TOLERANCE_MS
+    assert abs(done.words[0]["end_ms"] - LATE_CONTAINER_BURST_MS[1]) <= TOLERANCE_MS

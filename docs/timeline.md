@@ -45,13 +45,28 @@ browser's `HTMLMediaElement.currentTime`.
   where the export's `atrim` finds it; the same checks with the old decode (from the first
   audio sample, 256 ms early) fail. In Chrome (macOS, muted, through an AudioWorklet tap),
   the burst plays at `currentTime` 1.277-1.477 s, from both `<video>` and `<audio>`.
-- **Known limit: a container that does not start at 0.** For a file whose every stream
-  starts late (`format.start_time` > 0, e.g. 0.978 s), Chrome's `currentTime` counts from
-  timestamp 0, not from `format.start_time` (measured: the same burst at 1.999 s in Chrome,
-  1.021 s on our clock). Our times and the export still agree, so what is exported and
-  shared is right, but the editor's preview would play such a file shifted by
-  `format.start_time`. Not handled yet: the fix is to choose one clock for both (for example
-  probe refusing, or the worker remuxing, a container that starts after 0).
+- **A container that does not start at 0 is normalized at probe.** For a file whose every
+  stream starts late (`format.start_time` > 0, e.g. 0.978 s), Chrome's `currentTime` counts
+  from timestamp 0, not from `format.start_time` (measured: a burst at 1.999 s in Chrome,
+  1.021 s on ffmpeg's clock), so the editor's preview would play cut audio. So before it
+  measures anything, probe (`media.normalize_container`) remuxes an mp4/mov whose
+  `format.start_time` is more than 1 ms from 0, or with a stream starting before it: stream
+  copy of the first video (if any) and audio stream, metadata and chapters dropped, with the
+  input-safety arguments, `-movflags +faststart`, as mp4 (mov if mp4 can't hold the
+  streams). The ffmpeg CLI subtracts `format.start_time`, and the muxer writes an edit list
+  for the B-frame and priming delays, so the result starts at 0 with the content at the same
+  container time. (`-avoid_negative_ts make_zero` was tried and rejected: it zeroes the first
+  *decode* timestamp, leaving the presentation start at the B-frame delay, 57-80 ms here, so
+  it never reaches 0.) The remuxed file **overwrites the upload under the same storage key**
+  (the original bytes are not kept), `media.size_bytes` is updated at the end of probe, and
+  everything after (measurement, transcription, peaks, player, export) reads the normalized
+  file. A rerun finds nothing to remux. A remux that fails, still doesn't start at 0, or
+  ends up over the upload limit fails the media with a clear message. Checked in Chrome: the
+  normalized fixture plays the burst at `currentTime` 1021 ms (`<video>` and `<audio>`, three
+  runs each), where its transcript puts it; the original plays it at 1999 ms.
+  mp3 and wav are not remuxed: an mp3's ~25 ms `start_time` is the decoder delay, which
+  ffmpeg and the browser both drop (checked in Chrome: a burst at 1000 ms on our clock
+  plays at `currentTime` 1001.4 ms), and a wav has no timestamps.
 
 ## Input
 

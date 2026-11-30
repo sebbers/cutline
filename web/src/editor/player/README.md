@@ -62,8 +62,9 @@ The player treats `currentTime * 1000` as source time, with no offset. That matc
 words, peaks and kept ranges because they are all on the container clock
 (docs/timeline.md, "Clock"): the worker pads audio that starts after the container start
 with silence. Checked in Chrome on an mp4 with video at 0 and audio from 0.256 s: a burst
-at container time 1.278 s plays at `currentTime` 1.277 s. The known exception (a container
-whose `format.start_time` is above 0) is described there.
+at container time 1.278 s plays at `currentTime` 1.277 s. A container whose
+`format.start_time` is above 0 (where Chrome counts from timestamp 0 instead) is remuxed at
+probe to start at 0, so it can't reach the player.
 
 ## How it plays the edit (C9)
 

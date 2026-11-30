@@ -9,6 +9,10 @@ State machine for one media row (all transitions are conditional updates):
         \\                  \\--C7 check fails--> failed
          peaks sets peaks_key whenever it finishes; it never changes the state.
 
+Normalization (docs/timeline.md, "Clock"): an mp4/mov whose container doesn't start at
+0 is remuxed (stream copy) before anything is measured, and the result overwrites the
+upload under the same storage key, so every later reader sees a file that starts at 0.
+
 Fencing: every transaction that writes a handler's result starts with
 `queue.assert_held`, which locks the job row (so it can't be reclaimed until the
 commit) and raises LeaseLostError if another worker owns the job now. The lock order
@@ -28,7 +32,7 @@ from uuid import UUID
 
 from cutline_core import queue
 from cutline_core.db import Conn
-from cutline_core.media import MediaCheckError, check_size, probe_and_check
+from cutline_core.media import MediaCheckError, check_size, normalize_container, probe_and_check
 from cutline_core.models.events import MediaEvent, ServerEvent
 from cutline_core.models.jobs import Job
 from cutline_core.models.media import MediaState
@@ -143,6 +147,14 @@ async def probe_handler(ctx: JobContext) -> None:
         with tempfile.TemporaryDirectory(prefix="cutline-probe-") as tmp:
             path = Path(tmp) / "source"
             await ctx.storage.download_to_file(media.storage_key, path)
+            normalized = await normalize_container(path, Path(tmp), ctx.settings)
+            if normalized is not None:
+                # The same key, overwritten: every later reader (transcribe, peaks, the
+                # player, the export) gets the normalized file, and a rerun finds nothing
+                # to do. The original bytes are not kept.
+                await ctx.storage.upload_file(normalized, media.storage_key, content_type=media.mime)
+                log.info("probe: media %s remuxed so its container starts at 0", media_id)
+                path = normalized
             result = await probe_and_check(path, ctx.settings)
     except MediaCheckError as exc:
         log.info("probe: media %s rejected: %s", media_id, exc.code)

@@ -105,7 +105,7 @@ async def finish_probe(conn: Conn, media_id: UUID, probe: ProbeResult) -> MediaR
     return await _update(
         conn,
         """state = 'transcribing', duration_ms = $2, sample_rate = $3, has_video = $4,
-           width = $5, height = $6, audio_offset_ms = $7, error = NULL""",
+           width = $5, height = $6, audio_offset_ms = $7, size_bytes = $8, error = NULL""",
         "id = $1 AND state = 'probing'",
         media_id,
         probe.duration_ms,
@@ -114,6 +114,7 @@ async def finish_probe(conn: Conn, media_id: UUID, probe: ProbeResult) -> MediaR
         probe.width if probe.has_video else None,
         probe.height if probe.has_video else None,
         probe.audio_offset_ms,
+        probe.size_bytes,  # the stored file's real size (a remux at probe may change it)
     )
 
 

@@ -74,6 +74,7 @@ MediaErrorCode = Literal[
     "probe_timeout",
     "duration_mismatch",
     "audio_offset",
+    "normalize_failed",
 ]
 
 NOT_MEDIA_MESSAGE = "This file isn't a media file we can read."
@@ -113,6 +114,9 @@ class ProbeResult:
     container_duration_ms: int | None = None
     # How long after the container start the first audio stream starts (ms, >= 0).
     audio_offset_ms: int = 0
+    # format.start_time (s; 0 when missing), and the earliest start of the streams we use.
+    container_start_s: float = 0.0
+    earliest_stream_start_s: float | None = None
 
 
 def ffmpeg_input_args(path: Path) -> list[str]:
@@ -244,11 +248,15 @@ def parse_ffprobe(data: Mapping[str, Any], *, size_bytes: int) -> ProbeResult:
 
     # The container clock starts at format.start_time (what ffmpeg subtracts); a missing
     # value means 0. The audio offset is where the audio starts on that clock.
+    container_start_s = _num(fmt.get("start_time")) or 0.0
     audio_offset_ms = 0
     if audio is not None:
         audio_start = _num(audio.get("start_time"))
         if audio_start is not None:
-            audio_offset_ms = round((audio_start - (_num(fmt.get("start_time")) or 0.0)) * 1000)
+            audio_offset_ms = round((audio_start - container_start_s) * 1000)
+    stream_starts = [
+        t for t in (_num(st.get("start_time")) for st in (audio, video) if st is not None) if t is not None
+    ]
 
     return ProbeResult(
         format_name=format_name,
@@ -263,6 +271,8 @@ def parse_ffprobe(data: Mapping[str, Any], *, size_bytes: int) -> ProbeResult:
         width=_pos_int(video.get("width")) if video is not None else None,
         height=_pos_int(video.get("height")) if video is not None else None,
         audio_offset_ms=audio_offset_ms,
+        container_start_s=container_start_s,
+        earliest_stream_start_s=min(stream_starts, default=None),
     )
 
 
@@ -408,6 +418,103 @@ async def measure_audio_ms(path: Path, *, cap_ms: int, timeout_s: float = MEASUR
     if code != 0:
         raise MediaCheckError("not_media", NOT_MEDIA_MESSAGE)
     return total // 2 * 1000 // MEASURE_RATE
+
+
+# --- Container normalization (docs/timeline.md, "Clock") ------------------------------
+
+# The mp4/mov family is the only one remuxed: there a container start above 0 is a real
+# timestamp offset, and Chrome counts currentTime from timestamp 0 while ffmpeg counts
+# from format.start_time. (An mp3's start_time of ~25 ms is the decoder delay, which
+# both ffmpeg and the browser drop; a wav has no timestamps.)
+MP4_FAMILY = "mov,mp4,m4a,3gp,3g2,mj2"
+CONTAINER_START_TOLERANCE_S = 0.001
+REMUX_TIMEOUT_S = 300.0
+NORMALIZE_FAILED_MESSAGE = (
+    "We couldn't prepare this file for editing. Please export it again and re-upload it."
+)
+
+
+def needs_normalizing(result: ProbeResult) -> bool:
+    """True if the container doesn't start at 0 (or a stream starts before it does)."""
+    if result.format_name != MP4_FAMILY:
+        return False
+    if abs(result.container_start_s) > CONTAINER_START_TOLERANCE_S:
+        return True
+    earliest = result.earliest_stream_start_s
+    return earliest is not None and earliest < result.container_start_s - CONTAINER_START_TOLERANCE_S
+
+
+def remux_args(src: Path, dest: Path, muxer: str) -> list[str]:
+    """Stream copy of the first video (if any) and audio stream, metadata dropped.
+
+    The ffmpeg CLI subtracts format.start_time from every timestamp, and the mp4/mov
+    muxer then writes an edit list for B-frame and priming delays, so the output's
+    format.start_time is 0 with the content at the same container time. (Not
+    `-avoid_negative_ts make_zero`: it zeroes the first *decode* timestamp, which leaves
+    the presentation start at the B-frame delay, e.g. 80 ms, so it never reaches 0.)
+    """
+    return [
+        FFMPEG,
+        "-nostdin",
+        "-v",
+        "error",
+        "-y",
+        *ffmpeg_input_args(src),
+        "-map",
+        "0:v:0?",
+        "-map",
+        "0:a:0",
+        "-c",
+        "copy",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-sn",
+        "-dn",
+        "-movflags",
+        "+faststart",
+        "-f",
+        muxer,
+        f"file:{dest}",
+    ]
+
+
+async def normalize_container(
+    path: Path, workdir: Path, settings: Settings, *, timeout_s: float = REMUX_TIMEOUT_S
+) -> Path | None:
+    """Remux `path` so its container starts at 0, if it needs it. Returns the new file or None.
+
+    Raises MediaCheckError when the remux fails, still doesn't start at 0, or is over the
+    upload limit. A file this returns is the one to store, and probing it again returns
+    None (so a rerun of the probe job does nothing more).
+    """
+    header = await probe_file(path)
+    if not needs_normalizing(header):
+        return None
+    # The cheap checks first, so a file we would refuse anyway is never remuxed.
+    check_stream_limits(header, settings)
+    if header.duration_ms > HEADER_REJECT_FACTOR * settings.max_duration_ms:
+        raise _too_long(settings)
+    for muxer in ("mp4", "mov"):  # mp4 first (what browsers expect); mov holds what mp4 can't
+        dest = workdir / f"normalized.{muxer}"
+        try:
+            code, _, _ = await run_process(remux_args(path, dest, muxer), timeout_s=timeout_s)
+        except TimeoutError:
+            raise MediaCheckError("normalize_failed", NORMALIZE_FAILED_MESSAGE) from None
+        if code == 0:
+            break
+    else:
+        raise MediaCheckError("normalize_failed", NORMALIZE_FAILED_MESSAGE)
+    after = await probe_file(dest)
+    if needs_normalizing(after):
+        raise MediaCheckError("normalize_failed", NORMALIZE_FAILED_MESSAGE)
+    if after.size_bytes > settings.max_upload_bytes:
+        limit_mb = settings.max_upload_bytes / (1024 * 1024)
+        raise MediaCheckError(
+            "too_large", f"Once prepared for editing, this file is larger than the {limit_mb:g} MB limit."
+        )
+    return dest
 
 
 async def probe_and_check(

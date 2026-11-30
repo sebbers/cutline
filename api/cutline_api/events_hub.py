@@ -8,10 +8,16 @@ each payload and puts it on the queue of every open stream for that user_id.
 - Each stream's queue is bounded. A client too slow to drain it is dropped (its
   stream ends and the browser's EventSource reconnects), never buffered forever.
 - If the LISTEN connection is lost it is reopened with exponential backoff, and a
-  periodic `SELECT 1` catches connections that die without a clean close. Open
-  streams stay open across a reconnect, but NOTIFYs sent while no connection was
-  listening are gone: Postgres does not queue them. The browser covers that gap by
-  polling GET /v1/jobs/{id} (and the media and export routes).
+  periodic `SELECT 1` catches connections that die without a clean close. NOTIFYs
+  sent while nothing was listening are gone (Postgres doesn't queue them), so after
+  a reconnect the hub ends every open stream: each browser reconnects and does a
+  catch-up poll of GET /v1/jobs/{id} (and the media and export routes).
+- Shutdown. Uvicorn waits for open responses to finish before it runs the lifespan
+  shutdown, so an SSE stream would hold the server up forever. The hub therefore
+  wraps `uvicorn.Server.handle_exit` (the SIGINT/SIGTERM handler, the same hook
+  sse-starlette uses) to end every stream as soon as shutdown begins, and each
+  stream also ends by itself after `max_stream_seconds` (EventSource reconnects),
+  which bounds shutdown under any other server.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import contextlib
 import json
 import logging
 import random
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -38,6 +45,31 @@ log = logging.getLogger("cutline_api.events")
 
 DEFAULT_QUEUE_SIZE = 64
 DEFAULT_KEEPALIVE_SECONDS = 15.0
+DEFAULT_MAX_STREAM_SECONDS = 300.0
+
+# Hubs to tell when the server starts shutting down, with their event loops.
+_LIVE_HUBS: weakref.WeakKeyDictionary[EventsHub, asyncio.AbstractEventLoop] = weakref.WeakKeyDictionary()
+
+
+def _install_uvicorn_exit_hook() -> None:
+    """End SSE streams when uvicorn begins a graceful shutdown (see the module docstring)."""
+    try:
+        from uvicorn.server import Server
+    except ImportError:  # pragma: no cover - uvicorn is a dependency of the api
+        return
+    original = Server.handle_exit
+    if getattr(original, "_cutline_events_hook", False):
+        return
+
+    def handle_exit(self: Server, sig: int, frame: object) -> None:
+        for hub, loop in list(_LIVE_HUBS.items()):
+            # Called from a signal handler: hand the work to the hub's loop.
+            with contextlib.suppress(RuntimeError):  # the loop is already closed
+                loop.call_soon_threadsafe(hub.begin_shutdown)
+        original(self, sig, frame)  # type: ignore[arg-type]
+
+    handle_exit._cutline_events_hook = True  # type: ignore[attr-defined]
+    Server.handle_exit = handle_exit  # type: ignore[method-assign]
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +120,7 @@ class EventsHub:
         *,
         queue_size: int = DEFAULT_QUEUE_SIZE,
         keepalive_seconds: float = DEFAULT_KEEPALIVE_SECONDS,
+        max_stream_seconds: float = DEFAULT_MAX_STREAM_SECONDS,
         reconnect_min_seconds: float = 0.2,
         reconnect_max_seconds: float = 10.0,
         health_check_seconds: float = 10.0,
@@ -95,6 +128,8 @@ class EventsHub:
         self.dsn = dsn
         self.queue_size = queue_size
         self.keepalive_seconds = keepalive_seconds
+        self.max_stream_seconds = max_stream_seconds
+        self.closing = False  # shutting down: streams end and new ones end at once
         self.reconnect_min_seconds = reconnect_min_seconds
         self.reconnect_max_seconds = reconnect_max_seconds
         self.health_check_seconds = health_check_seconds
@@ -109,22 +144,40 @@ class EventsHub:
     async def start(self) -> None:
         """Start listening in the background. Doesn't wait for the database."""
         if self._task is None:
+            self.closing = False
+            _install_uvicorn_exit_hook()
+            _LIVE_HUBS[self] = asyncio.get_running_loop()
             self._task = asyncio.create_task(self._supervise(), name="events-hub")
 
+    def begin_shutdown(self) -> None:
+        """End every open stream, and every stream opened from now on."""
+        if not self.closing:
+            log.info("server shutting down: ending %d event stream(s)", self.subscriber_count())
+        self.closing = True
+        self.close_all()
+
+    def close_all(self) -> None:
+        for subs in list(self._subs.values()):
+            for sub in list(subs):
+                self.unsubscribe(sub)
+
     async def stop(self) -> None:
+        _LIVE_HUBS.pop(self, None)
+        self.closing = True
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        for subs in list(self._subs.values()):
-            for sub in list(subs):
-                self.unsubscribe(sub)
+        self.close_all()
 
     # --- subscriptions ---------------------------------------------------------------
 
     def subscribe(self, user_id: UUID) -> Subscription:
         sub = Subscription(user_id, self.queue_size)
+        if self.closing:
+            sub._close()  # the stream ends at once; the client retries elsewhere or later
+            return sub
         self._subs.setdefault(user_id, set()).add(sub)
         return sub
 
@@ -174,6 +227,11 @@ class EventsHub:
                 self.server_pid = conn.get_server_pid()
                 self.connections += 1
                 self.connected.set()
+                if self.connections > 1:
+                    # Events may have been missed while nothing was listening: end
+                    # the streams so every client reconnects and polls to catch up.
+                    log.info("reconnected; ending %d stream(s) for a catch-up", self.subscriber_count())
+                    self.close_all()
                 backoff = self.reconnect_min_seconds
                 log.info("listening for events (backend pid %s)", self.server_pid)
                 while not lost.is_set():

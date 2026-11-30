@@ -101,7 +101,7 @@ export interface paths {
         };
         /**
          * Live job, media and export updates for the signed-in user
-         * @description A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`, with a `: keepalive` comment every 15 s. Events are not replayed: after a reconnect, or if the stream is dropped for reading too slowly, poll GET /v1/jobs/{job_id} (and the media and export routes) to catch up.
+         * @description A text/event-stream. Each message is `event: <type>` (job, media or export) and `data: <ServerEvent JSON>`. After 15 s without other messages the server sends `event: ping` with `data: {}`, so a stream silent for much longer is dead. The server ends streams on purpose: every 5 minutes, at shutdown, when a client reads too slowly, and after its own database listener reconnects. Events are not replayed, so whenever the stream (re)opens, poll GET /v1/jobs/{job_id} (and the media and export routes) to catch up.
          */
         get: operations["events"];
         put?: never;

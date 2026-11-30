@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import socket
 import subprocess
 import sys
@@ -119,11 +120,11 @@ async def db(server: Server) -> AsyncIterator[asyncpg.Connection]:
     conn = await asyncpg.connect(server.dsn)
     await conn.execute("TRUNCATE jobs, users CASCADE")
     hub = server.hub
-    saved = (hub.keepalive_seconds, hub.queue_size)
+    saved = (hub.keepalive_seconds, hub.queue_size, hub.max_stream_seconds)
     try:
         yield conn
     finally:
-        hub.keepalive_seconds, hub.queue_size = saved
+        hub.keepalive_seconds, hub.queue_size, hub.max_stream_seconds = saved
         await conn.close()
 
 
@@ -179,8 +180,15 @@ class Stream:
         async with asyncio.timeout(within):
             while True:
                 msg = await self.messages.get()
+                assert "end" not in msg, "the stream ended"
                 if comments or "data" in msg:
                     return msg
+
+    async def ends(self, within: float = 5.0) -> None:
+        """Wait for the server to end the stream (skipping anything before that)."""
+        async with asyncio.timeout(within):
+            while "end" not in await self.messages.get():
+                pass
 
     async def nothing_for(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
@@ -202,6 +210,13 @@ async def _open_stream(server: Server, user_id: uuid.UUID) -> AsyncIterator[Stre
 
         async def read() -> None:
             current: dict[str, str] = {}
+            try:
+                await parse(current)
+            except httpx.HTTPError:
+                pass
+            stream.messages.put_nowait({"end": ""})  # the server ended the stream
+
+        async def parse(current: dict[str, str]) -> None:
             async for line in resp.aiter_lines():
                 if line == "":
                     if current:
@@ -263,11 +278,19 @@ async def test_event_reaches_only_its_users_streams(server: Server, db: asyncpg.
         await a1.nothing_for(0.3)
 
 
-async def test_keepalive_comments(server: Server, db: asyncpg.Connection) -> None:
+async def test_ping_events(server: Server, db: asyncpg.Connection) -> None:
     server.hub.keepalive_seconds = 0.2
     async with _open_stream(server, await _user(db)) as stream:
         for _ in range(3):
-            assert await stream.next(2, comments=True) == {"comment": "keepalive"}
+            assert await stream.next(5) == {"event": "ping", "data": "{}"}
+
+
+async def test_streams_end_after_their_maximum_lifetime(server: Server, db: asyncpg.Connection) -> None:
+    server.hub.max_stream_seconds = 0.5
+    user = await _user(db)
+    async with _open_stream(server, user) as stream:
+        await stream.ends(10)
+    await _eventually(lambda: server.hub.subscriber_count(user) == 0, 5, "cleanup")
 
 
 async def test_disconnect_unsubscribes(server: Server, db: asyncpg.Connection) -> None:
@@ -279,7 +302,7 @@ async def test_disconnect_unsubscribes(server: Server, db: asyncpg.Connection) -
     assert server.hub.subscriber_count() == 0
 
 
-async def test_listen_connection_killed_reconnects_and_streams_continue(
+async def test_listen_connection_killed_reconnects_and_ends_streams_for_a_catch_up(
     server: Server, db: asyncpg.Connection
 ) -> None:
     hub = server.hub
@@ -290,12 +313,17 @@ async def test_listen_connection_killed_reconnects_and_streams_continue(
         old_pid = hub.server_pid
         assert old_pid is not None
         assert await db.fetchval("SELECT pg_terminate_backend($1)", old_pid)
-        await _eventually(lambda: hub.connections > before and hub.connected.is_set(), 10, "a reconnect")
+        await _eventually(lambda: hub.connections > before and hub.connected.is_set(), 15, "a reconnect")
         assert hub.server_pid not in (None, old_pid)
+        # Events may have been missed meanwhile, so the stream is ended: the client
+        # reconnects and polls to catch up.
+        await stream.ends(10)
 
+    async with _open_stream(server, user) as again:
+        await _eventually(lambda: hub.subscriber_count(user) == 1, 5, "the new subscription")
         job_id = uuid.uuid4()
         await _publish(server.dsn, user, _job_event(job_id, "succeeded"))
-        msg = await stream.next()
+        msg = await again.next()
         assert json.loads(msg["data"])["job"]["id"] == str(job_id)
 
 
@@ -375,3 +403,36 @@ async def test_both_routes_need_a_user(server: Server, db: asyncpg.Connection) -
     for path in (f"/v1/jobs/{uuid.uuid4()}", "/v1/events"):
         resp = await _get(server, path, None)
         assert resp.status_code == 401
+
+
+async def test_server_shutdown_is_not_held_up_by_open_streams(dsn: str) -> None:
+    """Uvicorn's default (timeout_graceful_shutdown=None) waits for open responses."""
+    app = create_app(Settings(database_url=dsn))
+    app.dependency_overrides[current_user] = _test_user
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    uv = uvicorn.Server(uvicorn.Config(app, lifespan="on", log_level="warning"))
+    assert uv.config.timeout_graceful_shutdown is None
+    # Uvicorn re-raises a captured SIGTERM once it has stopped; keep it from ending pytest.
+    previous = signal.signal(signal.SIGTERM, lambda *_: None)
+    task = asyncio.create_task(uv.serve(sockets=[sock]))
+    try:
+        await _eventually(lambda: uv.started, 10, "uvicorn to start")
+        srv = Server(app=app, url=f"http://127.0.0.1:{port}", dsn=dsn)
+        conn = await asyncpg.connect(dsn)
+        try:
+            user = await _user(conn)
+        finally:
+            await conn.close()
+        async with _open_stream(srv, user) as stream:
+            await _eventually(lambda: srv.hub.subscriber_count(user) == 1, 5, "the subscription")
+            uv.handle_exit(signal.SIGTERM, None)  # what a SIGTERM does
+            await stream.ends(10)
+            await asyncio.wait_for(asyncio.shield(task), 10)
+    finally:
+        if not task.done():
+            uv.force_exit = uv.should_exit = True
+            await asyncio.wait_for(task, 10)
+        sock.close()
+        signal.signal(signal.SIGTERM, previous)

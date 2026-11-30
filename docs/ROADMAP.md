@@ -1,6 +1,6 @@
 # Roadmap
 
-Built by coding agents in phases, following the agent-workflow rules (~/dev/agent-workflow). The foundation goes first, alone. After that, tracks that don't share files run in parallel, one worktree each, with a read-only reviewer after every round.
+Built by coding agents in phases, following the agent-workflow rules ([agent-workflow](https://github.com/sebbers/agent-workflow)). The foundation goes first, alone. After that, tracks that don't share files run in parallel, one worktree each, with a read-only reviewer after every round.
 
 ## Phase 0: Foundation (one agent, alone)
 - Monorepo layout, docker-compose (Postgres 17, MinIO), Makefile, CI (GitHub Actions).

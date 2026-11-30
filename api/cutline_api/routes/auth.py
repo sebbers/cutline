@@ -1,23 +1,41 @@
-"""Magic-link auth and sessions. Owned by Track A (API core)."""
+"""Magic-link auth and sessions. Owned by Track A (API core).
+
+Both the magic-link token and the session token are 256-bit random strings. Only their
+SHA-256 hashes are stored, so a database leak gives no way in.
+"""
 
 from __future__ import annotations
 
+import secrets
 from typing import Annotated
+from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Security, status
+from fastapi import APIRouter, Depends, Response, Security, status
 from fastapi.security import APIKeyCookie
 
-from cutline_api.errors import AUTHED, NOT_IMPLEMENTED, not_implemented
+from cutline_api.deps import AppSettings, Email, Pool
+from cutline_api.errors import AUTHED, NOT_IMPLEMENTED, ApiError, _error
 from cutline_core.models import MagicLinkRequest, MagicLinkVerifyRequest, OkResponse, SessionResponse, User
 from cutline_core.models.auth import SESSION_COOKIE
+from cutline_core.queries import users as users_q
 
 session_cookie = APIKeyCookie(name=SESSION_COOKIE, auto_error=False, description="HttpOnly session cookie")
 
+SessionToken = Annotated[str | None, Security(session_cookie)]
 
-async def current_user(token: Annotated[str | None, Security(session_cookie)]) -> User:
+
+def _unauthorized() -> ApiError:
+    return ApiError(401, "unauthorized", "Sign in first")
+
+
+async def current_user(token: SessionToken, pool: Pool) -> User:
     """The signed-in user, or 401. Every owned route depends on this (C8)."""
-    del token
-    not_implemented()
+    if not token:
+        raise _unauthorized()
+    user = await users_q.user_for_session(pool, users_q.hash_token(token))
+    if user is None:
+        raise _unauthorized()
+    return user
 
 
 CurrentUser = Annotated[User, Depends(current_user)]
@@ -25,34 +43,84 @@ CurrentUser = Annotated[User, Depends(current_user)]
 router = APIRouter(prefix="/v1/auth", tags=["auth"], responses=NOT_IMPLEMENTED)
 
 
+def normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
 @router.post(
     "/magic-link",
     status_code=status.HTTP_202_ACCEPTED,
     summary="Email a sign-in link",
-    description="Always 202, whether or not the address has an account.",
+    description=(
+        "Always 202, whether or not the address has an account, and also when the address "
+        "has asked for too many links recently (then no email is sent)."
+    ),
 )
-async def request_magic_link(body: MagicLinkRequest) -> OkResponse:
-    del body
-    not_implemented()
+async def request_magic_link(
+    body: MagicLinkRequest, pool: Pool, settings: AppSettings, sender: Email
+) -> OkResponse:
+    email = normalize_email(body.email)
+    token = secrets.token_urlsafe(32)
+    async with pool.acquire() as conn:
+        allowed = await users_q.create_magic_link_if_allowed(
+            conn,
+            email=email,
+            token_hash=users_q.hash_token(token),
+            ttl_s=settings.magic_link_ttl_s,
+            rate_limit=settings.magic_link_rate_limit,
+            rate_window_s=settings.magic_link_rate_window_s,
+        )
+    if allowed:
+        link = (
+            f"{settings.public_base_url.rstrip('/')}{settings.magic_link_path}?{urlencode({'token': token})}"
+        )
+        await sender.send_magic_link(to=email, link=link)
+    return OkResponse()
 
 
 @router.post(
     "/verify",
     summary="Exchange a magic-link token for a session cookie",
-    responses={400: {"description": "Token unknown, used or expired"}},
+    description="A token works once. The account is created on first sign-in.",
+    responses={400: _error("Token unknown, used or expired")},
 )
-async def verify_magic_link(body: MagicLinkVerifyRequest) -> SessionResponse:
-    del body
-    not_implemented()
+async def verify_magic_link(
+    body: MagicLinkVerifyRequest, response: Response, pool: Pool, settings: AppSettings
+) -> SessionResponse:
+    session_token = secrets.token_urlsafe(32)
+    async with pool.acquire() as conn, conn.transaction():
+        email = await users_q.consume_magic_link(conn, users_q.hash_token(body.token))
+        if email is None:
+            raise ApiError(400, "invalid_token", "This sign-in link is invalid, used or expired")
+        user = await users_q.get_or_create_user(conn, email)
+        expires_at = await users_q.create_session(
+            conn, user_id=user.id, token_hash=users_q.hash_token(session_token), ttl_s=settings.session_ttl_s
+        )
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_token,
+        max_age=settings.session_ttl_s,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=settings.session_cookie_secure,
+    )
+    return SessionResponse(user=user, expires_at=expires_at)
 
 
 @router.post("/logout", summary="End the current session", responses=AUTHED)
-async def logout(user: CurrentUser) -> OkResponse:
+async def logout(
+    user: CurrentUser, token: SessionToken, response: Response, pool: Pool, settings: AppSettings
+) -> OkResponse:
     del user
-    not_implemented()
+    assert token is not None  # current_user already rejected a missing cookie
+    await users_q.revoke_session(pool, users_q.hash_token(token))
+    response.delete_cookie(
+        SESSION_COOKIE, path="/", httponly=True, samesite="lax", secure=settings.session_cookie_secure
+    )
+    return OkResponse()
 
 
 @router.get("/me", summary="The signed-in user", responses=AUTHED)
 async def me(user: CurrentUser) -> User:
-    del user
-    not_implemented()
+    return user

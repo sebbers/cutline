@@ -14,6 +14,7 @@ import asyncpg
 
 from cutline_core.db import Conn, Executor
 from cutline_core.models.projects import Project
+from cutline_core.storage_keys import export_captions_key, export_media_key, export_vtt_key
 
 _SELECT = """
     SELECT p.id, p.title, p.created_at, p.updated_at, m.id AS media_id, m.state AS media_state
@@ -127,8 +128,10 @@ async def delete_project(conn: Conn, *, owner_id: UUID, project_id: UUID) -> Del
         media = await conn.fetch(
             "SELECT storage_key, peaks_key, upload_id, state FROM media WHERE project_id = $1", project_id
         )
-        export_keys = await conn.fetch(
-            "SELECT storage_key, captions_key FROM exports WHERE project_id = $1", project_id
+        exports = await conn.fetch(
+            """SELECT id, format, captions, storage_key, captions_key, vtt_key
+               FROM exports WHERE project_id = $1""",
+            project_id,
         )
         await conn.execute("DELETE FROM projects WHERE id = $1", project_id)
     keys: list[str] = []
@@ -139,6 +142,22 @@ async def delete_project(conn: Conn, *, owner_id: UUID, project_id: UUID) -> Del
             keys.append(m["peaks_key"])
         if m["state"] == "uploading" and m["upload_id"]:
             uploads.append((m["storage_key"], m["upload_id"]))
-    for e in export_keys:
-        keys.extend(k for k in (e["storage_key"], e["captions_key"]) if k)
-    return DeletedProject(object_keys=keys, open_uploads=uploads)
+    for e in exports:
+        keys.extend(_export_object_keys(project_id, e))
+    return DeletedProject(object_keys=list(dict.fromkeys(keys)), open_uploads=uploads)
+
+
+def _export_object_keys(project_id: UUID, e: asyncpg.Record) -> list[str]:
+    """Every object one export may have written (all under `storage_keys.project_exports_prefix`).
+
+    The keys in the row (set only when the export is ready), plus the deterministic keys
+    for its format and captions choice: an export still rendering may already have
+    uploaded some of them, and its row holds none yet. Storage has no prefix delete.
+    """
+    export_id: UUID = e["id"]
+    keys = [k for k in (e["storage_key"], e["captions_key"], e["vtt_key"]) if k]
+    keys.append(export_media_key(project_id, export_id, e["format"]))
+    keys.append(export_vtt_key(project_id, export_id))
+    if e["captions"] in ("vtt", "srt"):
+        keys.append(export_captions_key(project_id, export_id, e["captions"]))
+    return keys

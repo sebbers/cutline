@@ -195,13 +195,22 @@ def compute_timeline(
             merged.append((a, b))
 
     kept: list[tuple[int, int]] = []
+
+    def keep(a: int, b: int) -> None:
+        # Touching kept ranges merge: an empty removed span (a cut zero-length word with
+        # no gap around it) removes nothing, so it must not split a kept range.
+        if kept and kept[-1][1] == a:
+            kept[-1] = (kept[-1][0], b)
+        else:
+            kept.append((a, b))
+
     cursor = 0
     for a, b in merged:
         if a > cursor:
-            kept.append((cursor, a))
+            keep(cursor, a)
         cursor = max(cursor, b)
     if cursor < duration_ms:
-        kept.append((cursor, duration_ms))
+        keep(cursor, duration_ms)
 
     offsets: list[int] = []
     total = 0

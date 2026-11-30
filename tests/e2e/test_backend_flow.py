@@ -296,11 +296,24 @@ async def test_sign_in_upload_process_and_edit(backend: Backend) -> None:
 
         await eventually(processed, 60, "the media to be ready with peaks")
 
-        async def streamed() -> bool:
-            states = [m["state"] for m in alice_events.media(media_id)]
-            return "ready" in states and any(m["peaks_url"] for m in alice_events.media(media_id))
+        def job_succeeded(kind: str) -> bool:
+            jobs = [j for j in alice_events.jobs() if j["kind"] == kind]
+            return bool(jobs) and jobs[-1]["state"] == "succeeded"
 
-        await eventually(streamed, 10, "the ready and peaks MediaEvents on the SSE stream")
+        async def streamed() -> bool:
+            # Media "ready" and peaks_url are written inside the jobs, before the runner
+            # marks them succeeded, so wait for the JobEvents too.
+            states = [m["state"] for m in alice_events.media(media_id)]
+            return (
+                "ready" in states
+                and any(m["peaks_url"] for m in alice_events.media(media_id))
+                and job_succeeded("transcribe")
+                and job_succeeded("peaks")
+            )
+
+        await eventually(
+            streamed, 10, "the ready and peaks MediaEvents and the succeeded transcribe and peaks jobs on SSE"
+        )
 
         # The states arrived live, in order, on alice's stream.
         states = collapse([m["state"] for m in alice_events.media(media_id)])

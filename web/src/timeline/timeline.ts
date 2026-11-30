@@ -190,12 +190,19 @@ export function computeTimeline(input: TimelineInput): Timeline {
   ];
 
   const kept: [number, number][] = [];
+  const keep = (a: number, b: number): void => {
+    // Touching kept ranges merge: an empty removed span (a cut zero-length word with no
+    // gap around it) removes nothing, so it must not split a kept range.
+    const last = kept[kept.length - 1];
+    if (last !== undefined && last[1] === a) last[1] = b;
+    else kept.push([a, b]);
+  };
   let cursor = 0;
   for (const [a, b] of mergeRanges(removed)) {
-    if (a > cursor) kept.push([cursor, a]);
+    if (a > cursor) keep(cursor, a);
     cursor = Math.max(cursor, b);
   }
-  if (cursor < duration) kept.push([cursor, duration]);
+  if (cursor < duration) keep(cursor, duration);
 
   const offsets: number[] = [];
   let total = 0;

@@ -45,4 +45,6 @@ rendered export, never the source, and never shows a cut word.
 
 ## Phase 5: Deploy
 - Fly apps, Tigris bucket, secrets, the demo-account limits, and a README with a live link and a design write-up.
-- Bucket CORS: allow `GET` with the `Range` header from the app's origin (and expose `Content-Range`, `Content-Length`, `Accept-Ranges`). The editor's player loads media with `crossOrigin="anonymous"` to route it through Web Audio; without CORS it plays silence. See web/src/editor/README.md, "Storage CORS".
+- Bucket CORS: allow `GET` with the `Range` header from the app's origin (and expose `Content-Range`, `Content-Length`, `Accept-Ranges`). The editor's player loads media with `crossOrigin="anonymous"` to route it through Web Audio; without CORS it plays silence. The share page plays exports and their `edit.vtt` from the bucket too, so the same rule covers them. See web/src/editor/README.md, "Storage CORS".
+- `CUTLINE_TRUST_PROXY=true` on the Fly api app: the api is behind Fly's proxy, so the per-IP rate limits (sign-in and the public share page) read the client address from `Fly-Client-IP`, not the socket (which would put every visitor in one bucket).
+- The worker image's ffmpeg must be built with libass (burned-in captions) and zscale, and the image needs at least one font (e.g. DejaVu, `fonts-dejavu-core`), or burn-in exports fail.

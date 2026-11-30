@@ -1,0 +1,287 @@
+"""The clock: every stored time counts from the container start (docs/timeline.md, "Clock").
+
+`fixtures/late_audio_burst.mp4` is 3 s of 64x64 video starting at 0 and a mono AAC track
+that starts late (ffprobe: audio start_time 0.256 s; it was muxed with `-itsoffset 0.278`
+and the AAC encoder's 1024-sample priming sits in front of that). The audio holds a
+1 kHz burst from 1.0 s to 1.2 s of its own time, which is container time 1.278-1.478 s.
+It was made with:
+
+    ffmpeg -f lavfi -i "color=c=gray:s=64x64:r=25:d=3" -itsoffset 0.278 \\
+      -f lavfi -i "aevalsrc='if(between(t,1,1.2),0.5*sin(2*PI*1000*t),0)':s=48000:d=2.722" \\
+      -map 0:v -map 1:a -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p \\
+      -c:a aac -b:a 48k -ac 1 -map_metadata -1 -fflags +bitexact \\
+      -flags:v +bitexact -flags:a +bitexact late_audio_burst.mp4
+
+The export cuts with ffmpeg's filter graph (`atrim` on frame timestamps) and the browser
+plays by `currentTime`; both count from the container start. Before the fix the decodes
+started at the first audio sample, so the burst showed up 256 ms early in the transcript
+and the peaks, and every cut would have landed 256 ms off in the export.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from uuid import uuid4
+
+import asyncpg
+import numpy as np
+import numpy.typing as npt
+import pytest
+
+from cutline_core import media as core_media
+from cutline_core import queue
+from cutline_core.media import MediaCheckError, probe_and_check
+from cutline_core.models.jobs import JobKind
+from cutline_core.queries import media_worker
+from cutline_core.queue import ClaimedJob, JobContext
+from cutline_core.settings import Settings, get_settings
+from cutline_core.storage import InMemoryStorage
+from cutline_worker import peaks as peaks_mod
+from cutline_worker import transcribe as transcribe_mod
+from cutline_worker.peaks import compute_peaks, parse_peaks, peaks_handler
+from cutline_worker.probe import probe_handler
+from cutline_worker.transcribe import ChunkTranscript, RawWord, make_transcribe_handler, transcribe_file
+
+FIXTURE = Path(__file__).parent / "fixtures" / "late_audio_burst.mp4"
+BURST_MS = (1278, 1478)  # container time
+# AAC smears a hard-edged burst by a few ms either way.
+TOLERANCE_MS = 12
+LOUD = 0.08  # the burst is at 0.5 of full scale; the rest is digital silence
+
+
+def ffmpeg(*args: str) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, timeout=60)
+
+
+def loud_span_ms(samples: npt.NDArray[np.float32], rate: int) -> tuple[float, float] | None:
+    """[first, last] loud sample of float audio, in ms from its first sample."""
+    idx = np.nonzero(np.abs(samples) > LOUD)[0]
+    if idx.size == 0:
+        return None
+    return idx[0] * 1000 / rate, (idx[-1] + 1) * 1000 / rate
+
+
+class BurstTranscriber:
+    """A fake model that reports one word per chunk where it hears the burst, in seconds
+    relative to the audio it was handed, exactly as a real model would."""
+
+    model_name = "fake-burst"
+
+    def transcribe(self, audio: npt.NDArray[np.float32]) -> ChunkTranscript:
+        span = loud_span_ms(audio, 16000)
+        if span is None:
+            return ChunkTranscript(words=[], language="en")
+        start, end = span
+        return ChunkTranscript(words=[RawWord(" beep", start / 1000, end / 1000, 0.99)], language="en")
+
+
+def test_the_fixture_has_video_at_zero_and_audio_starting_late() -> None:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(FIXTURE)],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    ).stdout
+    data = json.loads(out)
+    starts = {s["codec_type"]: float(s["start_time"]) for s in data["streams"]}
+    assert float(data["format"]["start_time"]) == 0.0
+    assert starts["video"] == 0.0
+    assert 0.25 <= starts["audio"] <= 0.28
+
+
+async def test_the_export_filter_graph_hears_the_burst_at_its_container_time(tmp_path: Path) -> None:
+    """Ground truth, independent of our decodes: trim the way the export does."""
+    out = tmp_path / "trim.s16"
+    lo, hi = BURST_MS[0] - 100, BURST_MS[1] + 100
+    ffmpeg(
+        "-i", str(FIXTURE),
+        "-filter_complex", f"[0:a]atrim=start={lo / 1000}:end={hi / 1000},asetpts=PTS-STARTPTS[a]",
+        "-map", "[a]", "-ac", "1", "-ar", "16000", "-f", "s16le", str(out),
+    )  # fmt: skip
+    samples = (np.frombuffer(out.read_bytes(), dtype="<i2") / 32768).astype(np.float32)
+    span = loud_span_ms(samples, 16000)
+    assert span is not None
+    assert abs(lo + span[0] - BURST_MS[0]) <= TOLERANCE_MS
+    assert abs(lo + span[1] - BURST_MS[1]) <= TOLERANCE_MS
+
+
+async def _check_pipeline(tmp_path: Path) -> None:
+    """probe -> transcribe -> peaks: the burst sits at its container time in all three."""
+    probed = await probe_and_check(FIXTURE, Settings())
+    assert 250 <= probed.audio_offset_ms <= 280
+    # duration_ms is where the audio ends on the container clock (0.256 s + 2.743 s).
+    assert abs(probed.duration_ms - 3000) <= 25, probed.duration_ms
+
+    result = await transcribe_file(
+        FIXTURE, duration_ms=probed.duration_ms, transcriber=BurstTranscriber(), workdir=tmp_path
+    )
+    assert [w.text for w in result.words] == ["beep"]
+    word = result.words[0]
+    assert abs(word.start_ms - BURST_MS[0]) <= TOLERANCE_MS, word
+    assert abs(word.end_ms - BURST_MS[1]) <= TOLERANCE_MS, word
+
+    bucket_ms, count, decoded_ms, pairs = parse_peaks(
+        await compute_peaks(FIXTURE, duration_ms=probed.duration_ms)
+    )
+    assert abs(decoded_ms - probed.duration_ms) <= 25
+    loud = np.nonzero(np.maximum(np.abs(pairs[:, 0].astype(int)), pairs[:, 1]) > LOUD * 32768)[0]
+    assert loud.size > 0
+    assert abs(loud[0] * bucket_ms - BURST_MS[0]) <= bucket_ms + TOLERANCE_MS, loud[0]
+    assert abs((loud[-1] + 1) * bucket_ms - BURST_MS[1]) <= bucket_ms + TOLERANCE_MS, loud[-1]
+    assert count * bucket_ms >= BURST_MS[1]
+
+
+async def test_probe_transcribe_and_peaks_use_the_container_clock(tmp_path: Path) -> None:
+    await _check_pipeline(tmp_path)
+
+
+async def test_regression_decoding_from_the_first_audio_sample_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The decode before the fix (no leading pad) puts the burst ~256 ms early."""
+
+    def old_decode_args(rate: int) -> list[str]:
+        return ["-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le"]
+
+    for module in (core_media, transcribe_mod, peaks_mod):
+        monkeypatch.setattr(module, "audio_decode_args", old_decode_args)
+    with pytest.raises(AssertionError):
+        await _check_pipeline(tmp_path)
+
+    # And by how much: the whole offset.
+    result = await transcribe_file(
+        FIXTURE, duration_ms=3000, transcriber=BurstTranscriber(), workdir=tmp_path
+    )
+    assert abs(result.words[0].start_ms - (BURST_MS[0] - 256)) <= TOLERANCE_MS
+
+
+async def test_audio_starting_more_than_10_s_late_is_refused(tmp_path: Path) -> None:
+    src = tmp_path / "very_late.mp4"
+    ffmpeg(
+        "-f", "lavfi", "-i", "color=c=gray:s=32x32:r=5:d=12",
+        "-itsoffset", "10.5", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src),
+    )  # fmt: skip
+    with pytest.raises(MediaCheckError) as err:
+        await probe_and_check(src, Settings())
+    assert err.value.code == "audio_offset"
+    assert "starts 10.5 s into the file" in err.value.message
+
+
+def _probe_json(fmt_start: str | None, audio_start: str | None) -> dict[str, object]:
+    fmt: dict[str, object] = {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "5.0"}
+    audio: dict[str, object] = {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000"}
+    if fmt_start is not None:
+        fmt["start_time"] = fmt_start
+    if audio_start is not None:
+        audio["start_time"] = audio_start
+    video = {"codec_type": "video", "codec_name": "h264", "width": 64, "height": 64, "start_time": "0.0"}
+    return {"format": fmt, "streams": [video, audio]}
+
+
+@pytest.mark.parametrize(
+    ("fmt_start", "audio_start", "offset"),
+    [
+        ("0.000000", "0.278000", 278),
+        ("1.500000", "1.750000", 250),  # the container clock starts at format.start_time
+        ("0.000000", "0.000000", 0),
+        (None, None, 0),  # missing start times mean 0
+        ("0.000000", "N/A", 0),
+        ("0.100000", "0.000000", -100),
+    ],
+)
+def test_parse_ffprobe_records_the_audio_offset(
+    fmt_start: str | None, audio_start: str | None, offset: int
+) -> None:
+    result = core_media.parse_ffprobe(_probe_json(fmt_start, audio_start), size_bytes=10)
+    assert result.audio_offset_ms == offset
+
+
+@pytest.mark.parametrize(("offset", "ok"), [(0, True), (10_000, True), (10_001, False), (-1, False)])
+def test_the_audio_offset_check(offset: int, ok: bool) -> None:
+    if ok:
+        core_media.check_audio_offset(offset)
+    else:
+        with pytest.raises(MediaCheckError) as err:
+            core_media.check_audio_offset(offset)
+        assert err.value.code == "audio_offset"
+
+
+# --- the handlers, against Postgres --------------------------------------------------
+
+
+@pytest.mark.db
+async def test_the_handlers_store_the_offset_and_container_times(monkeypatch: pytest.MonkeyPatch) -> None:
+    """probe -> transcribe -> peaks through the real handlers: the offset is recorded, and
+    the stored words and peaks put the burst at its container time."""
+
+    async def no_enqueue(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(queue, "enqueue", no_enqueue)  # this test runs the follow-ups itself
+    pool = await asyncpg.create_pool(get_settings().database_url, min_size=1, max_size=2)
+    assert pool is not None
+    storage = InMemoryStorage()
+    data = FIXTURE.read_bytes()
+    user_id = await pool.fetchval(
+        "INSERT INTO users (email) VALUES ($1) RETURNING id", f"clock-{uuid4().hex}@x.io"
+    )
+    try:
+        project_id = await pool.fetchval(
+            "INSERT INTO projects (owner_id, title) VALUES ($1, 'clock') RETURNING id", user_id
+        )
+        key = f"media/{uuid4()}"
+        media_id = await pool.fetchval(
+            """INSERT INTO media (project_id, state, storage_key, original_filename, mime, size_bytes)
+               VALUES ($1, 'uploaded', $2, 'late.mp4', 'video/mp4', $3) RETURNING id""",
+            project_id,
+            key,
+            len(data),
+        )
+        await storage.put_bytes(key, data, content_type="video/mp4")
+
+        async def ctx(kind: JobKind) -> JobContext:
+            job_id = await pool.fetchval(
+                """INSERT INTO jobs (kind, project_id, payload, state, attempts, max_attempts, locked_by,
+                                     lease_until)
+                   VALUES ($1, $2, $3::jsonb, 'running', 1, 3, 'test', now() + interval '1 hour')
+                   RETURNING id""",
+                kind,
+                project_id,
+                json.dumps({"media_id": str(media_id)}),
+            )
+            job = ClaimedJob(
+                id=job_id,
+                kind=kind,
+                payload={"media_id": str(media_id)},
+                attempts=1,
+                max_attempts=3,
+                project_id=project_id,
+            )
+            return JobContext(job=job, pool=pool, storage=storage, settings=Settings(), worker_id="test")
+
+        await probe_handler(await ctx("probe"))
+        await make_transcribe_handler(lambda s: BurstTranscriber())(await ctx("transcribe"))
+        await peaks_handler(await ctx("peaks"))
+
+        async with pool.acquire() as conn:
+            row = await media_worker.get_media(conn, media_id)
+        assert row is not None and row.state == "ready"
+        assert row.audio_offset_ms == 256
+        words = await pool.fetch(
+            """SELECT w.start_ms, w.end_ms FROM words w JOIN transcripts t ON t.id = w.transcript_id
+               WHERE t.media_id = $1 ORDER BY w.idx""",
+            media_id,
+        )
+        assert len(words) == 1
+        assert abs(words[0]["start_ms"] - BURST_MS[0]) <= TOLERANCE_MS
+        assert abs(words[0]["end_ms"] - BURST_MS[1]) <= TOLERANCE_MS
+        assert row.peaks_key is not None
+        bucket_ms, _, _, pairs = parse_peaks(await storage.get_bytes(row.peaks_key))
+        loud = np.nonzero(pairs[:, 1] > LOUD * 32768)[0]
+        assert abs(loud[0] * bucket_ms - BURST_MS[0]) <= bucket_ms + TOLERANCE_MS
+    finally:
+        await pool.execute("DELETE FROM users WHERE id = $1", user_id)
+        await pool.close()

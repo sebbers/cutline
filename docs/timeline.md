@@ -15,6 +15,44 @@ integer, and the only division is the midpoint, which uses **floor division**
 (`//` in Python, `Math.floor(x / 2)` in TypeScript; identical because the operand is
 never negative).
 
+## Clock
+
+Every time in Cutline (words, pause cuts, kept ranges, peaks buckets, `duration_ms`,
+and the source side of every mapping) is **milliseconds from the container start**:
+ffprobe's `format.start_time` is time 0. That is the clock ffmpeg's filter graph uses
+(the ffmpeg CLI subtracts `format.start_time` from every timestamp, and the export cuts
+with `atrim` on those timestamps), and for a file whose container starts at 0 it is the
+browser's `HTMLMediaElement.currentTime`.
+
+- **A late audio start.** A file's audio may start after its container (an mp4 with video
+  at 0 and audio at 0.278 s: screen recordings, OBS, some phones). Every decode the worker
+  does (probe's duration measurement, the transcription PCM, the peaks) goes through
+  `cutline_core.media.audio_decode_args`, which runs `aresample=<rate>:async=1:first_pts=0`:
+  the gap before the first audio frame is filled with silence from the frames' own
+  timestamps, so decoded sample 0 is container time 0. A time read off the decoded audio is
+  therefore a container time, and transcript words, peaks and cuts land where the export
+  and the player hear them. (`async=1` also fills a gap of over 100 ms inside the audio,
+  again matching the timestamps.)
+- **The offset.** Probe records `audio.start_time - format.start_time` as
+  `media.audio_offset_ms` (migration 0004). It fails the media permanently with a clear
+  message when the offset is negative or more than 10 s.
+- **`duration_ms`** is where the audio ends on this clock: the offset plus the audio's own
+  length (measured by decoding, never read from the header).
+- **Checked:** `worker/tests/test_int_clock.py` runs probe, transcribe (a fake model that
+  reports what it hears in the decoded audio) and peaks on
+  `worker/tests/fixtures/late_audio_burst.mp4` (audio from 0.256 s, a tone burst at
+  container time 1.278-1.478 s) and finds the burst at its container time in all three, and
+  where the export's `atrim` finds it; the same checks with the old decode (from the first
+  audio sample, 256 ms early) fail. In Chrome (macOS, muted, through an AudioWorklet tap),
+  the burst plays at `currentTime` 1.277-1.477 s, from both `<video>` and `<audio>`.
+- **Known limit: a container that does not start at 0.** For a file whose every stream
+  starts late (`format.start_time` > 0, e.g. 0.978 s), Chrome's `currentTime` counts from
+  timestamp 0, not from `format.start_time` (measured: the same burst at 1.999 s in Chrome,
+  1.021 s on our clock). Our times and the export still agree, so what is exported and
+  shared is right, but the editor's preview would play such a file shifted by
+  `format.start_time`. Not handled yet: the fix is to choose one clock for both (for example
+  probe refusing, or the worker remuxing, a container that starts after 0).
+
 ## Input
 
 | field         | type                        | meaning |
@@ -117,9 +155,15 @@ or touch (`next.start <= current.end`).
 ## Kept ranges
 
 The kept ranges are the complement of the merged removed spans within
-`[0, duration_ms)`, with empty ranges dropped. They are therefore sorted,
-non-overlapping and never touch (two touching kept ranges cannot occur because
-touching removed spans were merged, and an empty removed span is never produced).
+`[0, duration_ms)`, with empty ranges dropped and **touching kept ranges merged**. They
+are therefore sorted, non-overlapping and never touch.
+
+Touching kept ranges do occur before that merge: a word span can remove an empty span.
+Cutting a zero-length word with no gap on either side, e.g. word 1 of
+`0=[0,100) 1=[100,100) 2=[100,200)`, removes `[mid(100,100), mid(100,100)) = [100,100)`,
+whose complement is `[0,100) [100,200)`. It removes no audio, so the result is the one
+range `[0,200)`. (Which words are kept is still decided by the cut's indices: see
+`edited_words` in docs/export-and-share.md.)
 
 `total_ms` is the sum of `srcEnd - srcStart` over the kept ranges.
 
@@ -180,6 +224,8 @@ same fields (`kept`, `total_ms`, `offsets`, `sourceToEdited()`, `editedToSource(
   `2P` the midpoint is used as is; with a zero gap it is the shared edge.
 - **Snapping:** a source time inside a cut maps to the start of the next kept range
   (or `total_ms` if none). An edited time on a boundary maps to the later range.
+- **Touching kept ranges:** merged into one (an empty removed span removes nothing).
+- **Clock:** every time is container time (below).
 
 ## Canonical cuts and editor helpers (TypeScript only)
 

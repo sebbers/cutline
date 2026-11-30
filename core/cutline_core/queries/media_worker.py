@@ -21,7 +21,7 @@ from cutline_core.models.media import Media, MediaState
 _COLUMNS = """
     m.id, m.project_id, p.owner_id, m.state, m.storage_key, m.original_filename, m.mime,
     m.size_bytes, m.duration_ms, m.sample_rate, m.has_video, m.width, m.height,
-    m.peaks_key, m.error, m.created_at, m.updated_at
+    m.peaks_key, m.error, m.created_at, m.updated_at, m.audio_offset_ms
 """
 
 
@@ -44,6 +44,8 @@ class MediaRow:
     error: str | None
     created_at: datetime
     updated_at: datetime
+    # Where the audio starts on the container clock (docs/timeline.md, "Clock"); not in the api model.
+    audio_offset_ms: int | None = None
 
     def to_model(self, *, playback_url: str | None, peaks_url: str | None) -> Media:
         return Media(
@@ -103,7 +105,7 @@ async def finish_probe(conn: Conn, media_id: UUID, probe: ProbeResult) -> MediaR
     return await _update(
         conn,
         """state = 'transcribing', duration_ms = $2, sample_rate = $3, has_video = $4,
-           width = $5, height = $6, error = NULL""",
+           width = $5, height = $6, audio_offset_ms = $7, error = NULL""",
         "id = $1 AND state = 'probing'",
         media_id,
         probe.duration_ms,
@@ -111,6 +113,7 @@ async def finish_probe(conn: Conn, media_id: UUID, probe: ProbeResult) -> MediaR
         probe.has_video,
         probe.width if probe.has_video else None,
         probe.height if probe.has_video else None,
+        probe.audio_offset_ms,
     )
 
 

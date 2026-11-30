@@ -10,6 +10,14 @@ timeout, `-protocol_whitelist file` and `-format_whitelist` (only the demuxers w
 accept), so a crafted playlist or concat file can't make them open a URL or another
 file. The decodes are also capped at the probed duration plus a little (`-t`), so
 a container whose header lies about its length can't make us decode hours of audio.
+
+The clock (docs/timeline.md, "Clock"): every time Cutline stores (words, peaks,
+`duration_ms`, kept ranges) is milliseconds from the **container start** (ffprobe's
+`format.start_time`), which is what ffmpeg's filter graph (the export's `atrim`) and the
+browser's `currentTime` count from. A file's audio may start later than its container
+(screen recordings, OBS, some phones), so every decode goes through
+`audio_decode_args`, which pads the leading gap with silence: decoded sample 0 is
+container time 0.
 """
 
 from __future__ import annotations
@@ -45,6 +53,10 @@ PROTOCOL_ARGS: tuple[str, ...] = ("-protocol_whitelist", "file")
 FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,mp3,wav"
 INPUT_SAFETY_ARGS: tuple[str, ...] = (*PROTOCOL_ARGS, "-format_whitelist", FORMAT_WHITELIST)
 
+# Audio that starts more than this long after the container start is refused: the
+# leading silence would have to be decoded, stored and shown as if it were content.
+MAX_AUDIO_OFFSET_MS = 10_000
+
 # Decodes stop this long after the probed duration ...
 DECODE_SLACK_MS = 1000
 # ... and a decode longer than the probed (measured) duration by more than this
@@ -61,6 +73,7 @@ MediaErrorCode = Literal[
     "too_large",
     "probe_timeout",
     "duration_mismatch",
+    "audio_offset",
 ]
 
 NOT_MEDIA_MESSAGE = "This file isn't a media file we can read."
@@ -98,6 +111,8 @@ class ProbeResult:
     width: int | None
     height: int | None
     container_duration_ms: int | None = None
+    # How long after the container start the first audio stream starts (ms, >= 0).
+    audio_offset_ms: int = 0
 
 
 def ffmpeg_input_args(path: Path) -> list[str]:
@@ -106,6 +121,38 @@ def ffmpeg_input_args(path: Path) -> list[str]:
     The `file:` prefix stops ffmpeg from reading a path containing `:` as a protocol.
     """
     return [*INPUT_SAFETY_ARGS, "-i", f"file:{path}"]
+
+
+def audio_decode_args(rate: int) -> list[str]:
+    """Output arguments that decode the first audio stream to mono s16le at `rate`, on the
+    container clock: decoded sample 0 is container time 0 (docs/timeline.md, "Clock").
+
+    The ffmpeg CLI already shifts every timestamp so the container starts at 0 (it
+    subtracts `format.start_time`), but a raw PCM output ignores timestamps: it would
+    begin with the first decoded audio sample, wherever that lies. `aresample` with
+    `async=1:first_pts=0` pads the gap between container time 0 and the first audio
+    frame with silence, to the sample, from the frames' own timestamps (so an encoder's
+    priming, already in those timestamps, is accounted for exactly). `async=1` also fills
+    a gap of over 100 ms inside the stream, again matching the timestamps that `atrim`
+    and the browser use.
+    """
+    return [
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-af",
+        f"aresample={rate}:async=1:first_pts=0",
+        "-ac",
+        "1",
+        "-ar",
+        str(rate),
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+    ]
 
 
 def decode_limit_args(duration_ms: int) -> list[str]:
@@ -195,6 +242,14 @@ def parse_ffprobe(data: Mapping[str, Any], *, size_bytes: int) -> ProbeResult:
         duration_s = max(stream_durations, default=0.0)
     duration_ms = round(duration_s * 1000)
 
+    # The container clock starts at format.start_time (what ffmpeg subtracts); a missing
+    # value means 0. The audio offset is where the audio starts on that clock.
+    audio_offset_ms = 0
+    if audio is not None:
+        audio_start = _num(audio.get("start_time"))
+        if audio_start is not None:
+            audio_offset_ms = round((audio_start - (_num(fmt.get("start_time")) or 0.0)) * 1000)
+
     return ProbeResult(
         format_name=format_name,
         size_bytes=size_bytes,
@@ -207,6 +262,7 @@ def parse_ffprobe(data: Mapping[str, Any], *, size_bytes: int) -> ProbeResult:
         video_codec=str(video.get("codec_name")) if video is not None else None,
         width=_pos_int(video.get("width")) if video is not None else None,
         height=_pos_int(video.get("height")) if video is not None else None,
+        audio_offset_ms=audio_offset_ms,
     )
 
 
@@ -217,13 +273,29 @@ def check_size(size_bytes: int, settings: Settings) -> None:
         raise MediaCheckError("too_large", f"This file is larger than the {limit_mb:g} MB limit.")
 
 
+def check_audio_offset(offset_ms: int) -> None:
+    """The audio must start at or after the container start, and not absurdly late."""
+    if offset_ms < 0:
+        raise MediaCheckError(
+            "audio_offset",
+            "This file's audio starts before the file itself does, so we can't line it up with the video.",
+        )
+    if offset_ms > MAX_AUDIO_OFFSET_MS:
+        raise MediaCheckError(
+            "audio_offset",
+            f"This file's audio starts {offset_ms / 1000:.1f} s into the file. We can only line up "
+            f"audio that starts within the first {MAX_AUDIO_OFFSET_MS // 1000} s.",
+        )
+
+
 def check_stream_limits(result: ProbeResult, settings: Settings) -> None:
-    """The C7 checks that don't depend on the duration: size, format, an audio stream."""
+    """The C7 checks that don't depend on the duration: size, format, an audio stream, its start."""
     check_size(result.size_bytes, settings)
     if result.format_name not in ALLOWED_FORMATS:
         raise MediaCheckError("unsupported_format", UNSUPPORTED_MESSAGE)
     if not result.has_audio:
         raise MediaCheckError("no_audio", "This file has no audio track, so there is nothing to transcribe.")
+    check_audio_offset(result.audio_offset_ms)
 
 
 def _too_long(settings: Settings) -> MediaCheckError:
@@ -293,7 +365,11 @@ async def probe_file(path: Path, *, timeout_s: float = PROBE_TIMEOUT_S) -> Probe
 
 
 async def measure_audio_ms(path: Path, *, cap_ms: int, timeout_s: float = MEASURE_TIMEOUT_S) -> int:
-    """The real length of the first audio stream: decode it and count the samples.
+    """Where the first audio stream ends on the container clock: decode it and count samples.
+
+    The decode starts at container time 0 (`audio_decode_args` pads a late audio start
+    with silence), so the count is the audio's offset plus its length: the end of the
+    audio in container time, which is the `duration_ms` every other time is bounded by.
 
     The decode is mono 8 kHz s16le into a pipe that we count and discard (about
     0.3 s of CPU per 10 minutes of audio), and it stops at `cap_ms`. Counting
@@ -306,19 +382,7 @@ async def measure_audio_ms(path: Path, *, cap_ms: int, timeout_s: float = MEASUR
         "-v",
         "error",
         *ffmpeg_input_args(path),
-        "-map",
-        "0:a:0",
-        "-vn",
-        "-sn",
-        "-dn",
-        "-ac",
-        "1",
-        "-ar",
-        str(MEASURE_RATE),
-        "-f",
-        "s16le",
-        "-acodec",
-        "pcm_s16le",
+        *audio_decode_args(MEASURE_RATE),
         "-t",
         f"{cap_ms / 1000:.3f}",
         "pipe:1",

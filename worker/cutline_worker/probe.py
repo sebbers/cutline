@@ -162,10 +162,11 @@ async def probe_handler(ctx: JobContext) -> None:
         await _enqueue_followups(conn, done)
         await publish_media(conn, ctx.storage, done)
     log.info(
-        "probe: media %s ok: %s, %d ms, audio %s Hz, video %s",
+        "probe: media %s ok: %s, %d ms, audio %s Hz from %d ms, video %s",
         media_id,
         result.format_name,
         result.duration_ms,
         result.sample_rate,
+        result.audio_offset_ms,
         f"{result.width}x{result.height}" if result.has_video else "no",
     )

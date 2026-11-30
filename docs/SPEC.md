@@ -44,7 +44,7 @@ evals/    (phase 4) Eval cases for agent edits.
 
 - `users`, `sessions`, `magic_links`
 - `projects`: owner, title, created
-- `media`: project, storage key, mime, duration_ms, sample rate, has_video, width/height, peaks key
+- `media`: project, storage key, mime, duration_ms, sample rate, has_video, width/height, peaks key, audio offset (all times are container time: docs/timeline.md, "Clock")
 - `transcripts`: media, model, language, version
 - `words`: transcript, index, text, start_ms, end_ms, confidence, speaker (nullable); unique on (transcript, index)
 - `edits`: project, revision (an integer that only goes up), a list of cut ranges given as word-index spans, and the base transcript version

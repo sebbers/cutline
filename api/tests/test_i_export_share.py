@@ -31,7 +31,12 @@ from cutline_core.email import RecordingEmailSender
 from cutline_core.models import ServerEvent
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage
-from cutline_core.storage_keys import export_captions_key, export_media_key, export_vtt_key
+from cutline_core.storage_keys import (
+    export_captions_key,
+    export_media_key,
+    export_vtt_key,
+    project_exports_prefix,
+)
 
 pytestmark = pytest.mark.db
 
@@ -586,3 +591,38 @@ async def test_share_links_go_with_the_project(env: Env) -> None:
     link = (await share(c, s.project_id, export["id"])).json()
     assert (await c.delete(f"/v1/projects/{s.project_id}")).status_code == 204
     assert (await (await env.client()).get(f"/v1/public/share/{link['token']}")).status_code == 404
+
+
+async def test_deleting_a_project_removes_every_export_object(env: Env) -> None:
+    """Every key under the project's exports prefix goes: a ready export's file, sidecar and
+    edit.vtt, and what an export still rendering has already uploaded (its row has no keys
+    yet). Another project's export objects stay."""
+    c = await env.sign_in()
+    s = await seed(env, c)
+    other = await seed(env, c, title="Other")
+    ready = await ready_export(env, c, s.project_id, captions="srt")
+    rendering = (await create_export(c, s.project_id, captions="vtt", aspect="9:16")).json()
+    kept = await ready_export(env, c, other.project_id, captions="vtt")
+    pid, oid = UUID(s.project_id), UUID(other.project_id)
+    rid, gid, kid = UUID(ready["id"]), UUID(rendering["id"]), UUID(kept["id"])
+    await env.pool.execute("UPDATE exports SET state = 'rendering' WHERE id = $1", gid)
+    written = [
+        export_media_key(pid, rid, "mp4"),
+        export_captions_key(pid, rid, "srt"),
+        export_vtt_key(pid, rid),
+        export_media_key(pid, gid, "mp4"),
+        export_captions_key(pid, gid, "vtt"),
+        export_vtt_key(pid, gid),
+    ]
+    others = [
+        export_media_key(oid, kid, "mp4"),
+        export_captions_key(oid, kid, "vtt"),
+        export_vtt_key(oid, kid),
+    ]
+    for key in written + others:
+        await env.storage.put_bytes(key, b"x", content_type="application/octet-stream")
+
+    assert (await c.delete(f"/v1/projects/{s.project_id}")).status_code == 204
+    prefix = project_exports_prefix(pid)
+    assert [k for k in env.storage.objects if k.startswith(prefix)] == []
+    assert all(k in env.storage.objects for k in others)

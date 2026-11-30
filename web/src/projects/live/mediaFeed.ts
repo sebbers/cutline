@@ -110,6 +110,7 @@ export class MediaFeed {
       this.update({ mode: "stopped" });
       return;
     }
+    this.update({ mode: "connecting" });
     this.openStream();
   }
 

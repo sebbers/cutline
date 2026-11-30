@@ -1,0 +1,132 @@
+// @vitest-environment jsdom
+import { cleanup, screen, waitFor } from "@testing-library/react";
+import { http } from "msw/http";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { TEST_ORIGIN } from "../api/testing/contractHttp";
+import { makeProject } from "../api/testing/fakeBackend";
+import { setupFakeBackend } from "../api/testing/server";
+import { currentLocation, renderApp } from "../app/testing/renderApp";
+import { safePath } from "./returnTo";
+
+const fake = setupFakeBackend();
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
+
+describe("signed-out redirect", () => {
+  it("sends a signed-out visitor from / to /signin", async () => {
+    fake.reset({ signedIn: false });
+    renderApp("/");
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+    expect(currentLocation()).toBe("/signin");
+  });
+
+  it("keeps the page they wanted in ?next", async () => {
+    fake.reset({ signedIn: false });
+    renderApp("/projects/abc");
+    await screen.findByRole("heading", { name: "Sign in" });
+    expect(currentLocation()).toBe("/signin?next=%2Fprojects%2Fabc");
+  });
+
+  it("signs out on a 401 from any call mid-session", async () => {
+    const state = fake.reset({ projects: [makeProject({ title: "Pod 1" })] });
+    const { user } = renderApp("/");
+    await screen.findByRole("link", { name: "Pod 1" });
+    state.signedIn = false; // the session expires on the server
+    await user.click(screen.getByRole("button", { name: "Rename Pod 1" }));
+    await user.clear(screen.getByLabelText("Project title"));
+    await user.type(screen.getByLabelText("Project title"), "Pod 2{Enter}");
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+  });
+
+  it("offers a retry when the api can't be reached", async () => {
+    fake.reset();
+    fake.server.use(http.get(`${TEST_ORIGIN}/v1/auth/me`, () => Response.error()));
+    renderApp("/");
+    expect(await screen.findByRole("heading", { name: "Can't reach Cutline" })).toBeTruthy();
+  });
+});
+
+describe("sign in", () => {
+  it("requests a magic link and shows 'check your email'", async () => {
+    const state = fake.reset({ signedIn: false });
+    const { user } = renderApp("/signin?next=%2Fprojects%2Fp1");
+    await user.type(await screen.findByLabelText("Email"), "ada@example.com");
+    await user.click(screen.getByRole("button", { name: "Email me a sign-in link" }));
+    expect(await screen.findByRole("heading", { name: "Check your email" })).toBeTruthy();
+    expect(screen.getByText("ada@example.com")).toBeTruthy();
+    expect(state.magicLinkEmails).toEqual(["ada@example.com"]);
+    expect(localStorage.getItem("cutline.returnTo")).toBe("/projects/p1");
+  });
+
+  it("asks for an email before sending anything", async () => {
+    const state = fake.reset({ signedIn: false });
+    const { user } = renderApp("/signin");
+    await user.click(await screen.findByRole("button", { name: "Email me a sign-in link" }));
+    expect(screen.getByRole("alert").textContent).toBe("Enter your email address.");
+    expect(state.magicLinkEmails).toEqual([]);
+  });
+
+  it("sends a signed-in user on from /signin", async () => {
+    fake.reset();
+    renderApp("/signin");
+    expect(await screen.findByRole("heading", { name: "Projects" })).toBeTruthy();
+  });
+});
+
+describe("verify", () => {
+  it("exchanges the token once, then lands on the projects list", async () => {
+    const state = fake.reset({ signedIn: false });
+    renderApp("/auth/verify?token=good-token");
+    expect(await screen.findByRole("heading", { name: "Projects" })).toBeTruthy();
+    expect(currentLocation()).toBe("/");
+    expect(state.validTokens.has("good-token")).toBe(false);
+    expect(screen.getByText("ada@example.com")).toBeTruthy();
+  });
+
+  it("returns to the page remembered at sign-in", async () => {
+    const project = makeProject({ title: "Episode 12" });
+    fake.reset({ signedIn: false, projects: [project] });
+    localStorage.setItem("cutline.returnTo", `/projects/${project.id}`);
+    renderApp("/auth/verify?token=good-token");
+    expect(await screen.findByRole("heading", { name: "Episode 12" })).toBeTruthy();
+  });
+
+  it("explains an expired or used link", async () => {
+    fake.reset({ signedIn: false });
+    renderApp("/auth/verify?token=stale");
+    expect(await screen.findByText("This sign-in link has expired or was already used.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Get a new link" })).toBeTruthy();
+  });
+
+  it("explains a link without a token", async () => {
+    fake.reset({ signedIn: false });
+    renderApp("/auth/verify");
+    expect(await screen.findByText("This sign-in link is incomplete.")).toBeTruthy();
+  });
+});
+
+describe("sign out", () => {
+  it("ends the session and returns to sign-in", async () => {
+    const state = fake.reset();
+    const { user } = renderApp("/");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }));
+    await waitFor(() => {
+      expect(currentLocation()).toBe("/signin");
+    });
+    expect(state.signedIn).toBe(false);
+  });
+});
+
+describe("safePath", () => {
+  it("only allows same-origin paths", () => {
+    expect(safePath("/projects/1")).toBe("/projects/1");
+    expect(safePath("//evil.example")).toBe("/");
+    expect(safePath("/\\evil.example")).toBe("/");
+    expect(safePath("https://evil.example")).toBe("/");
+    expect(safePath(null)).toBe("/");
+  });
+});

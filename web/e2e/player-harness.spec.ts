@@ -26,6 +26,7 @@ interface HarnessResult {
       outGuardMs?: number;
       inGuardMs?: number;
       clockStepMs?: number;
+      clockSpreadMs?: number;
     };
   }[];
 }
@@ -37,7 +38,7 @@ function joinTable(preset: string, result: HarnessResult): string {
   const rows = result.rows.map(
     ({ event: e, audibleOutMs, audibleInMs, leakMs }) =>
       `  ${`${e.kind}${e.reason === undefined ? "" : `:${e.reason}`}`.padEnd(18)} ${`${e.plannedEndMs}->${e.plannedStartMs}`.padEnd(13)}` +
-      ` graph out ${f(audibleOutMs)} in ${f(audibleInMs)} | gap ${f(e.gapMs)} | guards out ${f(e.outGuardMs)} in ${f(e.inGuardMs)} step ${f(e.clockStepMs)} | cut heard ${f(leakMs)}`,
+      ` graph out ${f(audibleOutMs)} in ${f(audibleInMs)} | gap ${f(e.gapMs)} | guards out ${f(e.outGuardMs)} in ${f(e.inGuardMs)} step ${f(e.clockStepMs)} spread ${f(e.clockSpreadMs)} | cut heard ${f(leakMs)}`,
   );
   const leaks = result.leaks.map((l) => `  LEAK deck ${l.deck} ${l.fromMs.toFixed(2)}-${l.toMs.toFixed(2)} ms gain ${l.maxGain.toFixed(3)} (${l.samples} samples)`);
   return [head, ...rows, ...leaks].join("\n");

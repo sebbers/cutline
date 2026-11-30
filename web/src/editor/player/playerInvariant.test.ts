@@ -78,7 +78,17 @@ function scenario(
   const rnd = seeded(seed);
   const D = 30_000;
   let timeline = timelineWithout(randomCuts(rnd, D), D);
-  const audioStepMs = rnd() < 0.5 ? 2.667 : 10.667;
+  // The audio clock, as measured: macOS Chrome (2.67 or 5.33 ms steps, the graph audio up to
+  // one step before currentTime), or Linux headless Chrome (~10 ms steps, the graph audio from
+  // ~5 ms before to ~5 ms after currentTime).
+  const clocks = [
+    { audioStepMs: 2.667, audioLeadMs: 2.667 },
+    { audioStepMs: 5.333, audioLeadMs: 5.333 },
+    { audioStepMs: 10.16, audioLeadMs: 5 },
+    { audioStepMs: 11.61, audioLeadMs: 5.8 },
+  ];
+  const clockModel = clocks[Math.floor(rnd() * clocks.length)] ?? { audioStepMs: 2.667, audioLeadMs: 2.667 };
+  const audioStepMs = clockModel.audioStepMs;
   const env = new FakeEnv({
     durationMs: D,
     startLatencyMs: () => 1 + rnd() * 40,
@@ -88,6 +98,7 @@ function scenario(
     // Chrome's currentTime runs up to one render block ahead of the audio entering the graph
     // (measured: 128 frames); sometimes a whole callback buffer.
     audioStepMs,
+    audioLeadMs: clockModel.audioLeadMs,
     stretchLagMs: () => -42 + rnd() * 52,
   });
   const boundaries: BoundaryEvent[] = [];

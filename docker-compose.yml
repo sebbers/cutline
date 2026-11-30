@@ -39,18 +39,29 @@ services:
       timeout: 3s
       retries: 30
 
-  # One-shot: creates the media bucket (idempotent), then exits 0.
+  # One-shot, idempotent, then exits 0: creates the media bucket and configures what
+  # the browser upload needs. MinIO implements neither per-bucket CORS (`mc cors set`
+  # answers NotImplemented) nor the S3 AbortIncompleteMultipartUpload lifecycle action
+  # (`mc ilm import` rejects it), so both are set through MinIO's own `api` config,
+  # which applies at once and persists in the data volume:
+  # - cors_allow_origin: only the Vite dev server may call the bucket from a browser.
+  #   MinIO then allows the requested methods (PUT, GET, HEAD) and headers
+  #   (Content-Type), and exposes ETag, which the browser needs to complete the upload.
+  # - stale_uploads_expiry: multipart uploads still incomplete after 1 day are aborted
+  #   (checked every hour).
+  # Tigris/S3 in production take real bucket CORS and lifecycle rules (Phase 5).
   createbucket:
     image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     depends_on:
       minio:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "-c"]
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - >-
-        mc alias set local http://minio:9000 cutline cutline-secret &&
-        mc mb --ignore-existing local/cutline-media &&
-        echo "bucket cutline-media ready"
+      - |
+        mc alias set local http://minio:9000 cutline cutline-secret
+        mc mb --ignore-existing local/cutline-media
+        mc admin config set local api cors_allow_origin=http://localhost:5173 stale_uploads_expiry=24h stale_uploads_cleanup_interval=1h
+        echo "bucket cutline-media ready (browser CORS for http://localhost:5173; incomplete uploads aborted after 1 day)"
     restart: "no"
 
 volumes:

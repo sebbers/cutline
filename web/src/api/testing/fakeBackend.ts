@@ -6,8 +6,10 @@
  */
 import { http, HttpResponse } from "msw/http";
 
-import type { Edit, EditSaveRequest, Job, Media, Project, Transcript, User } from "../types";
+import type { PublicShare } from "../client";
+import type { Edit, EditSaveRequest, Export, ExportCreate, Job, Media, Project, ShareLink, Transcript, User } from "../types";
 import { contractHttp, errorBody, serverError } from "./contractHttp";
+import { exportHandlers } from "./fakeExports";
 
 export const STORAGE_ORIGIN = "https://storage.test";
 /** A token shaped like a real one (the verify page refuses anything under 16 characters). */
@@ -140,6 +142,14 @@ export interface FakeState {
   failSaves: number;
   /** media id → peaks file bytes, served at `${STORAGE_ORIGIN}/peaks/<media id>`. */
   peaks: Map<string, ArrayBuffer>;
+  /** Every export, newest first (see fakeExports.ts). */
+  exports: Export[];
+  /** Every POST /exports body, in arrival order (including refused ones). */
+  exportRequests: ExportCreate[];
+  /** Every share link, newest first. */
+  shareLinks: ShareLink[];
+  /** token → what GET /v1/public/share/{token} answers while its link is not revoked. */
+  publicShares: Map<string, PublicShare>;
 }
 
 /** Resolve after `ms`, or as soon as the request is aborted. */
@@ -183,6 +193,10 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
     saveDelayMs: 0,
     failSaves: 0,
     peaks: new Map(),
+    exports: [],
+    exportRequests: [],
+    shareLinks: [],
+    publicShares: new Map(),
     ...initial,
   };
 
@@ -448,6 +462,8 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
         ? new HttpResponse(bytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } })
         : new HttpResponse(null, { status: 404 });
     }),
+
+    ...exportHandlers(state, { count, projectEdit, uuid, now: () => NOW }),
 
     // The object store: presigned part PUTs, with the CORS rules the real bucket needs
     // (allow the app's origin, allow PUT, expose ETag). ETag is quoted, as S3 sends it.

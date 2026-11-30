@@ -200,7 +200,7 @@ async def speech(pool: asyncpg.Pool) -> AsyncIterator[World]:
 
 
 def test_handlers_are_registered() -> None:
-    assert set(HANDLERS) == {"probe", "peaks", "transcribe"}
+    assert set(HANDLERS) == {"probe", "peaks", "transcribe", "export"}
 
 
 async def test_probe_writes_fields_and_queues_followups(speech: World, rec: Recorder) -> None:

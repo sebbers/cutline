@@ -27,7 +27,7 @@ from cutline_core.media import (
 )
 from cutline_core.queries import media_worker
 from cutline_core.queue import JobContext, PermanentJobError
-from cutline_worker.probe import connect, fail_media, media_id_from_payload, publish_media
+from cutline_worker.probe import fail_media, media_id_from_payload, publish_media
 
 log = logging.getLogger(__name__)
 
@@ -174,7 +174,7 @@ async def peaks_handler(ctx: JobContext) -> None:
     exist, and peaks_url appears in a later MediaEvent (see docs/peaks-format.md).
     """
     media_id = media_id_from_payload(ctx.job.payload)
-    async with connect(ctx.pool) as conn:
+    async with ctx.pool.acquire() as conn:
         media = await media_worker.get_media(conn, media_id)
     if media is None or media.state == "failed":
         log.info("peaks: media %s is gone or failed; nothing to do", media_id)
@@ -188,13 +188,13 @@ async def peaks_handler(ctx: JobContext) -> None:
         try:
             data = await compute_peaks(src, duration_ms=media.duration_ms)
         except MediaCheckError as exc:
-            async with connect(ctx.pool, transaction=True) as conn:
+            async with ctx.pool.acquire() as conn, conn.transaction():
                 await fail_media(conn, ctx.storage, media_id, exc.message)
             raise PermanentJobError(exc.message) from exc
 
     key = peaks_key(media_id)
     await ctx.storage.put_bytes(key, data, content_type=CONTENT_TYPE)
-    async with connect(ctx.pool, transaction=True) as conn:
+    async with ctx.pool.acquire() as conn, conn.transaction():
         updated = await media_worker.set_peaks_key(conn, media_id, key)
         if updated is not None:
             await publish_media(conn, ctx.storage, updated)

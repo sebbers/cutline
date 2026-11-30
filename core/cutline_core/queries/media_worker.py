@@ -13,6 +13,7 @@ from uuid import UUID
 
 import asyncpg
 
+from cutline_core.db import Conn
 from cutline_core.media import ProbeResult
 from cutline_core.models.media import Media, MediaState
 
@@ -68,7 +69,7 @@ def _row(record: asyncpg.Record | None) -> MediaRow | None:
     return None if record is None else MediaRow(**dict(record))
 
 
-async def get_media(conn: asyncpg.Connection, media_id: UUID, *, for_update: bool = False) -> MediaRow | None:
+async def get_media(conn: Conn, media_id: UUID, *, for_update: bool = False) -> MediaRow | None:
     """The media row with its owner. `for_update` locks the media row (not the project)."""
     lock = "FOR UPDATE OF m" if for_update else ""
     record = await conn.fetchrow(
@@ -78,7 +79,7 @@ async def get_media(conn: asyncpg.Connection, media_id: UUID, *, for_update: boo
     return _row(record)
 
 
-async def _update(conn: asyncpg.Connection, sql_set: str, where: str, *args: object) -> MediaRow | None:
+async def _update(conn: Conn, sql_set: str, where: str, *args: object) -> MediaRow | None:
     record = await conn.fetchrow(
         f"""
         WITH m AS (
@@ -91,12 +92,12 @@ async def _update(conn: asyncpg.Connection, sql_set: str, where: str, *args: obj
     return _row(record)
 
 
-async def start_probing(conn: asyncpg.Connection, media_id: UUID) -> MediaRow | None:
+async def start_probing(conn: Conn, media_id: UUID) -> MediaRow | None:
     """uploaded -> probing. None if the media isn't in "uploaded"."""
     return await _update(conn, "state = 'probing'", "id = $1 AND state = 'uploaded'", media_id)
 
 
-async def finish_probe(conn: asyncpg.Connection, media_id: UUID, probe: ProbeResult) -> MediaRow | None:
+async def finish_probe(conn: Conn, media_id: UUID, probe: ProbeResult) -> MediaRow | None:
     """Write the probe fields and move probing -> transcribing. None if not "probing"."""
     return await _update(
         conn,
@@ -112,7 +113,7 @@ async def finish_probe(conn: asyncpg.Connection, media_id: UUID, probe: ProbeRes
     )
 
 
-async def mark_failed(conn: asyncpg.Connection, media_id: UUID, error: str) -> MediaRow | None:
+async def mark_failed(conn: Conn, media_id: UUID, error: str) -> MediaRow | None:
     """Any non-ready state -> failed, with a user-safe error. None if already ready/failed."""
     return await _update(
         conn,
@@ -123,11 +124,11 @@ async def mark_failed(conn: asyncpg.Connection, media_id: UUID, error: str) -> M
     )
 
 
-async def mark_ready(conn: asyncpg.Connection, media_id: UUID) -> MediaRow | None:
+async def mark_ready(conn: Conn, media_id: UUID) -> MediaRow | None:
     """transcribing -> ready. None if the media isn't "transcribing"."""
     return await _update(conn, "state = 'ready'", "id = $1 AND state = 'transcribing'", media_id)
 
 
-async def set_peaks_key(conn: asyncpg.Connection, media_id: UUID, key: str) -> MediaRow | None:
+async def set_peaks_key(conn: Conn, media_id: UUID, key: str) -> MediaRow | None:
     """Record the peaks object. Leaves the state alone; skipped for failed media."""
     return await _update(conn, "peaks_key = $2", "id = $1 AND state <> 'failed'", media_id, key)

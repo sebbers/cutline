@@ -12,14 +12,10 @@ from collections.abc import Sequence
 from uuid import UUID
 
 import asyncpg
-from asyncpg.pool import PoolConnectionProxy
 from pydantic import TypeAdapter
 
+from cutline_core.db import Conn, Executor
 from cutline_core.models.edits import Cut, Edit
-
-# A connection (plain or from the pool), or the pool itself for single statements.
-Conn = asyncpg.Connection | PoolConnectionProxy
-Executor = Conn | asyncpg.Pool
 
 _CUTS = TypeAdapter(list[Cut])
 

@@ -49,7 +49,7 @@ from cutline_core.queries.transcripts import WordRow
 from cutline_core.queue import Handler, JobContext, PermanentJobError
 from cutline_core.settings import Settings
 from cutline_core.timeline import Word, compute_timeline
-from cutline_worker.probe import connect, fail_media, file_size, media_id_from_payload, publish_media
+from cutline_worker.probe import fail_media, file_size, media_id_from_payload, publish_media
 
 log = logging.getLogger(__name__)
 
@@ -466,7 +466,7 @@ def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transc
     async def transcribe_handler(ctx: JobContext) -> None:
         """Transcribe, then write the transcript, its words and "ready" in one transaction."""
         media_id = media_id_from_payload(ctx.job.payload)
-        async with connect(ctx.pool) as conn:
+        async with ctx.pool.acquire() as conn:
             media = await media_worker.get_media(conn, media_id)
             existing = await transcripts.get_by_job(conn, ctx.job.id)
         if media is None:
@@ -484,13 +484,13 @@ def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transc
                 raise
             except MediaCheckError as exc:
                 log.info("transcribe: media %s rejected: %s", media_id, exc.code)
-                async with connect(ctx.pool, transaction=True) as conn:
+                async with ctx.pool.acquire() as conn, conn.transaction():
                     await fail_media(conn, ctx.storage, media_id, exc.message)
                 raise PermanentJobError(exc.message) from exc
             except Exception:
                 if ctx.job.attempts >= ctx.job.max_attempts:
                     log.exception("transcribe: media %s failed on its last attempt", media_id)
-                    async with connect(ctx.pool, transaction=True) as conn:
+                    async with ctx.pool.acquire() as conn, conn.transaction():
                         await fail_media(conn, ctx.storage, media_id, FAILED_MESSAGE)
                 raise
             return
@@ -498,7 +498,7 @@ def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transc
         # An earlier run committed this job's transcript but the media isn't ready
         # (only possible if something outside this handler changed it back).
         log.info("transcribe: job %s already wrote transcript %s", ctx.job.id, existing.id)
-        async with connect(ctx.pool, transaction=True) as conn:
+        async with ctx.pool.acquire() as conn, conn.transaction():
             ready = await media_worker.mark_ready(conn, media_id)
             if ready is not None:
                 await publish_media(conn, ctx.storage, ready)
@@ -525,7 +525,7 @@ async def _transcribe_and_store(
         log.info("transcribe: media %s word repairs: %s", media.id, result.report)
     validate_words(result.words, media.duration_ms)  # a bug here must not reach the db
 
-    async with connect(ctx.pool, transaction=True) as conn:
+    async with ctx.pool.acquire() as conn, conn.transaction():
         locked = await media_worker.get_media(conn, media.id, for_update=True)
         if locked is None or locked.state != "transcribing":
             log.info("transcribe: media %s changed state while transcribing; not writing", media.id)

@@ -21,8 +21,9 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import asyncpg
-from asyncpg.pool import PoolConnectionProxy
 
+from cutline_core.db import Conn as Conn  # re-exported: queue.Conn
+from cutline_core.db import Executor
 from cutline_core.models.events import JobEvent, ServerEvent
 from cutline_core.models.jobs import Job, JobKind
 from cutline_core.settings import Settings
@@ -86,8 +87,8 @@ class JobContext:
 
 Handler = Callable[[JobContext], Awaitable[None]]
 
-# Every function accepts a plain connection or one acquired from a pool.
-Conn = asyncpg.Connection | PoolConnectionProxy
+# Every function here takes `Conn` (cutline_core.db.Conn): a plain connection or one
+# acquired from a pool, so callers never cast. It is re-exported as queue.Conn.
 
 
 # NOTIFY channel the worker LISTENs on to wake up early. enqueue() sends the job kind
@@ -474,7 +475,7 @@ async def publish_event(conn: Conn, user_id: UUID, event: ServerEvent) -> None:
     await conn.execute("SELECT pg_notify($1, $2)", EVENTS_CHANNEL, _encode_event(user_id, event))
 
 
-async def get_job_for_owner(conn: Conn | asyncpg.Pool, job_id: UUID, *, owner_id: UUID) -> Job | None:
+async def get_job_for_owner(conn: Executor, job_id: UUID, *, owner_id: UUID) -> Job | None:
     """The job if it belongs to a project owned by `owner_id`, else None (C8).
 
     A job with no project is owned by nobody and is never returned.

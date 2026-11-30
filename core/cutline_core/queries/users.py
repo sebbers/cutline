@@ -11,13 +11,9 @@ from typing import Literal
 from uuid import UUID
 
 import asyncpg
-from asyncpg.pool import PoolConnectionProxy
 
+from cutline_core.db import Conn, Executor
 from cutline_core.models.auth import User
-
-# A connection (plain or from the pool), or the pool itself for single statements.
-Conn = asyncpg.Connection | PoolConnectionProxy
-Executor = Conn | asyncpg.Pool
 
 
 def hash_token(token: str) -> bytes:

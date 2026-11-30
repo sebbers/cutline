@@ -22,14 +22,10 @@ from datetime import datetime
 from uuid import UUID
 
 import asyncpg
-from asyncpg.pool import PoolConnectionProxy
 
+from cutline_core.db import Conn, Executor
 from cutline_core.models.media import MediaState, Transcript, TranscriptWord
 from cutline_core.timeline import Word
-
-# A connection (plain or from the pool), or the pool itself for single statements.
-Conn = asyncpg.Connection | PoolConnectionProxy
-Executor = Conn | asyncpg.Pool
 
 _COLUMNS = """
     m.id, m.project_id, p.owner_id, m.state, m.storage_key, m.upload_id, m.original_filename,

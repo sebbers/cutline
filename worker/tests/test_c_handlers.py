@@ -34,7 +34,7 @@ from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage
 from cutline_worker.handlers import HANDLERS
 from cutline_worker.peaks import compute_peaks, parse_peaks, peaks_handler, peaks_key
-from cutline_worker.probe import connect, probe_handler
+from cutline_worker.probe import probe_handler
 from cutline_worker.transcribe import (
     ChunkTranscript,
     RawWord,
@@ -130,7 +130,7 @@ class World:
         return job_id
 
     async def media(self) -> media_worker.MediaRow:
-        async with connect(self.pool) as conn:
+        async with self.pool.acquire() as conn:
             row = await media_worker.get_media(conn, self.media_id)
         assert row is not None
         return row
@@ -357,7 +357,7 @@ async def test_transcribe_writes_transcript_then_marks_ready(speech: World, rec:
 
     m = await speech.media()
     assert m.state == "ready"
-    async with connect(speech.pool) as conn:
+    async with speech.pool.acquire() as conn:
         rows = await transcripts.list_for_media(conn, speech.media_id)
         assert len(rows) == 1
         t = rows[0]
@@ -474,7 +474,7 @@ async def test_rerun_with_existing_transcript_only_marks_ready(speech: World, re
     """The fallback path: this job's transcript exists but the media isn't ready."""
     await ready_for_transcribe(speech)
     job_id = await speech.job("transcribe")
-    async with connect(speech.pool, transaction=True) as conn:
+    async with speech.pool.acquire() as conn, conn.transaction():
         await transcripts.insert_with_words(
             conn, media_id=speech.media_id, job_id=job_id, model="m", language=None, words=[]
         )
@@ -510,7 +510,7 @@ async def test_second_job_for_same_media_gets_next_version(speech: World, rec: R
     await handler(speech.ctx("transcribe", await speech.job("transcribe")))
     await speech.set_state("transcribing")
     await handler(speech.ctx("transcribe", await speech.job("transcribe")))
-    async with connect(speech.pool) as conn:
+    async with speech.pool.acquire() as conn:
         rows = await transcripts.list_for_media(conn, speech.media_id)
     assert [r.version for r in rows] == [1, 2]
 

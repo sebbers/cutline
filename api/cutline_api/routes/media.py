@@ -17,10 +17,9 @@ import logging
 import math
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
-import asyncpg
 from fastapi import APIRouter, status
 
 from cutline_api.deps import AppSettings, DbErrorGuard, Pool, StorageDep, track_a_startup
@@ -321,19 +320,15 @@ async def complete_upload(
             )
             if uploaded is None:
                 raise ApiError(409, "not_uploading", "Another request took over this upload")
-            # queue's signatures say asyncpg.Connection; a pool connection is a proxy for one.
-            qconn = cast(asyncpg.Connection, conn)
             job_id = await queue.enqueue(
-                qconn,
+                conn,
                 kind="probe",
                 payload={"media_id": str(media_id)},
                 project_id=uploaded.project_id,
                 dedupe_key=f"probe:{media_id}",
             )
             event_media = await to_api_media(uploaded, storage, settings, urls=False)
-            await queue.publish_event(
-                qconn, user.id, ServerEvent(MediaEvent(type="media", media=event_media))
-            )
+            await queue.publish_event(conn, user.id, ServerEvent(MediaEvent(type="media", media=event_media)))
     except _ProjectGone:
         # Deleted while we were in S3. Its cleanup ran before the object existed.
         try:

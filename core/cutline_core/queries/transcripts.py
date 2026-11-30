@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
-import asyncpg
+from cutline_core.db import Conn
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +33,7 @@ class TranscriptRow:
     job_id: UUID | None
 
 
-async def get_by_job(conn: asyncpg.Connection, job_id: UUID) -> TranscriptRow | None:
+async def get_by_job(conn: Conn, job_id: UUID) -> TranscriptRow | None:
     record = await conn.fetchrow(
         "SELECT id, media_id, version, model, language, job_id FROM transcripts WHERE job_id = $1",
         job_id,
@@ -41,7 +41,7 @@ async def get_by_job(conn: asyncpg.Connection, job_id: UUID) -> TranscriptRow | 
     return None if record is None else TranscriptRow(**dict(record))
 
 
-async def list_for_media(conn: asyncpg.Connection, media_id: UUID) -> list[TranscriptRow]:
+async def list_for_media(conn: Conn, media_id: UUID) -> list[TranscriptRow]:
     records = await conn.fetch(
         """SELECT id, media_id, version, model, language, job_id FROM transcripts
            WHERE media_id = $1 ORDER BY version""",
@@ -51,7 +51,7 @@ async def list_for_media(conn: asyncpg.Connection, media_id: UUID) -> list[Trans
 
 
 async def insert_with_words(
-    conn: asyncpg.Connection,
+    conn: Conn,
     *,
     media_id: UUID,
     job_id: UUID,
@@ -94,7 +94,7 @@ async def insert_with_words(
     return row, True
 
 
-async def get_words(conn: asyncpg.Connection, transcript_id: UUID) -> list[WordRow]:
+async def get_words(conn: Conn, transcript_id: UUID) -> list[WordRow]:
     records = await conn.fetch(
         """SELECT idx AS index, text, start_ms, end_ms, confidence FROM words
            WHERE transcript_id = $1 ORDER BY idx""",

@@ -15,15 +15,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import tempfile
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
-import asyncpg
-
 from cutline_core import queue
+from cutline_core.db import Conn
 from cutline_core.media import MediaCheckError, check_size, probe_and_check
 from cutline_core.models.events import MediaEvent, ServerEvent
 from cutline_core.queries import media_worker
@@ -34,22 +32,6 @@ from cutline_core.storage import Storage
 log = logging.getLogger(__name__)
 
 PROBE_FAILED_MESSAGE = "We couldn't process this upload. Please try again."
-
-
-@asynccontextmanager
-async def connect(pool: asyncpg.Pool, *, transaction: bool = False) -> AsyncIterator[asyncpg.Connection]:
-    """A pooled connection (optionally inside a transaction), typed as a Connection.
-
-    asyncpg hands out a PoolConnectionProxy, which forwards everything to the
-    connection; the queue and query functions are typed against Connection.
-    """
-    async with pool.acquire() as proxy:
-        conn = cast(asyncpg.Connection, proxy)
-        if transaction:
-            async with conn.transaction():
-                yield conn
-        else:
-            yield conn
 
 
 async def file_size(path: Path) -> int:
@@ -66,7 +48,7 @@ def media_id_from_payload(payload: Mapping[str, Any]) -> UUID:
         raise PermanentJobError(f"job payload has no valid media_id: {raw!r}") from None
 
 
-async def publish_media(conn: asyncpg.Connection, storage: Storage, media: MediaRow) -> None:
+async def publish_media(conn: Conn, storage: Storage, media: MediaRow) -> None:
     """Publish a MediaEvent for `media` to its owner (delivered when `conn` commits)."""
     playback_url = await storage.presign_get(media.storage_key) if media.state != "failed" else None
     peaks_url = await storage.presign_get(media.peaks_key) if media.peaks_key else None
@@ -74,14 +56,14 @@ async def publish_media(conn: asyncpg.Connection, storage: Storage, media: Media
     await queue.publish_event(conn, media.owner_id, ServerEvent(event))
 
 
-async def fail_media(conn: asyncpg.Connection, storage: Storage, media_id: UUID, message: str) -> None:
+async def fail_media(conn: Conn, storage: Storage, media_id: UUID, message: str) -> None:
     """Mark the media failed with a user-safe message and publish the change."""
     failed = await media_worker.mark_failed(conn, media_id, message)
     if failed is not None:
         await publish_media(conn, storage, failed)
 
 
-async def _enqueue_followups(conn: asyncpg.Connection, media: MediaRow) -> None:
+async def _enqueue_followups(conn: Conn, media: MediaRow) -> None:
     payload = {"media_id": str(media.id)}
     await queue.enqueue(
         conn,
@@ -99,7 +81,7 @@ async def probe_handler(ctx: JobContext) -> None:
     """Probe the upload, enforce C7, then queue transcribe and peaks. Safe to repeat."""
     media_id = media_id_from_payload(ctx.job.payload)
 
-    async with connect(ctx.pool, transaction=True) as conn:
+    async with ctx.pool.acquire() as conn, conn.transaction():
         media = await media_worker.get_media(conn, media_id, for_update=True)
         if media is None:
             raise PermanentJobError(f"media {media_id} does not exist")
@@ -129,18 +111,18 @@ async def probe_handler(ctx: JobContext) -> None:
             result = await probe_and_check(path, ctx.settings)
     except MediaCheckError as exc:
         log.info("probe: media %s rejected: %s", media_id, exc.code)
-        async with connect(ctx.pool, transaction=True) as conn:
+        async with ctx.pool.acquire() as conn, conn.transaction():
             await fail_media(conn, ctx.storage, media_id, exc.message)
         raise PermanentJobError(exc.message) from exc
     except Exception:
         # Storage or ffprobe trouble: retryable, unless this was the last attempt.
         if ctx.job.attempts >= ctx.job.max_attempts:
             log.exception("probe: media %s failed on its last attempt", media_id)
-            async with connect(ctx.pool, transaction=True) as conn:
+            async with ctx.pool.acquire() as conn, conn.transaction():
                 await fail_media(conn, ctx.storage, media_id, PROBE_FAILED_MESSAGE)
         raise
 
-    async with connect(ctx.pool, transaction=True) as conn:
+    async with ctx.pool.acquire() as conn, conn.transaction():
         done = await media_worker.finish_probe(conn, media_id, result)
         if done is None:
             log.info("probe: media %s left 'probing' while we worked; not advancing it", media_id)

@@ -36,6 +36,12 @@ CancelledError. After a SIGKILL nothing is released: the lease expires and any
 worker reclaims the job (that counts as an attempt), which is why handlers must be
 idempotent (C2) and must not mark anything ready before it is fully written (C10).
 
+Dead letters. When a job goes to "dead" (by fail() or by claim()'s sweep of a lease
+that expired on the final attempt), the queue calls the worker's `on_dead` hook in
+that same transaction; the media handlers use it to mark the media failed. A
+`maintenance` task (every 5 minutes by default) is the backstop: it fails media stuck
+in progress whose job is dead or missing.
+
 Nothing here imports faster-whisper; transcription code loads it lazily.
 """
 
@@ -49,7 +55,7 @@ import signal
 import socket
 import sys
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 
 import asyncpg
 from pydantic import Field
@@ -65,6 +71,7 @@ from cutline_core.queue import (
     Handler,
     JobContext,
     LeaseLostError,
+    OnDead,
     PermanentJobError,
     claim,
     complete,
@@ -78,6 +85,8 @@ from cutline_core.storage import Storage
 log = logging.getLogger("cutline_worker")
 
 StorageFactory = Callable[[Settings], Storage]
+# A periodic task the worker runs on its pool (e.g. the stuck-media backstop).
+Maintenance = Callable[[asyncpg.Pool], Awaitable[object]]
 
 _IDLE_POLL_MIN_SECONDS = 0.05
 # The handler is cancelled this far into a lease that hasn't been renewed.
@@ -98,6 +107,8 @@ class WorkerSettings(BaseSettings):
     grace_seconds: float = Field(default=30.0, ge=0)
     idle_poll_max_seconds: float = Field(default=5.0, gt=0)
     cancel_wait_seconds: float = Field(default=_CANCEL_WAIT_SECONDS, ge=0)
+    # How often the stuck-media backstop runs (cutline_worker.handlers.fail_stuck_media).
+    maintenance_interval_seconds: float = Field(default=300.0, gt=0)
 
 
 def s3_storage(settings: Settings) -> Storage:
@@ -133,6 +144,9 @@ class Worker:
         idle_poll_min_seconds: float = _IDLE_POLL_MIN_SECONDS,
         cancel_wait_seconds: float = _CANCEL_WAIT_SECONDS,
         name: str | None = None,
+        on_dead: OnDead | None = None,
+        maintenance: Maintenance | None = None,
+        maintenance_interval_seconds: float = 300.0,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be at least 1")
@@ -147,6 +161,10 @@ class Worker:
         self.idle_poll_max_seconds = idle_poll_max_seconds
         self.idle_poll_min_seconds = min(idle_poll_min_seconds, idle_poll_max_seconds)
         self.cancel_wait_seconds = cancel_wait_seconds
+        # Passed to queue.claim and queue.fail: runs when a job is dead-lettered.
+        self.on_dead = on_dead
+        self.maintenance = maintenance
+        self.maintenance_interval_seconds = maintenance_interval_seconds
         self.name = name or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._claims = 0
         self._tasks: dict[asyncio.Task[None], tuple[ClaimedJob, str]] = {}
@@ -187,6 +205,7 @@ class Worker:
             return
         log.info("worker %s: kinds=%s concurrency=%d", self.name, ",".join(kinds), self.concurrency)
         backoff = self.idle_poll_min_seconds
+        upkeep = asyncio.create_task(self._maintain(), name="maintenance") if self.maintenance else None
         try:
             await self._ensure_listening()
             while not self._stopping:
@@ -206,6 +225,10 @@ class Worker:
                     await asyncio.wait_for(self._wake.wait(), backoff)
                 backoff = min(backoff * 2, self.idle_poll_max_seconds)
         finally:
+            if upkeep is not None:
+                upkeep.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await upkeep
             await self._drain()
             await self._close_listener()
             log.info("worker %s stopped", self.name)
@@ -217,7 +240,13 @@ class Worker:
         sent = asyncio.get_running_loop().time()
         try:
             async with self.pool.acquire() as conn:
-                job = await claim(conn, worker_id=worker_id, kinds=kinds, lease_seconds=self.lease_seconds)
+                job = await claim(
+                    conn,
+                    worker_id=worker_id,
+                    kinds=kinds,
+                    lease_seconds=self.lease_seconds,
+                    on_dead=self.on_dead,
+                )
         except Exception:
             log.exception("claim failed; backing off")
             return None
@@ -370,7 +399,9 @@ class Worker:
     async def _record_failure(self, job: ClaimedJob, worker_id: str, error: str, *, permanent: bool) -> None:
         try:
             async with self.pool.acquire() as conn:
-                await fail(conn, job.id, worker_id=worker_id, error=error, permanent=permanent)
+                await fail(
+                    conn, job.id, worker_id=worker_id, error=error, permanent=permanent, on_dead=self.on_dead
+                )
         except Exception:
             log.exception("job %s: could not record the failure; it will be reclaimed", job.id)
 
@@ -384,6 +415,18 @@ class Worker:
             return
         if released:
             log.info("job %s released back to the queue", job.id)
+
+    # --- maintenance ---------------------------------------------------------------------
+
+    async def _maintain(self) -> None:
+        """Run `maintenance` now and then every interval until the worker stops."""
+        assert self.maintenance is not None
+        while not self._stopping:
+            try:
+                await self.maintenance(self.pool)
+            except Exception:
+                log.exception("maintenance task failed; trying again next interval")
+            await asyncio.sleep(self.maintenance_interval_seconds)
 
     # --- LISTEN wake-ups -------------------------------------------------------------
 
@@ -434,18 +477,25 @@ async def serve(
     storage_factory: StorageFactory | None = None,
     worker_settings: WorkerSettings | None = None,
     install_signal_handlers: bool = True,
+    on_dead: OnDead | None = None,
+    maintenance: Maintenance | None = None,
 ) -> int:
     """Run the job loop until SIGTERM/SIGINT. Returns a process exit code.
 
     `handlers` defaults to cutline_worker.handlers.HANDLERS and `storage_factory` to
-    S3Storage; tests pass their own handlers and InMemoryStorage.
+    S3Storage; tests pass their own handlers and InMemoryStorage. With the default
+    handlers, `on_dead` and `maintenance` default to the media hooks and the
+    stuck-media backstop in cutline_worker.handlers; with custom handlers they default
+    to none.
     """
     s = settings or get_settings()
     ws = worker_settings or WorkerSettings()
     if handlers is None:
-        from cutline_worker.handlers import HANDLERS
+        from cutline_worker import handlers as media
 
-        handlers = HANDLERS
+        handlers = media.HANDLERS
+        on_dead = on_dead or media.on_dead
+        maintenance = maintenance or media.fail_stuck_media
     try:
         storage = (storage_factory or s3_storage)(s)
     except Exception as exc:
@@ -480,6 +530,9 @@ async def serve(
         grace_seconds=ws.grace_seconds,
         idle_poll_max_seconds=ws.idle_poll_max_seconds,
         cancel_wait_seconds=ws.cancel_wait_seconds,
+        on_dead=on_dead,
+        maintenance=maintenance,
+        maintenance_interval_seconds=ws.maintenance_interval_seconds,
     )
     loop = asyncio.get_running_loop()
     signals = (signal.SIGTERM, signal.SIGINT) if install_signal_handlers else ()
@@ -517,13 +570,21 @@ def main(
     handlers: Mapping[JobKind, Handler] | None = None,
     storage_factory: StorageFactory | None = None,
     worker_settings: WorkerSettings | None = None,
+    on_dead: OnDead | None = None,
+    maintenance: Maintenance | None = None,
 ) -> None:
     """Process entry point (`python -m cutline_worker`). Arguments are for tests."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     code = loop.run_until_complete(
-        serve(handlers=handlers, storage_factory=storage_factory, worker_settings=worker_settings)
+        serve(
+            handlers=handlers,
+            storage_factory=storage_factory,
+            worker_settings=worker_settings,
+            on_dead=on_dead,
+            maintenance=maintenance,
+        )
     )
     # asyncio.run() would wait forever for a handler that ignores cancellation, so
     # exit without it; its uncommitted work rolls back when the connection drops.

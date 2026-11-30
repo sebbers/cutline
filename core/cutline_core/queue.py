@@ -13,6 +13,7 @@ in one transaction.
 from __future__ import annotations
 
 import json
+import logging
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -87,6 +88,13 @@ class JobContext:
 
 Handler = Callable[[JobContext], Awaitable[None]]
 
+# Called when a job goes to "dead", inside the transaction that dead-letters it (both
+# fail() and claim()'s sweep of jobs whose lease expired on the final attempt), so the
+# job's owner can fail what the job was making (e.g. the media) atomically with it.
+# It runs in a savepoint: if it raises, its writes are rolled back and logged, and the
+# job is still dead-lettered (a periodic backstop in the worker catches what it missed).
+OnDead = Callable[[Conn, Job], Awaitable[None]]
+
 # Every function here takes `Conn` (cutline_core.db.Conn): a plain connection or one
 # acquired from a pool, so callers never cast. It is re-exported as queue.Conn.
 
@@ -106,6 +114,8 @@ class EventTooLargeError(ValueError):
 class LeaseLostError(Exception):
     """This worker no longer holds the job (its lease expired and it was reclaimed)."""
 
+
+log = logging.getLogger("cutline.queue")
 
 # Retry backoff: attempt n waits min(CAP, BASE * 2**(n-1)) seconds, scaled by a random
 # factor in [0.5, 1.0] ("equal jitter") so failed jobs don't retry in lockstep.
@@ -173,6 +183,17 @@ def _encode_event(user_id: UUID, event: ServerEvent) -> str:
             "Events must carry ids and states, not bulk data."
         )
     return payload
+
+
+async def _run_on_dead(conn: Conn, on_dead: OnDead | None, row: asyncpg.Record) -> None:
+    if on_dead is None:
+        return
+    job = _job_from_row(row)
+    try:
+        async with conn.transaction():  # a savepoint inside the dead-letter transaction
+            await on_dead(conn, job)
+    except Exception:
+        log.exception("on_dead hook failed for %s job %s; the job is dead-lettered anyway", job.kind, job.id)
 
 
 async def _emit_job_event(conn: Conn, row: asyncpg.Record) -> None:
@@ -249,13 +270,15 @@ async def claim(
     worker_id: str,
     kinds: Sequence[JobKind],
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    on_dead: OnDead | None = None,
 ) -> ClaimedJob | None:
     """Claim one runnable job, or return None.
 
     A job is runnable if it is queued with run_after <= now(), or if it is running
     with an expired lease. Claiming increments attempts and sets the lease. If that
     reaches max_attempts with the lease expired, the job goes to "dead" instead of
-    being claimed.
+    being claimed, and `on_dead` is called for it in the same transaction. The sweep
+    covers every kind, not just `kinds`, so `on_dead` must handle any kind.
     """
     if lease_seconds <= 0:
         raise ValueError("lease_seconds must be positive")
@@ -285,6 +308,7 @@ async def claim(
             """
         )
         for dead_row in dead:
+            await _run_on_dead(conn, on_dead, dead_row)
             await _emit_job_event(conn, dead_row)
 
         row: asyncpg.Record | None = None
@@ -420,11 +444,12 @@ async def fail(
     worker_id: str,
     error: str,
     permanent: bool = False,
+    on_dead: OnDead | None = None,
 ) -> None:
     """Record a failed attempt.
 
     The job is retried with backoff, or goes to "dead" if it is permanent or has
-    used all of its attempts.
+    used all of its attempts; then `on_dead` is called in the same transaction.
     """
     message = _clean_error(error)
     async with conn.transaction():
@@ -450,6 +475,8 @@ async def fail(
                 job_id,
                 message,
             )
+            assert row is not None
+            await _run_on_dead(conn, on_dead, row)
         else:
             row = await conn.fetchrow(
                 f"""

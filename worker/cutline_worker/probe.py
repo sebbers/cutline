@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -30,6 +30,8 @@ from cutline_core import queue
 from cutline_core.db import Conn
 from cutline_core.media import MediaCheckError, check_size, probe_and_check
 from cutline_core.models.events import MediaEvent, ServerEvent
+from cutline_core.models.jobs import Job
+from cutline_core.models.media import MediaState
 from cutline_core.queries import media_worker
 from cutline_core.queries.media_worker import MediaRow
 from cutline_core.queue import JobContext, PermanentJobError
@@ -67,6 +69,32 @@ async def fail_media(conn: Conn, storage: Storage, media_id: UUID, message: str)
     failed = await media_worker.mark_failed(conn, media_id, message)
     if failed is not None:
         await publish_media(conn, storage, failed)
+
+
+async def publish_failed(conn: Conn, media: MediaRow) -> None:
+    """A MediaEvent for failed media, without URLs (the on_dead hooks have no storage)."""
+    event = MediaEvent(type="media", media=media.to_model(playback_url=None, peaks_url=None))
+    await queue.publish_event(conn, media.owner_id, ServerEvent(event))
+
+
+async def fail_media_of_dead_job(conn: Conn, job: Job, states: Sequence[MediaState], message: str) -> None:
+    """The shared body of the on_dead hooks: fail the job's media if it is still in `states`."""
+    media_id = await media_worker.media_id_of_job(conn, job.id)
+    if media_id is None:
+        return
+    failed = await media_worker.fail_if_in(conn, media_id, states, message)
+    if failed is not None:
+        log.warning("%s job %s is dead; media %s marked failed", job.kind, job.id, media_id)
+        await publish_failed(conn, failed)
+
+
+async def on_probe_dead(conn: Conn, job: Job) -> None:
+    """queue on_dead hook: a dead probe job fails media that hasn't got past probing.
+
+    Media already "transcribing" or "ready" is left alone: an earlier run of this job
+    finished probing, so the job dying afterwards doesn't affect the media.
+    """
+    await fail_media_of_dead_job(conn, job, ("uploaded", "probing"), PROBE_FAILED_MESSAGE)
 
 
 async def _enqueue_followups(conn: Conn, media: MediaRow) -> None:
@@ -122,13 +150,8 @@ async def probe_handler(ctx: JobContext) -> None:
             await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
             await fail_media(conn, ctx.storage, media_id, exc.message)
         raise PermanentJobError(exc.message) from exc
-    except Exception:
-        # Storage or ffprobe trouble: retryable, unless this was the last attempt.
-        if ctx.job.attempts >= ctx.job.max_attempts:
-            log.exception("probe: media %s failed on its last attempt", media_id)
-            async with ctx.pool.acquire() as conn, conn.transaction():
-                await fail_media(conn, ctx.storage, media_id, PROBE_FAILED_MESSAGE)
-        raise
+    # Any other error (storage, ffprobe) propagates: the runner retries it, and when the
+    # job dies on its last attempt `on_probe_dead` fails the media in the same transaction.
 
     async with ctx.pool.acquire() as conn, conn.transaction():
         await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing

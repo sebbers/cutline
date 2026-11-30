@@ -36,6 +36,7 @@ import numpy as np
 import numpy.typing as npt
 
 from cutline_core import queue
+from cutline_core.db import Conn
 from cutline_core.media import (
     FFMPEG,
     PROTOCOL_ARGS,
@@ -45,12 +46,19 @@ from cutline_core.media import (
     ffmpeg_input_args,
     run_process,
 )
+from cutline_core.models.jobs import Job
 from cutline_core.queries import media_worker, transcripts
 from cutline_core.queries.transcripts import WordRow
 from cutline_core.queue import Handler, JobContext, PermanentJobError
 from cutline_core.settings import Settings
 from cutline_core.timeline import Word, compute_timeline
-from cutline_worker.probe import fail_media, file_size, media_id_from_payload, publish_media
+from cutline_worker.probe import (
+    fail_media,
+    fail_media_of_dead_job,
+    file_size,
+    media_id_from_payload,
+    publish_media,
+)
 
 log = logging.getLogger(__name__)
 
@@ -489,12 +497,8 @@ def make_transcribe_handler(get_transcriber: TranscriberFactory = default_transc
                     await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
                     await fail_media(conn, ctx.storage, media_id, exc.message)
                 raise PermanentJobError(exc.message) from exc
-            except Exception:
-                if ctx.job.attempts >= ctx.job.max_attempts:
-                    log.exception("transcribe: media %s failed on its last attempt", media_id)
-                    async with ctx.pool.acquire() as conn, conn.transaction():
-                        await fail_media(conn, ctx.storage, media_id, FAILED_MESSAGE)
-                raise
+            # Any other error propagates: the runner retries it, and when the job dies on
+            # its last attempt `on_transcribe_dead` fails the media atomically with that.
             return
 
         # An earlier run committed this job's transcript but the media isn't ready
@@ -558,3 +562,8 @@ async def _transcribe_and_store(
 
 
 transcribe_handler: Handler = make_transcribe_handler()
+
+
+async def on_transcribe_dead(conn: Conn, job: Job) -> None:
+    """queue on_dead hook: a dead transcribe job fails media still "transcribing" (C10 liveness)."""
+    await fail_media_of_dead_job(conn, job, ("transcribing",), FAILED_MESSAGE)

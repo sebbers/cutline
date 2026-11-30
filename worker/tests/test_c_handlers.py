@@ -32,7 +32,7 @@ from cutline_core.queries import media_worker, transcripts
 from cutline_core.queue import ClaimedJob, JobContext, PermanentJobError
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import InMemoryStorage
-from cutline_worker.handlers import HANDLERS
+from cutline_worker.handlers import HANDLERS, on_dead
 from cutline_worker.peaks import compute_peaks, parse_peaks, peaks_handler, peaks_key
 from cutline_worker.probe import probe_handler
 from cutline_worker.transcribe import (
@@ -61,8 +61,8 @@ class Recorder:
         out: list[str] = []
         for _, ev, _ in self.events:
             payload = ev.root
-            assert payload.type == "media"
-            out.append(payload.media.state)
+            if payload.type == "media":  # the real queue.fail also publishes job events
+                out.append(payload.media.state)
         return out
 
 
@@ -125,10 +125,13 @@ class World:
     async def job(self, kind: JobKind) -> uuid.UUID:
         """A running jobs row held by worker "test" (handlers fence on it with assert_held)."""
         job_id: uuid.UUID = await self.pool.fetchval(
-            """INSERT INTO jobs (kind, project_id, state, attempts, max_attempts, locked_by, lease_until)
-               VALUES ($1, $2, 'running', 1, 3, 'test', now() + interval '1 hour') RETURNING id""",
+            """INSERT INTO jobs (kind, project_id, payload, state, attempts, max_attempts, locked_by,
+                                 lease_until)
+               VALUES ($1, $2, $3::jsonb, 'running', 1, 3, 'test', now() + interval '1 hour')
+               RETURNING id""",
             kind,
             self.project_id,
+            json.dumps({"media_id": str(self.media_id)}),
         )
         return job_id
 
@@ -494,9 +497,15 @@ async def test_rerun_with_existing_transcript_only_marks_ready(speech: World, re
 async def test_last_attempt_failure_marks_media_failed(speech: World, rec: Recorder) -> None:
     await ready_for_transcribe(speech)
     job_id = await speech.job("transcribe")
+    await speech.pool.execute("UPDATE jobs SET attempts = max_attempts WHERE id = $1", job_id)
     handler = make_transcribe_handler(lambda s: ScriptedFake(MESSY, fail_on_call=1))
     with pytest.raises(RuntimeError):
         await handler(speech.ctx("transcribe", job_id, attempts=3))
+    # The handler only raises; the runner's fail() dead-letters the job and its on_dead
+    # hook fails the media in the same transaction.
+    assert (await speech.media()).state == "transcribing"
+    async with speech.pool.acquire() as conn:
+        await queue.fail(conn, job_id, worker_id="test", error="RuntimeError", on_dead=on_dead)
     m = await speech.media()
     assert m.state == "failed" and m.error == "We couldn't transcribe this file."
     assert await speech.transcript_count() == 0
@@ -547,8 +556,13 @@ async def test_probe_storage_error_retries_then_fails_on_last_attempt(
     with pytest.raises(ConnectionError):
         await probe_handler(speech.ctx("probe", await speech.job("probe"), attempts=1))
     assert (await speech.media()).state == "probing"  # retryable: left for the next attempt
+    job_id = await speech.job("probe")
+    await speech.pool.execute("UPDATE jobs SET attempts = max_attempts WHERE id = $1", job_id)
     with pytest.raises(ConnectionError):
-        await probe_handler(speech.ctx("probe", await speech.job("probe"), attempts=3))
+        await probe_handler(speech.ctx("probe", job_id, attempts=3))
+    assert (await speech.media()).state == "probing"  # the handler leaves it to on_dead
+    async with speech.pool.acquire() as conn:
+        await queue.fail(conn, job_id, worker_id="test", error="ConnectionError", on_dead=on_dead)
     m = await speech.media()
     assert m.state == "failed" and m.error == "We couldn't process this upload. Please try again."
     assert rec.enqueued == []

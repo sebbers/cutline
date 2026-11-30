@@ -11,22 +11,31 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import subprocess
 import sys
+import textwrap
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
 
 from cutline_core import queue
+from cutline_core.models.jobs import Job
+from cutline_core.queue import JobContext
 from cutline_core.settings import Settings, get_settings
-from cutline_worker.handlers import HANDLERS
+from cutline_core.storage import InMemoryStorage, ObjectInfo
+from cutline_worker.handlers import HANDLERS, fail_stuck_media, on_dead
+from cutline_worker.probe import PROBE_FAILED_MESSAGE
 from cutline_worker.runner import Worker, s3_storage
+from cutline_worker.transcribe import FAILED_MESSAGE as TRANSCRIBE_FAILED_MESSAGE
 
 pytestmark = pytest.mark.db
 
@@ -102,8 +111,10 @@ async def uploaded_media(
         "INSERT INTO projects (owner_id, title) VALUES ($1, 'P') RETURNING id", user_id
     )
     media_id = await pool.fetchval(
-        """INSERT INTO media (project_id, state, storage_key, original_filename, mime, size_bytes)
-           VALUES ($1, $2, $3, 'talk.m4a', 'audio/mp4', 1000) RETURNING id""",
+        """INSERT INTO media (project_id, state, storage_key, original_filename, mime, size_bytes,
+                              duration_ms)
+           VALUES ($1, $2, $3, 'talk.m4a', 'audio/mp4', 1000,
+                   CASE WHEN $2 IN ('uploaded', 'probing') THEN NULL ELSE 9000 END) RETURNING id""",
         project_id,
         state,
         f"media/{project_id}/{uuid.uuid4()}",
@@ -185,3 +196,319 @@ async def test_a_job_that_needs_the_unreachable_bucket_fails_and_the_worker_keep
     finally:
         worker.stop()
         await asyncio.wait_for(task, 15)
+
+
+# --- C10 liveness: a dead probe/transcribe job fails its media ---------------------------
+
+
+class Listener:
+    """A LISTEN on the events channel, collecting (user_id, event) pairs."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, Any]]] = []
+        self.conn: asyncpg.Connection | None = None
+
+    async def start(self, dsn: str) -> None:
+        self.conn = await asyncpg.connect(dsn)
+
+        def on_notify(_c: object, _pid: int, _ch: str, payload: object) -> None:
+            body = json.loads(str(payload))
+            self.events.append((body["user_id"], body["event"]))
+
+        await self.conn.add_listener(queue.EVENTS_CHANNEL, on_notify)
+
+    def media_states(self, media_id: uuid.UUID) -> list[str]:
+        return [
+            e["media"]["state"]
+            for _, e in self.events
+            if e["type"] == "media" and e["media"]["id"] == str(media_id)
+        ]
+
+    async def close(self) -> None:
+        if self.conn is not None:
+            await self.conn.close()
+
+
+@pytest.fixture
+async def listener(dsn: str) -> AsyncIterator[Listener]:
+    lst = Listener()
+    await lst.start(dsn)
+    try:
+        yield lst
+    finally:
+        await lst.close()
+
+
+class BrokenStorage(InMemoryStorage):
+    """Every read fails with a retryable error, as a bucket outage would."""
+
+    async def head(self, key: str) -> ObjectInfo | None:
+        raise ConnectionError("bucket unreachable")
+
+
+def media_worker_for(pool: asyncpg.Pool, dsn: str, storage: InMemoryStorage, **kw: Any) -> Worker:
+    return Worker(
+        pool,
+        settings=Settings(database_url=dsn),
+        storage=storage,
+        handlers=HANDLERS,
+        dsn=dsn,
+        idle_poll_max_seconds=0.1,
+        on_dead=on_dead,
+        **kw,
+    )
+
+
+@asynccontextmanager
+async def running(worker: Worker) -> AsyncIterator[Worker]:
+    task = asyncio.create_task(worker.run())
+    try:
+        yield worker
+    finally:
+        worker.stop()
+        await asyncio.wait_for(task, 15)
+
+
+async def media_row(pool: asyncpg.Pool, media_id: uuid.UUID) -> asyncpg.Record:
+    row = await pool.fetchrow("SELECT state, error FROM media WHERE id = $1", media_id)
+    assert row is not None
+    return row
+
+
+async def test_fail_on_the_last_attempt_fails_the_media(
+    pool: asyncpg.Pool, dsn: str, listener: Listener
+) -> None:
+    user_id, project_id, media_id = await uploaded_media(pool)
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn,
+            kind="probe",
+            payload={"media_id": str(media_id)},
+            project_id=project_id,
+            dedupe_key=f"probe:{media_id}",
+            max_attempts=1,
+        )
+    async with running(media_worker_for(pool, dsn, BrokenStorage())):
+
+        async def dead() -> bool:
+            return bool(await pool.fetchval("SELECT state = 'dead' FROM jobs WHERE id = $1", job_id))
+
+        await eventually(dead, 15, "the probe job to die")
+    row = await media_row(pool, media_id)
+    assert (row["state"], row["error"]) == ("failed", PROBE_FAILED_MESSAGE)
+
+    async def event() -> bool:
+        return "failed" in listener.media_states(media_id)
+
+    await eventually(event, 5, "the failed MediaEvent")
+    assert listener.media_states(media_id) == ["probing", "failed"]
+    assert {u for u, e in listener.events if e["type"] == "media"} == {str(user_id)}
+
+
+async def test_the_hook_runs_inside_the_dead_letter_transaction(pool: asyncpg.Pool) -> None:
+    """Roll back the transaction fail() ran in, and the media is not failed either."""
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn,
+            kind="transcribe",
+            payload={"media_id": str(media_id)},
+            project_id=project_id,
+            max_attempts=1,
+        )
+        claimed = await queue.claim(conn, worker_id="w", kinds=["transcribe"])
+        assert claimed is not None and claimed.id == job_id
+        tx = conn.transaction()
+        await tx.start()
+        await queue.fail(conn, job_id, worker_id="w", error="boom", on_dead=on_dead)
+        assert (await conn.fetchval("SELECT state FROM media WHERE id = $1", media_id)) == "failed"
+        await tx.rollback()
+    assert (await media_row(pool, media_id))["state"] == "transcribing"
+    assert await pool.fetchval("SELECT state FROM jobs WHERE id = $1", job_id) == "running"
+
+
+CRASH_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, os, pathlib
+    from cutline_core.storage import InMemoryStorage
+    from cutline_worker.runner import WorkerSettings, main
+
+    async def transcribe(ctx):
+        pathlib.Path(os.environ["MARK"]).touch()
+        await asyncio.sleep(3600)  # SIGKILLed here, mid-transcription
+
+    main(
+        handlers={"transcribe": transcribe},
+        storage_factory=lambda s: InMemoryStorage(),
+        worker_settings=WorkerSettings(lease_seconds=2, idle_poll_max_seconds=0.2),
+    )
+    """
+)
+
+
+async def test_a_crash_on_the_last_attempt_fails_the_media(
+    pool: asyncpg.Pool, dsn: str, tmp_path: Path, listener: Listener
+) -> None:
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn,
+            kind="transcribe",
+            payload={"media_id": str(media_id)},
+            project_id=project_id,
+            dedupe_key=f"transcribe:{media_id}",
+            max_attempts=1,
+        )
+    mark = tmp_path / "started"
+    log_path = tmp_path / "doomed.log"
+    with log_path.open("wb") as out:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            CRASH_SCRIPT,
+            env={**os.environ, "CUTLINE_DATABASE_URL": dsn, "MARK": str(mark)},
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+
+        async def started() -> bool:
+            return mark.exists()
+
+        await eventually(started, 30, "the doomed worker to start transcribing")
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await asyncio.wait_for(proc.wait(), 10)
+    assert await pool.fetchval("SELECT state FROM jobs WHERE id = $1", job_id) == "running"
+    assert (await media_row(pool, media_id))["state"] == "transcribing"
+
+    # Another worker's claim sweep dead-letters the expired final attempt, and its
+    # on_dead hook fails the media in that transaction.
+    async with running(media_worker_for(pool, dsn, InMemoryStorage())):
+
+        async def dead() -> bool:
+            return bool(await pool.fetchval("SELECT state = 'dead' FROM jobs WHERE id = $1", job_id))
+
+        await eventually(dead, 15, "the claim sweep to dead-letter the job")
+    row = await media_row(pool, media_id)
+    assert (row["state"], row["error"]) == ("failed", TRANSCRIBE_FAILED_MESSAGE)
+    assert await pool.fetchval("SELECT count(*) FROM transcripts WHERE media_id = $1", media_id) == 0
+
+    async def event() -> bool:
+        return "failed" in listener.media_states(media_id)
+
+    await eventually(event, 5, "the failed MediaEvent")
+
+
+async def test_a_dead_peaks_job_never_fails_the_media(pool: asyncpg.Pool) -> None:
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn, kind="peaks", payload={"media_id": str(media_id)}, project_id=project_id, max_attempts=1
+        )
+        assert await queue.claim(conn, worker_id="w", kinds=["peaks"]) is not None
+        await queue.fail(conn, job_id, worker_id="w", error="ffmpeg broke", on_dead=on_dead)
+    assert await pool.fetchval("SELECT state FROM jobs WHERE id = $1", job_id) == "dead"
+    assert (await media_row(pool, media_id))["state"] == "transcribing"
+
+
+async def test_a_dead_probe_job_leaves_media_that_got_past_probing(pool: asyncpg.Pool) -> None:
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn, kind="probe", payload={"media_id": str(media_id)}, project_id=project_id, max_attempts=1
+        )
+        assert await queue.claim(conn, worker_id="w", kinds=["probe"]) is not None
+        await queue.fail(conn, job_id, worker_id="w", error="late failure", on_dead=on_dead)
+    assert (await media_row(pool, media_id))["state"] == "transcribing"
+
+
+async def test_a_hook_that_raises_does_not_block_the_queue(pool: asyncpg.Pool) -> None:
+    async def broken(conn: queue.Conn, job: Job) -> None:
+        await conn.execute("UPDATE media SET state = 'failed'")  # rolled back with the savepoint
+        raise RuntimeError("hook bug")
+
+    _, project_id, media_id = await uploaded_media(pool, "transcribing")
+    async with pool.acquire() as conn:
+        job_id = await queue.enqueue(
+            conn,
+            kind="transcribe",
+            payload={"media_id": str(media_id)},
+            project_id=project_id,
+            max_attempts=1,
+        )
+        assert await queue.claim(conn, worker_id="w", kinds=["transcribe"], lease_seconds=1) is not None
+    await pool.execute("UPDATE jobs SET lease_until = now() - interval '1 second' WHERE id = $1", job_id)
+    async with pool.acquire() as conn:
+        await queue.enqueue(conn, kind="probe", payload={}, project_id=project_id)
+        # The sweep dead-letters the expired job even though its hook fails, and the claim
+        # that follows still works.
+        claimed = await queue.claim(conn, worker_id="w2", kinds=["probe"], on_dead=broken)
+    assert claimed is not None and claimed.kind == "probe"
+    assert await pool.fetchval("SELECT state FROM jobs WHERE id = $1", job_id) == "dead"
+    assert (await media_row(pool, media_id))["state"] == "transcribing"
+
+
+# --- the periodic backstop --------------------------------------------------------------
+
+
+async def test_backstop_fails_media_whose_job_is_dead_or_missing(
+    pool: asyncpg.Pool, dsn: str, listener: Listener
+) -> None:
+    _, _, no_job = await uploaded_media(pool, "transcribing")  # its job vanished
+    _, p2, dead_job = await uploaded_media(pool, "probing")
+    _, p3, live_job = await uploaded_media(pool, "transcribing")
+    _, _, ready = await uploaded_media(pool, "ready")
+    async with pool.acquire() as conn:
+        dead_id = await queue.enqueue(
+            conn,
+            kind="probe",
+            payload={"media_id": str(dead_job)},
+            project_id=p2,
+            dedupe_key=f"probe:{dead_job}",
+        )
+        await queue.enqueue(
+            conn,
+            kind="transcribe",
+            payload={"media_id": str(live_job)},
+            project_id=p3,
+            dedupe_key=f"transcribe:{live_job}",
+        )
+    # Dead without going through the hook (as if the hook had failed).
+    await pool.execute("UPDATE jobs SET state = 'dead', finished_at = now() WHERE id = $1", dead_id)
+
+    worker = Worker(
+        pool,
+        settings=Settings(database_url=dsn),
+        storage=InMemoryStorage(),
+        handlers={"export": _never},  # claims nothing these media need
+        dsn=dsn,
+        idle_poll_max_seconds=0.1,
+        maintenance=fail_stuck_media,
+        maintenance_interval_seconds=0.1,
+    )
+    async with running(worker):
+
+        async def both_failed() -> bool:
+            states = await pool.fetch(
+                "SELECT state FROM media WHERE id = ANY($1::uuid[])", [no_job, dead_job]
+            )
+            return [r["state"] for r in states] == ["failed", "failed"]
+
+        await eventually(both_failed, 10, "the backstop")
+    assert (await media_row(pool, no_job))["error"] == TRANSCRIBE_FAILED_MESSAGE
+    assert (await media_row(pool, dead_job))["error"] == PROBE_FAILED_MESSAGE
+    assert (await media_row(pool, live_job))["state"] == "transcribing"
+    assert (await media_row(pool, ready))["state"] == "ready"
+    assert await fail_stuck_media(pool) == 0  # nothing left, and idempotent
+
+    async def events() -> bool:
+        return listener.media_states(no_job) == ["failed"] and listener.media_states(dead_job) == ["failed"]
+
+    await eventually(events, 5, "MediaEvents for both")
+
+
+async def _never(ctx: JobContext) -> None:
+    raise AssertionError("no export job is enqueued in this test")

@@ -7,6 +7,7 @@ backwards or out of "failed".
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -132,3 +133,63 @@ async def mark_ready(conn: Conn, media_id: UUID) -> MediaRow | None:
 async def set_peaks_key(conn: Conn, media_id: UUID, key: str) -> MediaRow | None:
     """Record the peaks object. Leaves the state alone; skipped for failed media."""
     return await _update(conn, "peaks_key = $2", "id = $1 AND state <> 'failed'", media_id, key)
+
+
+async def media_id_of_job(conn: Conn, job_id: UUID) -> UUID | None:
+    """The media a probe/transcribe/peaks job works on (its payload's media_id), if valid."""
+    raw = await conn.fetchval("SELECT payload->>'media_id' FROM jobs WHERE id = $1", job_id)
+    try:
+        return UUID(raw) if raw is not None else None
+    except ValueError:
+        return None
+
+
+async def fail_if_in(conn: Conn, media_id: UUID, states: Sequence[MediaState], error: str) -> MediaRow | None:
+    """Mark the media failed only if it is in one of `states`. None if it isn't."""
+    return await _update(
+        conn,
+        "state = 'failed', error = $2",
+        "id = $1 AND state = ANY($3::text[])",
+        media_id,
+        error,
+        list(states),
+    )
+
+
+async def fail_stuck(conn: Conn, errors: Mapping[str, str], *, limit: int = 100) -> list[MediaRow]:
+    """Backstop for C10 liveness: fail media whose job is dead or missing.
+
+    The api (upload complete) and the probe handler enqueue these jobs with exactly
+    these dedupe keys, in the same transaction as the state change, so media in one of
+    these states with no live job will never move again.
+
+    Media in "uploaded"/"probing" needs a live `probe:<id>` job and media in
+    "transcribing" a live `transcribe:<id>` job ("live" = not dead). `errors` maps the
+    job kind ("probe", "transcribe") to the user-safe message. Rows locked by a
+    running handler are skipped and looked at again next time.
+    """
+    records = await conn.fetch(
+        f"""
+        WITH stuck AS (
+            SELECT m.id, m.state FROM media m
+            WHERE m.state IN ('uploaded', 'probing', 'transcribing')
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs j
+                  WHERE j.dedupe_key = (CASE WHEN m.state = 'transcribing' THEN 'transcribe:'
+                                             ELSE 'probe:' END) || m.id::text
+                    AND j.state <> 'dead')
+            ORDER BY m.updated_at
+            LIMIT {int(limit)}
+            FOR UPDATE OF m SKIP LOCKED
+        ), m AS (
+            UPDATE media SET state = 'failed',
+                error = CASE WHEN media.state = 'transcribing' THEN $2 ELSE $1 END
+            FROM stuck WHERE media.id = stuck.id AND media.state = stuck.state
+            RETURNING media.*
+        )
+        SELECT {_COLUMNS} FROM m JOIN projects p ON p.id = m.project_id
+        """,
+        errors["probe"],
+        errors["transcribe"],
+    )
+    return [MediaRow(**dict(r)) for r in records]

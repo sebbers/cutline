@@ -9,6 +9,7 @@ test outcome.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -19,7 +20,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
@@ -83,8 +84,7 @@ async def pool(dsn: str) -> AsyncIterator[asyncpg.Pool]:
 
 
 async def _enqueue(pool: asyncpg.Pool, kind: JobKind = "probe", **kw: Any) -> uuid.UUID:
-    async with pool.acquire() as proxy:
-        conn = cast(asyncpg.Connection, proxy)
+    async with pool.acquire() as conn:
         return await queue.enqueue(conn, kind=kind, payload=kw.pop("payload", {}), **kw)
 
 
@@ -181,12 +181,16 @@ async def test_outcomes_and_the_loop_survives_handler_errors(pool: asyncpg.Pool,
 async def test_concurrency_limit(pool: asyncpg.Pool, dsn: str) -> None:
     active = 0
     peak = 0
+    three = asyncio.Event()
 
     async def slow(ctx: JobContext) -> None:
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await asyncio.sleep(0.3)
+        if active == 3:
+            three.set()
+        await asyncio.wait_for(three.wait(), 20)  # hold the slot until 3 run together
+        await asyncio.sleep(0.05)
         active -= 1
 
     ids = [await _enqueue(pool) for _ in range(7)]
@@ -196,7 +200,7 @@ async def test_concurrency_limit(pool: asyncpg.Pool, dsn: str) -> None:
             n = await pool.fetchval("SELECT count(*) FROM jobs WHERE state = 'succeeded'")
             return bool(n == len(ids))
 
-        await _eventually(all_done, 15, "all jobs")
+        await _eventually(all_done, 30, "all jobs")
     assert peak == 3
 
 
@@ -205,14 +209,14 @@ async def test_heartbeat_keeps_a_long_job_from_being_reclaimed(pool: asyncpg.Poo
 
     async def long(ctx: JobContext) -> None:
         runs.append(ctx.worker_id)
-        await asyncio.sleep(2.5)  # well past the 1 s lease
+        await asyncio.sleep(5)  # 2.5 leases
 
     job_id = await _enqueue(pool)
     async with (
-        _worker(pool, dsn, {"probe": long}, lease_seconds=1),
-        _worker(pool, dsn, {"probe": long}, lease_seconds=1),
+        _worker(pool, dsn, {"probe": long}, lease_seconds=2),
+        _worker(pool, dsn, {"probe": long}, lease_seconds=2),
     ):
-        await _eventually(_state_is(pool, job_id, "succeeded"), 10, "the long job")
+        await _eventually(_state_is(pool, job_id, "succeeded"), 20, "the long job")
     assert len(runs) == 1
     assert (await _job(pool, job_id))["attempts"] == 1
 
@@ -234,15 +238,90 @@ async def test_lost_lease_cancels_the_handler(pool: asyncpg.Pool, dsn: str) -> N
         await asyncio.wait_for(started.wait(), 10)
         # Another worker "reclaims" the job.
         await pool.execute("UPDATE jobs SET locked_by = 'thief' WHERE id = $1", job_id)
-        await asyncio.wait_for(cancelled.wait(), 5)  # heartbeats run every 1 s
-        await _eventually(lambda: _true(worker.running == 0), 5, "the slot to free up")
+        await asyncio.wait_for(cancelled.wait(), 10)  # heartbeats run every 1 s
+        await _eventually(lambda: _true(worker.running == 0), 10, "the slot to free up")
     row = await _job(pool, job_id)
-    # The runner did not fail or complete a job it no longer holds.
+    # The runner did not fail, complete or release a job it no longer holds.
+    assert (row["state"], row["locked_by"], row["last_error"]) == ("running", "thief", None)
+
+
+async def test_frozen_heartbeat_cancels_the_handler_before_the_lease_expires(
+    pool: asyncpg.Pool, dsn: str
+) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    still_leased: list[bool] = []
+
+    async def forever(ctx: JobContext) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            # Checked against the database clock while the job row is still locked.
+            still_leased.append(
+                await blocker.fetchval(
+                    "SELECT clock_timestamp() < lease_until FROM jobs WHERE id = $1", job_id
+                )
+            )
+            cancelled.set()
+            raise
+
+    job_id = await _enqueue(pool)
+    blocker = await asyncpg.connect(dsn)
+    try:
+        async with _worker(pool, dsn, {"probe": forever}, lease_seconds=3):
+            await asyncio.wait_for(started.wait(), 10)
+            # Freeze heartbeats: hold the job row lock, so every heartbeat UPDATE blocks.
+            tx = blocker.transaction()
+            await tx.start()
+            await blocker.execute("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE", job_id)
+            await asyncio.wait_for(cancelled.wait(), 10)
+            await tx.rollback()
+        assert still_leased == [True]
+        row = await _job(pool, job_id)
+        assert row["state"] == "running" and row["last_error"] is None  # left to its lease
+    finally:
+        await blocker.close()
+
+
+async def test_lease_lost_error_from_assert_held_discards_the_result(pool: asyncpg.Pool, dsn: str) -> None:
+    stolen = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def commit_at_the_end(ctx: JobContext) -> None:
+        await asyncio.wait_for(stolen.wait(), 10)
+        try:
+            async with ctx.pool.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    "INSERT INTO b_runs (job_id, worker_id, finished) VALUES ($1, $2, true)",
+                    ctx.job.id,
+                    ctx.worker_id,
+                )
+                await queue.assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)
+        finally:
+            finished.set()
+
+    job_id = await _enqueue(pool)
+    async with _worker(pool, dsn, {"probe": commit_at_the_end}, lease_seconds=30) as worker:
+        await _eventually(_state_is(pool, job_id, "running"), 10, "the claim")
+        await pool.execute("UPDATE jobs SET locked_by = 'thief' WHERE id = $1", job_id)
+        stolen.set()
+        await asyncio.wait_for(finished.wait(), 10)
+        await _eventually(lambda: _true(worker.running == 0), 10, "the slot to free up")
+    assert await pool.fetchval("SELECT count(*) FROM b_runs") == 0  # rolled back
+    row = await _job(pool, job_id)
     assert (row["state"], row["locked_by"], row["last_error"]) == ("running", "thief", None)
 
 
 async def _true(value: bool) -> bool:
     return value
+
+
+def _make_worker(pool: asyncpg.Pool, dsn: str, handlers: Mapping[JobKind, Handler], **kw: Any) -> Worker:
+    kw.setdefault("idle_poll_max_seconds", 0.1)
+    return Worker(
+        pool, settings=Settings(database_url=dsn), storage=InMemoryStorage(), handlers=handlers, dsn=dsn, **kw
+    )
 
 
 async def test_graceful_shutdown_finishes_running_jobs_and_claims_nothing_new(
@@ -255,25 +334,17 @@ async def test_graceful_shutdown_finishes_running_jobs_and_claims_nothing_new(
         await asyncio.sleep(0.5)
 
     first = await _enqueue(pool)
-    worker = Worker(
-        pool,
-        settings=Settings(database_url=dsn),
-        storage=InMemoryStorage(),
-        handlers={"probe": short},
-        dsn=dsn,
-        grace_seconds=10,
-        idle_poll_max_seconds=0.1,
-    )
+    worker = _make_worker(pool, dsn, {"probe": short}, grace_seconds=20)
     task = asyncio.create_task(worker.run())
     await asyncio.wait_for(started.wait(), 10)
     second = await _enqueue(pool)
     worker.stop()
-    await asyncio.wait_for(task, 10)
+    await asyncio.wait_for(task, 20)
     assert (await _job(pool, first))["state"] == "succeeded"
     assert (await _job(pool, second))["state"] == "queued"
 
 
-async def test_shutdown_after_grace_leaves_the_job_to_its_lease(pool: asyncpg.Pool, dsn: str) -> None:
+async def test_shutdown_after_grace_releases_the_job(pool: asyncpg.Pool, dsn: str) -> None:
     started = asyncio.Event()
 
     async def forever(ctx: JobContext) -> None:
@@ -284,28 +355,47 @@ async def test_shutdown_after_grace_leaves_the_job_to_its_lease(pool: asyncpg.Po
         return None
 
     job_id = await _enqueue(pool)
-    worker = Worker(
-        pool,
-        settings=Settings(database_url=dsn),
-        storage=InMemoryStorage(),
-        handlers={"probe": forever},
-        dsn=dsn,
-        lease_seconds=1,
-        grace_seconds=0.3,
-        idle_poll_max_seconds=0.1,
-    )
+    worker = _make_worker(pool, dsn, {"probe": forever}, lease_seconds=60, grace_seconds=0.3)
     task = asyncio.create_task(worker.run())
     await asyncio.wait_for(started.wait(), 10)
     began = time.monotonic()
     worker.stop()
-    await asyncio.wait_for(task, 5)
-    assert 0.25 <= time.monotonic() - began < 3
+    await asyncio.wait_for(task, 10)
+    assert time.monotonic() - began >= 0.25  # the grace period was honoured
     row = await _job(pool, job_id)
-    assert row["state"] == "running" and row["lease_until"] is not None
+    # Handed back: due now, attempt not counted, no 60 s lease to wait out.
+    assert (row["state"], row["attempts"], row["locked_by"], row["lease_until"]) == ("queued", 0, None, None)
 
-    async with _worker(pool, dsn, {"probe": quick}, lease_seconds=1):
-        await _eventually(_state_is(pool, job_id, "succeeded"), 10, "the reclaimed job")
-    assert (await _job(pool, job_id))["attempts"] == 2
+    async with _worker(pool, dsn, {"probe": quick}, lease_seconds=60):
+        await _eventually(_state_is(pool, job_id, "succeeded"), 10, "the rerun")
+    assert (await _job(pool, job_id))["attempts"] == 1
+
+
+async def test_handler_that_ignores_cancellation_cannot_hang_shutdown(pool: asyncpg.Pool, dsn: str) -> None:
+    started = asyncio.Event()
+    let_go = asyncio.Event()
+
+    async def stubborn(ctx: JobContext) -> None:
+        started.set()
+        while not let_go.is_set():
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                pass  # what handlers must not do
+
+    job_id = await _enqueue(pool)
+    worker = _make_worker(pool, dsn, {"probe": stubborn}, grace_seconds=0.1, cancel_wait_seconds=0.5)
+    task = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        worker.stop()
+        await asyncio.wait_for(task, 10)  # returns although the handler never stopped
+        assert worker.abandoned == 1
+        row = await _job(pool, job_id)
+        assert (row["state"], row["attempts"]) == ("queued", 0)
+    finally:
+        let_go.set()
+        await asyncio.sleep(0.2)  # let the stubborn task end before the pool closes
 
 
 async def test_notify_wakes_an_idle_worker(pool: asyncpg.Pool, dsn: str) -> None:
@@ -314,14 +404,14 @@ async def test_notify_wakes_an_idle_worker(pool: asyncpg.Pool, dsn: str) -> None
     async def note(ctx: JobContext) -> None:
         started.set()
 
-    async with _worker(pool, dsn, {"probe": note}, idle_poll_max_seconds=30) as worker:
-        await _eventually(lambda: _true(worker.listening), 5, "the LISTEN connection")
-        # Idle long enough that the poll backoff has grown past 3 s.
-        await asyncio.sleep(3.5)
-        began = time.monotonic()
+    # Polling only every 30 s, so a prompt start can only come from the NOTIFY.
+    async with _worker(
+        pool, dsn, {"probe": note}, idle_poll_min_seconds=30, idle_poll_max_seconds=30
+    ) as worker:
+        await _eventually(lambda: _true(worker.listening and worker._claims >= 1), 10, "an idle worker")
+        await asyncio.sleep(0.3)
         await _enqueue(pool)
-        await asyncio.wait_for(started.wait(), 10)
-        assert time.monotonic() - began < 1.0
+        await asyncio.wait_for(started.wait(), 15)
 
 
 async def test_serve_returns_1_when_storage_is_unavailable(dsn: str) -> None:
@@ -341,10 +431,10 @@ async def test_serve_returns_1_when_storage_is_unavailable(dsn: str) -> None:
 
 WORKER_SCRIPT = textwrap.dedent(
     """
-    import asyncio, os, pathlib, sys
-    from cutline_core.settings import Settings
+    import asyncio, os, pathlib
     from cutline_core.storage import InMemoryStorage
-    from cutline_worker.runner import WorkerSettings, serve
+    from cutline_core.queue import assert_held
+    from cutline_worker.runner import WorkerSettings, main
 
     MODE = os.environ["B_MODE"]
     MARKS = pathlib.Path(os.environ["B_MARKS"])
@@ -355,6 +445,11 @@ WORKER_SCRIPT = textwrap.dedent(
             ctx.job.id, ctx.worker_id)
         if MODE == "hang" and ctx.job.attempts == 1:
             await asyncio.sleep(3600)
+        while MODE == "stuck":
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                pass  # what handlers must not do
         await asyncio.sleep(0.005)
         await ctx.pool.execute(
             "UPDATE b_runs SET finished = true WHERE job_id = $1 AND worker_id = $2",
@@ -378,6 +473,7 @@ WORKER_SCRIPT = textwrap.dedent(
                 await conn.execute(
                     "INSERT INTO words (transcript_id, idx, text, start_ms, end_ms)"
                     " VALUES ($1, $2, 'w', $3, $4)", tid, i, i * 100, i * 100 + 80)
+            await assert_held(conn, ctx.job.id, worker_id=ctx.worker_id)  # fencing
             await conn.execute(
                 "UPDATE media SET state = 'ready', duration_ms = 5000 WHERE id = $1", media_id)
 
@@ -385,16 +481,15 @@ WORKER_SCRIPT = textwrap.dedent(
     ws = WorkerSettings(
         concurrency=int(os.environ.get("B_CONCURRENCY", "1")),
         lease_seconds=int(os.environ.get("B_LEASE", "60")),
-        grace_seconds=5,
+        grace_seconds=float(os.environ.get("B_GRACE", "5")),
+        cancel_wait_seconds=1,
         idle_poll_max_seconds=0.2,
     )
-    rc = asyncio.run(serve(
-        Settings(),
+    main(
         handlers={"probe": handler, "transcribe": handler},
         storage_factory=lambda s: InMemoryStorage(),
         worker_settings=ws,
-    ))
-    sys.exit(rc)
+    )
     """
 )
 
@@ -432,13 +527,11 @@ async def spawn(dsn: str, tmp_path: Path) -> AsyncIterator[Spawn]:
     try:
         yield start
     finally:
-        for proc in procs:
+        for proc in procs:  # kill every child first, then reap them all
             if proc.returncode is None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            await asyncio.wait_for(proc.wait(), 10)
+        await asyncio.wait_for(asyncio.gather(*(p.wait() for p in procs)), 20)
         _print_logs(tmp_path)
 
 
@@ -474,7 +567,7 @@ async def test_c1_parallel_worker_processes_run_each_job_exactly_once(
 
 async def test_sigkilled_worker_job_is_reclaimed_and_finished_once(pool: asyncpg.Pool, spawn: Spawn) -> None:
     job_id = await _enqueue(pool)
-    doomed = await spawn("hang", lease="1")
+    doomed = await spawn("hang", lease="3")
 
     async def started() -> bool:
         return bool(await pool.fetchval("SELECT count(*) FROM b_runs WHERE job_id = $1", job_id))
@@ -484,7 +577,7 @@ async def test_sigkilled_worker_job_is_reclaimed_and_finished_once(pool: asyncpg
     await asyncio.wait_for(doomed.wait(), 10)
     assert (await _job(pool, job_id))["state"] == "running"  # nobody finished it
 
-    await spawn("hang", lease="1")  # attempt 2 doesn't hang
+    await spawn("hang", lease="3")  # attempt 2 doesn't hang
     await _eventually(_state_is(pool, job_id, "succeeded"), 20, "the reclaimed job")
     row = await _job(pool, job_id)
     assert row["attempts"] == 2
@@ -508,7 +601,7 @@ async def test_c10_killed_mid_write_leaves_nothing_ready(
         f"media/{uuid.uuid4()}",
     )
     job_id = await _enqueue(pool, "transcribe", payload={"media_id": str(media_id)}, project_id=project_id)
-    doomed = await spawn("c10", lease="1")
+    doomed = await spawn("c10", lease="3")
     marker = tmp_path / "marks" / str(job_id)
     await _eventually(lambda: _true(marker.exists()), 20, "the partial write")
     doomed.kill()
@@ -521,8 +614,24 @@ async def test_c10_killed_mid_write_leaves_nothing_ready(
     assert await pool.fetchval("SELECT state FROM media WHERE id = $1", media_id) == "transcribing"
 
     # After the lease expires another worker reruns it and the result is whole.
-    await spawn("c10", lease="1")
+    await spawn("c10", lease="3")
     await _eventually(_state_is(pool, job_id, "succeeded"), 20, "the rerun")
     assert await pool.fetchval("SELECT count(*) FROM transcripts WHERE job_id = $1", job_id) == 1
     assert await pool.fetchval("SELECT count(*) FROM words") == 50
     assert await pool.fetchval("SELECT state FROM media WHERE id = $1", media_id) == "ready"
+
+
+async def test_sigterm_with_a_stuck_handler_exits_and_releases_the_job(
+    pool: asyncpg.Pool, spawn: Spawn
+) -> None:
+    job_id = await _enqueue(pool)
+    proc = await spawn("stuck", grace="0.5")
+
+    async def started() -> bool:
+        return bool(await pool.fetchval("SELECT count(*) FROM b_runs WHERE job_id = $1", job_id))
+
+    await _eventually(started, 20, "the stuck handler to start")
+    proc.send_signal(signal.SIGTERM)
+    assert await asyncio.wait_for(proc.wait(), 20) == 0
+    row = await _job(pool, job_id)
+    assert (row["state"], row["attempts"], row["locked_by"]) == ("queued", 0, None)

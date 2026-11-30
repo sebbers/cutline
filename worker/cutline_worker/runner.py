@@ -14,19 +14,27 @@ query every few seconds.
 
 How a job runs. Each claim gets its own fencing id (`locked_by`), so a stale run can
 never complete or fail a job that was reclaimed, even by this same process. While
-the handler runs, a background task heartbeats every lease/3. If a heartbeat finds
-the lease gone (another worker reclaimed the job), or the heartbeats keep failing
-for a whole lease, the handler is cancelled and its result is discarded. A handler
-that raises PermanentJobError dead-letters the job; any other exception is a retry
-with backoff (see cutline_core.queue). Nothing a handler does can crash the loop.
+the handler runs, a watchdog task heartbeats every lease/3; each heartbeat
+(acquire, UPDATE, release) is bounded by one timeout so a network partition can't
+hang it. The handler is cancelled, and its result discarded, as soon as a heartbeat
+finds the job owned by someone else, or at the latest at
+`send time of the last successful heartbeat + 0.75 x lease`: before the lease can
+expire and another worker can reclaim the job. For the last word, handlers call
+`queue.assert_held` inside their final commit transaction. A handler that raises
+PermanentJobError dead-letters the job; any other exception is a retry with
+backoff (see cutline_core.queue). Nothing a handler raises can crash the loop.
 
 Shutdown. SIGTERM or SIGINT stops claiming at once. Running jobs get
 `grace_seconds` (30 s by default) to finish; a second signal ends the grace period
-early. Jobs still running after that are cancelled and left as they are: "running"
-with a lease that is no longer renewed. Once the lease expires, any worker reclaims
-the job and runs it again (that counts as an attempt), which is why handlers must be
+early. Jobs still running after that are cancelled and released: put back to
+"queued", due now, with the attempt not counted, so a deploy neither burns an
+attempt nor delays the rerun by a whole lease. A handler that ignores cancellation
+gets `_CANCEL_WAIT_SECONDS` more; then its job is released anyway and the process
+exits without it (its open transaction rolls back when the connection drops).
+Handlers must therefore not block the event loop and must not swallow
+CancelledError. After a SIGKILL nothing is released: the lease expires and any
+worker reclaims the job (that counts as an attempt), which is why handlers must be
 idempotent (C2) and must not mark anything ready before it is fully written (C10).
-A SIGKILL takes the same path minus the grace period.
 
 Nothing here imports faster-whisper; transcription code loads it lazily.
 """
@@ -42,7 +50,7 @@ import signal
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import Callable, Mapping
 from typing import cast
 
 import asyncpg
@@ -58,11 +66,13 @@ from cutline_core.queue import (
     ClaimedJob,
     Handler,
     JobContext,
+    LeaseLostError,
     PermanentJobError,
     claim,
     complete,
     fail,
     heartbeat,
+    release,
 )
 from cutline_core.settings import Settings, get_settings
 from cutline_core.storage import Storage
@@ -72,6 +82,10 @@ log = logging.getLogger("cutline_worker")
 StorageFactory = Callable[[Settings], Storage]
 
 _IDLE_POLL_MIN_SECONDS = 0.05
+# The handler is cancelled this far into a lease that hasn't been renewed.
+_LEASE_SAFETY_FRACTION = 0.75
+# How long cancelled handlers get to unwind at shutdown before the worker gives up on them.
+_CANCEL_WAIT_SECONDS = 5.0
 _LISTEN_RETRY_SECONDS = 5.0
 
 
@@ -85,6 +99,7 @@ class WorkerSettings(BaseSettings):
     lease_seconds: int = Field(default=DEFAULT_LEASE_SECONDS, ge=1)
     grace_seconds: float = Field(default=30.0, ge=0)
     idle_poll_max_seconds: float = Field(default=5.0, gt=0)
+    cancel_wait_seconds: float = Field(default=_CANCEL_WAIT_SECONDS, ge=0)
 
 
 def s3_storage(settings: Settings) -> Storage:
@@ -95,12 +110,6 @@ def s3_storage(settings: Settings) -> Storage:
     if cls is None:
         raise RuntimeError("cutline_core.storage_s3.S3Storage is not available")
     return cast(Storage, cls(settings))
-
-
-@contextlib.asynccontextmanager
-async def _acquire(pool: asyncpg.Pool) -> AsyncIterator[asyncpg.Connection]:
-    async with pool.acquire() as proxy:
-        yield cast(asyncpg.Connection, proxy)
 
 
 class Worker:
@@ -118,6 +127,8 @@ class Worker:
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         grace_seconds: float = 30.0,
         idle_poll_max_seconds: float = 5.0,
+        idle_poll_min_seconds: float = _IDLE_POLL_MIN_SECONDS,
+        cancel_wait_seconds: float = _CANCEL_WAIT_SECONDS,
         name: str | None = None,
     ) -> None:
         if concurrency < 1:
@@ -131,9 +142,12 @@ class Worker:
         self.lease_seconds = lease_seconds
         self.grace_seconds = grace_seconds
         self.idle_poll_max_seconds = idle_poll_max_seconds
+        self.idle_poll_min_seconds = min(idle_poll_min_seconds, idle_poll_max_seconds)
+        self.cancel_wait_seconds = cancel_wait_seconds
         self.name = name or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._claims = 0
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: dict[asyncio.Task[None], tuple[ClaimedJob, str]] = {}
+        self.abandoned = 0  # handlers that ignored cancellation at shutdown
         self._wake = asyncio.Event()
         self._stopping = False
         self._force = asyncio.Event()
@@ -169,7 +183,7 @@ class Worker:
             log.error("no job handlers registered; nothing to do")
             return
         log.info("worker %s: kinds=%s concurrency=%d", self.name, ",".join(kinds), self.concurrency)
-        backoff = _IDLE_POLL_MIN_SECONDS
+        backoff = self.idle_poll_min_seconds
         try:
             await self._ensure_listening()
             while not self._stopping:
@@ -182,7 +196,7 @@ class Worker:
                 claimed = await self._claim(kinds)
                 if claimed is not None:
                     self._start(*claimed)
-                    backoff = _IDLE_POLL_MIN_SECONDS
+                    backoff = self.idle_poll_min_seconds
                     continue
                 await self._ensure_listening()
                 with contextlib.suppress(TimeoutError):
@@ -193,23 +207,25 @@ class Worker:
             await self._close_listener()
             log.info("worker %s stopped", self.name)
 
-    async def _claim(self, kinds: list[JobKind]) -> tuple[ClaimedJob, str] | None:
+    async def _claim(self, kinds: list[JobKind]) -> tuple[ClaimedJob, str, float] | None:
         self._claims += 1
         worker_id = f"{self.name}:{self._claims}"
+        # The lease starts no earlier than this, so it is safe to count from here.
+        sent = asyncio.get_running_loop().time()
         try:
-            async with _acquire(self.pool) as conn:
+            async with self.pool.acquire() as conn:
                 job = await claim(conn, worker_id=worker_id, kinds=kinds, lease_seconds=self.lease_seconds)
         except Exception:
             log.exception("claim failed; backing off")
             return None
-        return None if job is None else (job, worker_id)
+        return None if job is None else (job, worker_id, sent)
 
-    def _start(self, job: ClaimedJob, worker_id: str) -> None:
-        task = asyncio.create_task(self._execute(job, worker_id), name=f"job-{job.id}")
-        self._tasks.add(task)
+    def _start(self, job: ClaimedJob, worker_id: str, leased_at: float) -> None:
+        task = asyncio.create_task(self._execute(job, worker_id, leased_at), name=f"job-{job.id}")
+        self._tasks[task] = (job, worker_id)
 
         def done(t: asyncio.Task[None]) -> None:
-            self._tasks.discard(t)
+            self._tasks.pop(t, None)
             self._wake.set()
 
         task.add_done_callback(done)
@@ -230,19 +246,27 @@ class Worker:
                     )
             finally:
                 force.cancel()
-        leftover = list(self._tasks)
-        if leftover:
-            log.warning(
-                "cancelling %d unfinished job(s); their leases will expire and they will be reclaimed",
-                len(leftover),
+        leftover = dict(self._tasks)
+        if not leftover:
+            return
+        log.warning("cancelling %d unfinished job(s) and handing them back to the queue", len(leftover))
+        for task in leftover:
+            task.cancel()  # _execute releases each job as it unwinds
+        _, stuck = await asyncio.wait(leftover, timeout=self.cancel_wait_seconds)
+        if stuck:
+            self.abandoned = len(stuck)
+            log.error(
+                "%d handler(s) ignored cancellation for %.0f s; releasing their jobs and exiting anyway",
+                len(stuck),
+                self.cancel_wait_seconds,
             )
-            for task in leftover:
-                task.cancel()
-            await asyncio.gather(*leftover, return_exceptions=True)
+            for task in stuck:
+                job, worker_id = leftover[task]
+                await self._release(job, worker_id)
 
     # --- one job ---------------------------------------------------------------------
 
-    async def _execute(self, job: ClaimedJob, worker_id: str) -> None:
+    async def _execute(self, job: ClaimedJob, worker_id: str, leased_at: float) -> None:
         handler = self.handlers[job.kind]
         ctx = JobContext(
             job=job, pool=self.pool, storage=self.storage, settings=self.settings, worker_id=worker_id
@@ -254,7 +278,9 @@ class Worker:
 
         work = asyncio.create_task(call_handler(), name=f"handler-{job.id}")
         lost = asyncio.Event()
-        beat = asyncio.create_task(self._heartbeat(job, worker_id, work, lost), name=f"heartbeat-{job.id}")
+        watchdog = asyncio.create_task(
+            self._watchdog(job, worker_id, leased_at, work, lost), name=f"watchdog-{job.id}"
+        )
         try:
             try:
                 await work
@@ -262,7 +288,12 @@ class Worker:
                 if lost.is_set() and not _cancelling():
                     log.warning("job %s: lease lost, handler cancelled; result discarded", job.id)
                     return
+                # Shutdown: hand the job back rather than leave it to its lease.
+                await self._release(job, worker_id)
                 raise
+            except LeaseLostError as exc:
+                log.warning("job %s: %s; result discarded", job.id, exc)
+                return
             except PermanentJobError as exc:
                 log.warning("job %s failed permanently: %s", job.id, exc)
                 await self._record_failure(job, worker_id, _describe(exc), permanent=True)
@@ -273,39 +304,57 @@ class Worker:
                 return
             await self._record_success(job, worker_id)
         finally:
-            beat.cancel()
+            watchdog.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await beat
+                await watchdog
 
-    async def _heartbeat(
-        self, job: ClaimedJob, worker_id: str, work: asyncio.Task[None], lost: asyncio.Event
+    async def _watchdog(
+        self,
+        job: ClaimedJob,
+        worker_id: str,
+        leased_at: float,
+        work: asyncio.Task[None],
+        lost: asyncio.Event,
     ) -> None:
+        """Heartbeat every lease/3; cancel the handler before an unrenewed lease can expire."""
         loop = asyncio.get_running_loop()
         interval = self.lease_seconds / 3
-        last_ok = loop.time()
+        safe_for = self.lease_seconds * _LEASE_SAFETY_FRACTION
+        deadline = leased_at + safe_for
+        next_beat = leased_at + interval
+        reason = "the heartbeats stopped getting through"
         while not work.done():
-            await asyncio.sleep(interval)
-            held: bool | None
-            try:
-                async with _acquire(self.pool) as conn:
-                    held = await asyncio.wait_for(
-                        heartbeat(conn, job.id, worker_id=worker_id, lease_seconds=self.lease_seconds),
-                        timeout=interval,
-                    )
-            except Exception as exc:
-                log.warning("job %s: heartbeat failed: %s", job.id, exc)
-                held = None
-            if held:
-                last_ok = loop.time()
+            now = loop.time()
+            if now >= deadline:
+                break
+            if now < next_beat:
+                await asyncio.sleep(min(next_beat, deadline) - now)
                 continue
-            if held is False or loop.time() - last_ok >= self.lease_seconds:
-                lost.set()
-                work.cancel()
-                return
+            sent = loop.time()
+            held: bool | None = None
+            try:
+                async with asyncio.timeout(max(0.0, min(interval, deadline - sent))):
+                    async with self.pool.acquire() as conn:
+                        held = await heartbeat(
+                            conn, job.id, worker_id=worker_id, lease_seconds=self.lease_seconds
+                        )
+            except Exception as exc:  # including TimeoutError
+                log.warning("job %s: heartbeat failed: %s", job.id, _describe(exc))
+            next_beat = sent + interval
+            if held is True:
+                deadline = sent + safe_for
+            elif held is False:
+                reason = "another worker holds it now"
+                break
+        else:
+            return  # the handler finished
+        log.warning("job %s: cancelling the handler: %s", job.id, reason)
+        lost.set()
+        work.cancel()
 
     async def _record_success(self, job: ClaimedJob, worker_id: str) -> None:
         try:
-            async with _acquire(self.pool) as conn:
+            async with self.pool.acquire() as conn:
                 done = await complete(conn, job.id, worker_id=worker_id)
         except Exception:
             log.exception("job %s: could not mark it succeeded; it will be reclaimed", job.id)
@@ -317,10 +366,21 @@ class Worker:
 
     async def _record_failure(self, job: ClaimedJob, worker_id: str, error: str, *, permanent: bool) -> None:
         try:
-            async with _acquire(self.pool) as conn:
+            async with self.pool.acquire() as conn:
                 await fail(conn, job.id, worker_id=worker_id, error=error, permanent=permanent)
         except Exception:
             log.exception("job %s: could not record the failure; it will be reclaimed", job.id)
+
+    async def _release(self, job: ClaimedJob, worker_id: str) -> None:
+        try:
+            async with asyncio.timeout(5):
+                async with self.pool.acquire() as conn:
+                    released = await release(conn, job.id, worker_id=worker_id)
+        except Exception as exc:
+            log.warning("job %s: could not release it (%s); its lease will expire", job.id, _describe(exc))
+            return
+        if released:
+            log.info("job %s released back to the queue", job.id)
 
     # --- LISTEN wake-ups -------------------------------------------------------------
 
@@ -410,6 +470,7 @@ async def serve(
         lease_seconds=ws.lease_seconds,
         grace_seconds=ws.grace_seconds,
         idle_poll_max_seconds=ws.idle_poll_max_seconds,
+        cancel_wait_seconds=ws.cancel_wait_seconds,
     )
     loop = asyncio.get_running_loop()
     signals = (signal.SIGTERM, signal.SIGINT) if install_signal_handlers else ()
@@ -420,7 +481,10 @@ async def serve(
     finally:
         for sig in signals:
             loop.remove_signal_handler(sig)
-        await pool.close()
+        if worker.abandoned:
+            pool.terminate()  # a stuck handler may never give its connection back
+        else:
+            await pool.close()
     return 0
 
 
@@ -439,9 +503,29 @@ async def run(settings: Settings | None = None) -> int:
     return 0
 
 
-def main() -> None:
+def main(
+    *,
+    handlers: Mapping[JobKind, Handler] | None = None,
+    storage_factory: StorageFactory | None = None,
+    worker_settings: WorkerSettings | None = None,
+) -> None:
+    """Process entry point (`python -m cutline_worker`). Arguments are for tests."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    sys.exit(asyncio.run(serve()))
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    code = loop.run_until_complete(
+        serve(handlers=handlers, storage_factory=storage_factory, worker_settings=worker_settings)
+    )
+    # asyncio.run() would wait forever for a handler that ignores cancellation, so
+    # exit without it; its uncommitted work rolls back when the connection drops.
+    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+    if pending:
+        log.error("exiting with %d task(s) still running", len(pending))
+        logging.shutdown()
+        os._exit(code)
+    loop.run_until_complete(loop.shutdown_asyncgens())
+    loop.close()
+    sys.exit(code)
 
 
 if __name__ == "__main__":

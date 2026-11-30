@@ -10,9 +10,16 @@ import { uploadMedia, type UploadProgress } from "./uploadMedia";
 
 export type UploadState =
   | { phase: "idle"; error: string | null }
-  | { phase: "uploading"; fileName: string; progress: UploadProgress; retries: number; finishing: boolean }
-  | { phase: "cancelled"; fileName: string }
-  | { phase: "failed"; fileName: string; message: string };
+  | { phase: "uploading"; fileName: string; progress: UploadProgress; retries: number; completing: boolean }
+  /** Cancelled or failed. The only way on is "Start over", which frees the project first. */
+  | {
+      phase: "stopped";
+      fileName: string;
+      mediaId: string | null;
+      cancelled: boolean;
+      message: string;
+      startingOver: boolean;
+    };
 
 function uploadErrorMessage(error: unknown): string {
   if (error instanceof ApiError && error.status === 409) {
@@ -61,12 +68,13 @@ export function useUpload(projectId: string, onUploaded: (result: UploadComplete
       const abort = new AbortController();
       controller.current = abort;
       const fileName = file.name;
+      let mediaId: string | null = null;
       setState({
         phase: "uploading",
         fileName,
         progress: { sentBytes: 0, totalBytes: file.size, fraction: 0 },
         retries: 0,
-        finishing: false,
+        completing: false,
       });
       const patch = (next: Partial<Extract<UploadState, { phase: "uploading" }>>) => {
         setState((s) => (s.phase === "uploading" ? { ...s, ...next } : s));
@@ -75,16 +83,23 @@ export function useUpload(projectId: string, onUploaded: (result: UploadComplete
       uploadMedia({
         api: services.api,
         putPart: services.putPart,
+        abortUpload: services.abortUpload,
         projectId,
         file,
         mime: check.mime,
         signal: abort.signal,
         ...services.upload,
+        onInit: (init) => {
+          mediaId = init.media_id;
+        },
         onProgress: (progress) => {
-          patch({ progress, finishing: progress.fraction >= 1 });
+          patch({ progress });
         },
         onRetry: () => {
           setState((s) => (s.phase === "uploading" ? { ...s, retries: s.retries + 1 } : s));
+        },
+        onCompleting: () => {
+          patch({ completing: true });
         },
       }).then(
         (result) => {
@@ -93,11 +108,15 @@ export function useUpload(projectId: string, onUploaded: (result: UploadComplete
         },
         (error: unknown) => {
           controller.current = null;
-          if (isAbortError(error)) {
-            setState({ phase: "cancelled", fileName });
-          } else {
-            setState({ phase: "failed", fileName, message: uploadErrorMessage(error) });
-          }
+          const cancelled = isAbortError(error);
+          setState({
+            phase: "stopped",
+            fileName,
+            mediaId,
+            cancelled,
+            message: cancelled ? `Upload of ${fileName} cancelled.` : uploadErrorMessage(error),
+            startingOver: false,
+          });
         },
       );
     },
@@ -108,9 +127,26 @@ export function useUpload(projectId: string, onUploaded: (result: UploadComplete
     controller.current?.abort();
   }, []);
 
-  const reset = useCallback(() => {
-    setState({ phase: "idle", error: null });
+  /** Free the project on the server (if an upload was started), then show the picker. */
+  const startOver = useCallback(async () => {
+    if (state.phase !== "stopped" || state.startingOver) return;
+    const { mediaId } = state;
+    setState({ ...state, startingOver: true });
+    try {
+      if (mediaId !== null) await services.abortUpload(mediaId);
+      setState({ phase: "idle", error: null });
+    } catch (error) {
+      setState({
+        ...state,
+        startingOver: false,
+        message: `Couldn't reset the upload: ${describeError(error)}`,
+      });
+    }
+  }, [services, state]);
+
+  const clearError = useCallback(() => {
+    setState((s) => (s.phase === "idle" ? { phase: "idle", error: null } : s));
   }, []);
 
-  return { state, start, cancel, reset };
+  return { state, start, cancel, startOver, clearError };
 }

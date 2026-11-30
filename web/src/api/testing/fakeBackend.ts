@@ -9,6 +9,8 @@ import type { Job, Media, Project, User } from "../types";
 import { contractHttp, errorBody } from "./contractHttp";
 
 export const STORAGE_ORIGIN = "https://storage.test";
+/** A token shaped like a real one (the verify page refuses anything under 16 characters). */
+export const GOOD_TOKEN = "good-token-0123456789abcdef";
 
 let counter = 0;
 function uuid(): string {
@@ -71,6 +73,8 @@ export interface FakeUpload {
   attempts: Map<number, number>;
   /** part number → bytes received in the last successful PUT */
   received: Map<number, number>;
+  /** part number → every URL a PUT was sent to, in order */
+  putUrls: Map<number, string[]>;
   completedWith?: { etag: string; part_number: number }[];
 }
 
@@ -85,19 +89,46 @@ export interface FakeState {
   jobs: Map<string, Job>;
   uploads: Map<string, FakeUpload>;
   partSize: number;
-  /** part number → how many of its PUTs should fail with a 500 before one succeeds */
+  /** part number → how many of its PUTs should fail before one succeeds */
   failPart: Map<number, number>;
+  /** part number → the status those failures answer with (default 500) */
+  failStatus: Map<number, number>;
   /** Delay before each part PUT answers, in ms (lets cancel tests catch requests in flight). */
   partDelayMs: number;
+  /** part number → delay for that part, overriding partDelayMs */
+  partDelay: Map<number, number>;
+  /** part number → how many of its PUTs never answer (until the client gives up) */
+  hangPart: Map<number, number>;
+  /** part number → how many part-URL requests including it should fail with a 500 */
+  failUrls: Map<number, number>;
+  /** expires_at sent with part URLs */
+  urlExpiresAt: string;
+  /** Called as each part PUT arrives. */
+  onPut?: (partNumber: number, attempt: number) => void;
   /** Count of requests per "METHOD path-template" for assertions. */
   calls: Map<string, number>;
+}
+
+/** Resolve after `ms`, or as soon as the request is aborted. */
+function wait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
 }
 
 export function createFakeBackend(initial: Partial<FakeState> = {}) {
   const state: FakeState = {
     signedIn: true,
     user: makeUser(),
-    validTokens: new Set(["good-token"]),
+    validTokens: new Set([GOOD_TOKEN]),
     magicLinkEmails: [],
     projects: [],
     media: new Map(),
@@ -105,9 +136,26 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
     uploads: new Map(),
     partSize: 8 * 1024 * 1024,
     failPart: new Map(),
+    failStatus: new Map(),
     partDelayMs: 0,
+    partDelay: new Map(),
+    hangPart: new Map(),
+    failUrls: new Map(),
+    urlExpiresAt: "2099-01-01T00:00:00Z",
     calls: new Map(),
     ...initial,
+  };
+
+  let urlSeq = 0;
+  /** An upload takes parts and complete only while its media is still uploading. */
+  const uploadOpen = (upload: FakeUpload) =>
+    state.media.get(upload.mediaId)?.state === "uploading" && upload.completedWith === undefined;
+  /** Decrement a per-part counter; true if it was positive. */
+  const take = (counter: Map<number, number>, key: number) => {
+    const left = counter.get(key) ?? 0;
+    if (left <= 0) return false;
+    counter.set(key, left - 1);
+    return true;
   };
 
   const count = (key: string) => state.calls.set(key, (state.calls.get(key) ?? 0) + 1);
@@ -131,6 +179,7 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       return reply(202, { ok: true });
     }),
     contractHttp("post", "/v1/auth/verify", ({ body, reply }) => {
+      count("POST /v1/auth/verify");
       if (!state.validTokens.delete(body.token)) return reply(400);
       state.signedIn = true;
       return reply(200, { user: state.user, expires_at: "2026-12-29T12:00:00Z" });
@@ -208,6 +257,7 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
         partCount,
         attempts: new Map(),
         received: new Map(),
+        putUrls: new Map(),
       });
       return reply(201, {
         media_id: media.id,
@@ -220,20 +270,27 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
     contractHttp("post", "/v1/media/{media_id}/upload/parts", ({ params, body, reply }) => {
       count("POST /v1/media/{media_id}/upload/parts");
       if (!state.signedIn) return reply(401, unauthorized());
-      if (!state.uploads.has(params.media_id)) return reply(404, notFound());
+      const upload = state.uploads.get(params.media_id);
+      if (!upload) return reply(404, notFound());
+      if (!uploadOpen(upload)) return reply(409);
+      if (body.part_numbers.some((n) => take(state.failUrls, n))) {
+        return reply(501, errorBody("internal", "Signing failed"));
+      }
       return reply(200, {
-        expires_at: "2026-11-29T13:00:00Z",
-        parts: body.part_numbers.map((n) => ({
-          part_number: n,
-          url: `${STORAGE_ORIGIN}/bucket/${params.media_id}?partNumber=${n}&sig=abc`,
-        })),
+        expires_at: state.urlExpiresAt,
+        parts: body.part_numbers.map((n) => {
+          urlSeq += 1; // every URL is unique, like a fresh signature
+          return { part_number: n, url: `${STORAGE_ORIGIN}/bucket/${params.media_id}?partNumber=${n}&sig=${urlSeq}` };
+        }),
       });
     }),
     contractHttp("post", "/v1/media/{media_id}/upload/complete", ({ params, body, reply }) => {
+      count("POST /v1/media/{media_id}/upload/complete");
       if (!state.signedIn) return reply(401, unauthorized());
       const upload = state.uploads.get(params.media_id);
       const media = state.media.get(params.media_id);
       if (!upload || !media) return reply(404, notFound());
+      if (!uploadOpen(upload)) return reply(409);
       upload.completedWith = body.parts;
       media.state = "uploaded";
       const project = state.projects.find((p) => p.id === upload.projectId);
@@ -252,15 +309,21 @@ export function createFakeBackend(initial: Partial<FakeState> = {}) {
       const mediaId = String(params.mediaId);
       const upload = state.uploads.get(mediaId);
       if (!upload) return new HttpResponse(null, { status: 404, headers: cors });
-      upload.attempts.set(partNumber, (upload.attempts.get(partNumber) ?? 0) + 1);
+      const attempt = (upload.attempts.get(partNumber) ?? 0) + 1;
+      upload.attempts.set(partNumber, attempt);
+      upload.putUrls.set(partNumber, [...(upload.putUrls.get(partNumber) ?? []), request.url]);
+      state.onPut?.(partNumber, attempt);
       const bytes = (await request.arrayBuffer()).byteLength;
-      if (state.partDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, state.partDelayMs));
+      if (take(state.hangPart, partNumber)) {
+        // Never answers; the client's stall watchdog has to give up. Capped so tests can't leak.
+        await wait(10_000, request.signal);
+        return new HttpResponse(null, { status: 504, headers: cors });
       }
-      const failures = state.failPart.get(partNumber) ?? 0;
-      if (failures > 0) {
-        state.failPart.set(partNumber, failures - 1);
-        return new HttpResponse("InternalError", { status: 500, headers: cors });
+      const delay = state.partDelay.get(partNumber) ?? state.partDelayMs;
+      if (delay > 0) await wait(delay, request.signal);
+      if (take(state.failPart, partNumber)) {
+        const status = state.failStatus.get(partNumber) ?? 500;
+        return new HttpResponse(status === 403 ? "SignatureDoesNotMatch" : "InternalError", { status, headers: cors });
       }
       upload.received.set(partNumber, bytes);
       return new HttpResponse(null, {

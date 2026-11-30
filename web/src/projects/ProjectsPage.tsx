@@ -1,7 +1,8 @@
-import { useId, useRef, useState, type SubmitEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type SubmitEvent } from "react";
 import { useNavigate } from "react-router";
 
 import { describeError } from "../api/errors";
+import { focusOnMount } from "../app/focus";
 import { ProjectRow } from "./ProjectRow";
 import styles from "./ProjectsPage.module.css";
 import { useProjects } from "./useProjects";
@@ -18,6 +19,31 @@ export function ProjectsPage() {
   const inputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
   const createErrorId = useId();
+  const listRef = useRef<HTMLUListElement>(null);
+  // Where focus goes once a deleted row is gone: the next row's link, or the create field.
+  const focusAfterDelete = useRef<string | null>(null);
+
+  const items = state.status === "ready" ? state.items : null;
+  useEffect(() => {
+    const target = focusAfterDelete.current;
+    if (target === null || items === null) return;
+    focusAfterDelete.current = null;
+    const link = [...(listRef.current?.querySelectorAll<HTMLElement>("[data-project-link]") ?? [])].find(
+      (el) => el.dataset.projectLink === target,
+    );
+    (link ?? inputRef.current)?.focus();
+  }, [items]);
+
+  const removeAndRefocus = useCallback(
+    async (id: string) => {
+      const list = items ?? [];
+      const index = list.findIndex((p) => p.id === id);
+      const next = list[index + 1] ?? list[index - 1];
+      await remove(id);
+      focusAfterDelete.current = next?.id ?? "create";
+    },
+    [items, remove],
+  );
 
   const submit = async (event: SubmitEvent) => {
     event.preventDefault();
@@ -43,7 +69,9 @@ export function ProjectsPage() {
     <div className={styles.page}>
       <div className={styles.header}>
         <div className={styles.heading}>
-          <h1>Projects</h1>
+          <h1 ref={focusOnMount} tabIndex={-1}>
+            Projects
+          </h1>
           <p className="muted">Each project holds one recording and its edit.</p>
         </div>
         <form className={styles.create} onSubmit={(e) => void submit(e)} noValidate>
@@ -119,9 +147,9 @@ export function ProjectsPage() {
               {listError}
             </p>
           )}
-          <ul className={styles.list} aria-label="Your projects">
+          <ul ref={listRef} className={styles.list} aria-label="Your projects">
             {state.items.map((project) => (
-              <ProjectRow key={project.id} project={project} onRename={rename} onDelete={remove} />
+              <ProjectRow key={project.id} project={project} onRename={rename} onDelete={removeAndRefocus} />
             ))}
           </ul>
           {state.nextCursor !== null && (

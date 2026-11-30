@@ -7,18 +7,32 @@ import { createContext, useContext, type ReactNode } from "react";
 import { createApi, type Api } from "../api/client";
 import type { BackoffOptions } from "../upload/plan";
 import { xhrPutPart, type PutPart } from "../upload/putPart";
+import type { AbortUpload } from "../upload/uploadMedia";
 import { browserEventSource, type EventSourceFactory } from "../projects/live/mediaFeed";
 
 export interface Services {
   api: Api;
   createEventSource: EventSourceFactory;
   putPart: PutPart;
+  /** Drops an unfinished upload on the server so the project can take a new one. */
+  abortUpload: AbortUpload;
   upload?: { concurrency?: number; retries?: number; backoff?: BackoffOptions };
   feed?: { staleMs?: number; pollMs?: number; reconnectMs?: number };
 }
 
+/**
+ * MERGE: the abort-upload endpoint isn't in this branch's contract yet. At the merge, replace
+ * this stub with a call through the generated client (see the Track D report).
+ */
+export const noopAbortUpload: AbortUpload = () => Promise.resolve();
+
 export function createBrowserServices(): Services {
-  return { api: createApi(), createEventSource: browserEventSource, putPart: xhrPutPart };
+  return {
+    api: createApi(),
+    createEventSource: browserEventSource,
+    putPart: xhrPutPart,
+    abortUpload: noopAbortUpload,
+  };
 }
 
 const ServicesContext = createContext<Services | null>(null);

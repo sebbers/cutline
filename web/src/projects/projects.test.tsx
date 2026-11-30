@@ -132,6 +132,32 @@ describe("projects CRUD", () => {
     expect(state.projects.map((p) => p.title)).toEqual(["Keep me"]);
   });
 
+  it("moves focus to the next row after a delete, and to the create field after the last", async () => {
+    fake.reset({ projects: [makeProject({ title: "First" }), makeProject({ title: "Second" })] });
+    const { user } = renderApp("/");
+    await user.click(await screen.findByRole("button", { name: "Delete First" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("link", { name: "Second" }));
+    });
+    await user.click(screen.getByRole("button", { name: "Delete Second" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("New project title"));
+    });
+  });
+
+  it("links a rename error to its input", async () => {
+    fake.reset({ projects: [makeProject({ title: "Draft" })] });
+    const { user } = renderApp("/");
+    await user.click(await screen.findByRole("button", { name: "Rename Draft" }));
+    await user.clear(screen.getByLabelText("Project title"));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const input = screen.getByLabelText("Project title");
+    const describedBy = input.getAttribute("aria-describedby") ?? "";
+    expect(document.getElementById(describedBy)?.textContent).toBe("A title can't be empty.");
+  });
+
   it("shows the server's message when a delete fails", async () => {
     const project = makeProject({ title: "Gone" });
     fake.reset({ projects: [project] });
@@ -144,6 +170,19 @@ describe("projects CRUD", () => {
     await user.click(await screen.findByRole("button", { name: "Delete Gone" }));
     await user.click(screen.getByRole("button", { name: "Delete" }));
     expect((await screen.findByRole("alert")).textContent).toBe("That project no longer exists.");
+  });
+});
+
+describe("focus on navigation", () => {
+  it("moves focus to the main heading after a route change", async () => {
+    const project = makeProject({ title: "Season two" });
+    fake.reset({ projects: [project] });
+    const { user } = renderApp("/");
+    const projectsHeading = await screen.findByRole("heading", { name: "Projects" });
+    expect(document.activeElement).toBe(projectsHeading);
+    await user.click(await screen.findByRole("link", { name: "Season two" }));
+    const heading = await screen.findByRole("heading", { level: 1, name: "Season two" });
+    expect(document.activeElement).toBe(heading);
   });
 });
 

@@ -33,6 +33,7 @@ export function ProjectRow({ project, onRename, onDelete }: Props) {
   const restoreFocus = useRef<"rename" | "delete" | null>(null);
   const inputId = useId();
   const confirmId = useId();
+  const errorId = useId();
   const state = mediaStateLabel(project.media_state);
 
   // Move focus with the mode so keyboard users never lose their place.
@@ -110,6 +111,7 @@ export function ProjectRow({ project, onRename, onDelete }: Props) {
               setDraft(e.target.value);
             }}
             aria-invalid={error !== null}
+            aria-describedby={error !== null ? errorId : undefined}
           />
           <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
             Save
@@ -127,7 +129,7 @@ export function ProjectRow({ project, onRename, onDelete }: Props) {
       ) : (
         <>
           <div className={styles.rowMain}>
-            <Link to={`/projects/${project.id}`} className={styles.title}>
+            <Link to={`/projects/${project.id}`} className={styles.title} data-project-link={project.id}>
               {project.title}
             </Link>
             <div className={styles.meta}>
@@ -191,7 +193,7 @@ export function ProjectRow({ project, onRename, onDelete }: Props) {
         </>
       )}
       {error !== null && (
-        <p className={`notice notice-error ${styles.rowError}`} role="alert">
+        <p id={errorId} className={`notice notice-error ${styles.rowError}`} role="alert">
           {error}
         </p>
       )}

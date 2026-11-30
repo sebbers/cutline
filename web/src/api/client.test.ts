@@ -101,14 +101,21 @@ describe("api client", () => {
   });
 
   it("rethrows an abort as-is", async () => {
-    server.use(contractHttp("get", "/v1/auth/me", async ({ reply }) => {
-      await new Promise((r) => setTimeout(r, 1_000));
-      return reply(200, makeUser());
-    }));
+    let release: () => void = () => undefined;
+    server.use(
+      contractHttp("get", "/v1/auth/me", async ({ reply }) => {
+        // Held open until the test ends, so only the abort can settle the call.
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return reply(200, makeUser());
+      }),
+    );
     const controller = new AbortController();
     const promise = createApi({ baseUrl: TEST_ORIGIN }).me({ signal: controller.signal });
     controller.abort();
     await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+    release();
   });
 });
 

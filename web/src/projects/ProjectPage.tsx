@@ -4,6 +4,7 @@ import { Link, useParams } from "react-router";
 import type { UploadCompleteResponse } from "../api/client";
 import { ApiError, describeError } from "../api/errors";
 import type { Media, Project } from "../api/types";
+import { focusOnMount } from "../app/focus";
 import { FullPageMessage, Spinner } from "../app/FullPage";
 import { useServices } from "../app/services";
 import { UploadArea } from "../upload/UploadArea";
@@ -22,7 +23,7 @@ type PageState =
  */
 export function ProjectPage() {
   const { projectId = "" } = useParams();
-  const { api } = useServices();
+  const { api, abortUpload } = useServices();
   const [state, setState] = useState<PageState>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
 
@@ -54,6 +55,22 @@ export function ProjectPage() {
   const onUploaded = useCallback((result: UploadCompleteResponse) => {
     setState((s) => (s.status === "ready" ? { ...s, media: result.media, jobId: result.job_id } : s));
   }, []);
+
+  // An upload left unfinished (closed tab, crash): free the project, then show the picker.
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const startOver = async (mediaId: string) => {
+    setResetting(true);
+    setResetError(null);
+    try {
+      await abortUpload(mediaId);
+      setState((s) => (s.status === "ready" ? { ...s, media: null, jobId: null } : s));
+    } catch (error) {
+      setResetError(`Couldn't reset the upload: ${describeError(error)}`);
+    } finally {
+      setResetting(false);
+    }
+  };
 
   if (state.status === "loading") {
     return (
@@ -93,16 +110,38 @@ export function ProjectPage() {
         <Link to="/" className={styles.back}>
           ← All projects
         </Link>
-        <h1>{project.title}</h1>
+        <h1 ref={focusOnMount} tabIndex={-1}>
+          {project.title}
+        </h1>
       </div>
 
       {media === null ? (
         <UploadArea projectId={project.id} onUploaded={onUploaded} />
       ) : media.state === "uploading" ? (
-        <div className="notice notice-warning" role="status">
-          An upload of {media.original_filename} was started but not finished. Unfinished uploads can't be resumed
-          yet, so create a new project to upload again.
-        </div>
+        <section className={`surface ${styles.status}`} aria-labelledby="unfinished-heading">
+          <div className={styles.fileInfo}>
+            <h2 id="unfinished-heading">Upload not finished</h2>
+            <p className="muted">
+              An upload of {media.original_filename} was started but never completed. Start over to upload a file
+              again.
+            </p>
+          </div>
+          {resetError !== null && (
+            <p className="notice notice-error" role="alert">
+              {resetError}
+            </p>
+          )}
+          <div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={resetting}
+              onClick={() => void startOver(media.id)}
+            >
+              {resetting ? "Resetting…" : "Start over"}
+            </button>
+          </div>
+        </section>
       ) : (
         <ProcessingStatus key={media.id} initialMedia={media} jobId={jobId} />
       )}

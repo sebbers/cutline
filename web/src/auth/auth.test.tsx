@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw/http";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { TEST_ORIGIN, errorBody } from "../api/testing/contractHttp";
-import { makeProject } from "../api/testing/fakeBackend";
+import { GOOD_TOKEN, makeProject } from "../api/testing/fakeBackend";
 import { setupFakeBackend } from "../api/testing/server";
 import { currentLocation, renderApp } from "../app/testing/renderApp";
 
@@ -77,26 +77,39 @@ describe("sign in", () => {
 });
 
 describe("verify", () => {
-  it("exchanges the token once, then lands on the projects list", async () => {
+  it("exchanges the token exactly once under StrictMode, then lands on the projects list", async () => {
     const state = fake.reset({ signedIn: false });
-    renderApp("/auth/verify?token=good-token");
+    renderApp(`/auth/verify?token=${GOOD_TOKEN}`);
     expect(await screen.findByRole("heading", { name: "Projects" })).toBeTruthy();
     expect(currentLocation()).toBe("/");
-    expect(state.validTokens.has("good-token")).toBe(false);
+    expect(state.calls.get("POST /v1/auth/verify")).toBe(1);
+    expect(state.validTokens.has(GOOD_TOKEN)).toBe(false);
     expect(screen.getByText("ada@example.com")).toBeTruthy();
   });
 
   it("isn't undone by a slow session probe that answers 401 after verify", async () => {
     fake.reset({ signedIn: false });
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let answered = 0;
     fake.server.use(
       http.get(`${TEST_ORIGIN}/v1/auth/me`, async () => {
-        await new Promise((r) => setTimeout(r, 150));
+        await held;
+        answered += 1;
         return HttpResponse.json(errorBody("unauthorized", "Sign in"), { status: 401 });
       }),
     );
-    renderApp("/auth/verify?token=good-token");
-    expect(await screen.findByText("Signing you in…")).toBeTruthy();
-    await new Promise((r) => setTimeout(r, 250));
+    renderApp(`/auth/verify?token=${GOOD_TOKEN}`);
+    expect(await screen.findByRole("heading", { name: "Projects" })).toBeTruthy(); // verify won
+    release(); // now the stale probe answers 401
+    await waitFor(() => {
+      expect(answered).toBeGreaterThan(0);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(screen.getByRole("heading", { name: "Projects" })).toBeTruthy();
     expect(currentLocation()).toBe("/");
   });
@@ -105,15 +118,37 @@ describe("verify", () => {
     const project = makeProject({ title: "Episode 12" });
     fake.reset({ signedIn: false, projects: [project] });
     localStorage.setItem("cutline.returnTo", `/projects/${project.id}`);
-    renderApp("/auth/verify?token=good-token");
+    renderApp(`/auth/verify?token=${GOOD_TOKEN}`);
     expect(await screen.findByRole("heading", { name: "Episode 12" })).toBeTruthy();
   });
 
   it("explains an expired or used link", async () => {
-    fake.reset({ signedIn: false });
-    renderApp("/auth/verify?token=stale");
+    const state = fake.reset({ signedIn: false });
+    renderApp("/auth/verify?token=stale-token-0123456789");
     expect(await screen.findByText("This sign-in link has expired or was already used.")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Get a new link" })).toBeTruthy();
+    expect(state.calls.get("POST /v1/auth/verify")).toBe(1);
+  });
+
+  it.each(["short", "has spaces in it 0123456789", "<script>0123456789abc"])(
+    "gives a malformed or short token (%j) the same copy, without calling the api",
+    async (token) => {
+      const state = fake.reset({ signedIn: false });
+      renderApp(`/auth/verify?token=${encodeURIComponent(token)}`);
+      expect(await screen.findByText("This sign-in link has expired or was already used.")).toBeTruthy();
+      expect(state.calls.get("POST /v1/auth/verify")).toBeUndefined();
+    },
+  );
+
+  it("gives a token the server calls malformed (422) the same copy", async () => {
+    fake.reset({ signedIn: false });
+    fake.server.use(
+      http.post(`${TEST_ORIGIN}/v1/auth/verify`, () =>
+        HttpResponse.json({ detail: [{ loc: ["body", "token"], msg: "bad", type: "x" }] }, { status: 422 }),
+      ),
+    );
+    renderApp(`/auth/verify?token=${GOOD_TOKEN}`);
+    expect(await screen.findByText("This sign-in link has expired or was already used.")).toBeTruthy();
   });
 
   it("explains a link without a token", async () => {

@@ -9,6 +9,17 @@ import styles from "./AuthLayout.module.css";
 import { useAuth } from "./AuthProvider";
 import { takeReturnTo } from "./returnTo";
 
+const EXPIRED = "This sign-in link has expired or was already used.";
+/** Anything shorter, or with characters a URL-safe token never has, can't be a real link. */
+const MIN_TOKEN_LENGTH = 16;
+const TOKEN_SHAPE = /^[A-Za-z0-9_\-.~]+$/;
+
+function initialError(token: string): string | null {
+  if (token === "") return "This sign-in link is incomplete.";
+  if (token.length < MIN_TOKEN_LENGTH || !TOKEN_SHAPE.test(token)) return EXPIRED;
+  return null;
+}
+
 /** /auth/verify?token=…: trade the magic-link token for a session, then go to the projects. */
 export function VerifyPage() {
   const { api } = useServices();
@@ -16,12 +27,12 @@ export function VerifyPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const token = params.get("token") ?? "";
-  const [error, setError] = useState<string | null>(token === "" ? "This sign-in link is incomplete." : null);
+  const [error, setError] = useState<string | null>(() => initialError(token));
   // A token works once, so never send it twice (StrictMode runs effects twice in development).
   const sentFor = useRef<string | null>(null);
 
   useEffect(() => {
-    if (token === "" || sentFor.current === token) return;
+    if (initialError(token) !== null || sentFor.current === token) return;
     sentFor.current = token;
     api.verify(token).then(
       (session) => {
@@ -30,9 +41,8 @@ export function VerifyPage() {
       },
       (e: unknown) => {
         setError(
-          e instanceof ApiError && e.status === 400
-            ? "This sign-in link has expired or was already used."
-            : describeError(e),
+          // 400: unknown, used or expired; 422: malformed. Both read the same to a user.
+          e instanceof ApiError && (e.status === 400 || e.status === 422) ? EXPIRED : describeError(e),
         );
       },
     );

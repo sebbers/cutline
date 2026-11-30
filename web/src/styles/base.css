@@ -63,6 +63,11 @@ a:hover {
   border-radius: var(--radius-sm);
 }
 
+/* Headings and panels focused by script (tabindex="-1") move the reading position, not a control. */
+[tabindex="-1"]:focus {
+  outline: none;
+}
+
 ::selection {
   background: var(--color-accent-soft);
 }

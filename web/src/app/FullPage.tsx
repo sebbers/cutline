@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 
+import { focusOnMount } from "./focus";
 import styles from "./FullPage.module.css";
 
 export function Spinner({ label }: { label: string }) {
@@ -30,7 +31,9 @@ export function FullPageMessage({
   return (
     <div className={styles.page}>
       <div className={styles.message}>
-        <h1>{title}</h1>
+        <h1 ref={focusOnMount} tabIndex={-1}>
+          {title}
+        </h1>
         {children !== undefined && <p className="muted">{children}</p>}
         {action && (
           <button type="button" className="btn btn-primary" onClick={action.onClick}>

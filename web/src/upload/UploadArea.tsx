@@ -1,6 +1,7 @@
-import { useId, useRef, useState, type DragEvent } from "react";
+import { useEffect, useId, useRef, useState, type DragEvent } from "react";
 
 import type { UploadCompleteResponse } from "../api/client";
+import { focusOnMount } from "../app/focus";
 import { ACCEPT_ATTRIBUTE, formatBytes } from "./fileCheck";
 import styles from "./UploadArea.module.css";
 import { useUpload } from "./useUpload";
@@ -12,16 +13,26 @@ interface Props {
 
 /** Pick or drop one media file and upload it, with total progress and cancel. */
 export function UploadArea({ projectId, onUploaded }: Props) {
-  const { state, start, cancel, reset } = useUpload(projectId, onUploaded);
+  const { state, start, cancel, startOver, clearError } = useUpload(projectId, onUploaded);
   const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const cameBack = useRef(false);
   const inputId = useId();
   const hintId = useId();
+  const headingId = useId();
+
+  // After "Start over", put the keyboard back on the file picker.
+  useEffect(() => {
+    if (state.phase === "idle" && cameBack.current) {
+      cameBack.current = false;
+      inputRef.current?.focus();
+    }
+  }, [state.phase]);
 
   const onDrop = (event: DragEvent) => {
     event.preventDefault();
     setDragging(false);
-    if (state.phase === "uploading") return;
+    if (state.phase !== "idle") return;
     const file = event.dataTransfer.files[0];
     if (file) start(file);
   };
@@ -29,15 +40,19 @@ export function UploadArea({ projectId, onUploaded }: Props) {
   if (state.phase === "uploading") {
     const percent = Math.floor(state.progress.fraction * 100);
     return (
-      <section className={`surface ${styles.panel}`} aria-labelledby={`${inputId}-heading`}>
+      <section className={`surface ${styles.panel}`} aria-labelledby={headingId}>
         <div className={styles.uploadHeader}>
           <div className={styles.fileInfo}>
-            <h2 id={`${inputId}-heading`}>Uploading</h2>
+            <h2 id={headingId} ref={focusOnMount} tabIndex={-1}>
+              Uploading
+            </h2>
             <p className={`muted ${styles.fileName}`}>{state.fileName}</p>
           </div>
-          <button type="button" className="btn" onClick={cancel}>
-            Cancel upload
-          </button>
+          {!state.completing && (
+            <button type="button" className="btn" onClick={cancel}>
+              Cancel upload
+            </button>
+          )}
         </div>
         <div
           className={styles.track}
@@ -54,7 +69,7 @@ export function UploadArea({ projectId, onUploaded }: Props) {
           <span className="mono">
             {formatBytes(state.progress.sentBytes)} of {formatBytes(state.progress.totalBytes)}
           </span>
-          <span className="mono">{state.finishing ? "Finishing…" : `${percent}%`}</span>
+          <span className="mono">{state.completing ? "Finishing…" : `${percent}%`}</span>
         </div>
         {state.retries > 0 && (
           <p className="muted" role="status">
@@ -65,14 +80,37 @@ export function UploadArea({ projectId, onUploaded }: Props) {
     );
   }
 
-  const message =
-    state.phase === "failed"
-      ? { kind: "error" as const, text: state.message }
-      : state.phase === "cancelled"
-        ? { kind: "info" as const, text: `Upload of ${state.fileName} cancelled.` }
-        : state.error !== null
-          ? { kind: "error" as const, text: state.error }
-          : null;
+  if (state.phase === "stopped") {
+    return (
+      <section className={`surface ${styles.panel}`} aria-labelledby={headingId}>
+        <div className={styles.fileInfo}>
+          <h2 id={headingId} ref={focusOnMount} tabIndex={-1}>
+            {state.cancelled ? "Upload cancelled" : "Upload failed"}
+          </h2>
+          <p className={`muted ${styles.fileName}`}>{state.fileName}</p>
+        </div>
+        <p
+          className={state.cancelled ? "notice notice-warning" : "notice notice-error"}
+          role={state.cancelled ? "status" : "alert"}
+        >
+          {state.message}
+        </p>
+        <div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={state.startingOver}
+            onClick={() => {
+              cameBack.current = true;
+              void startOver();
+            }}
+          >
+            {state.startingOver ? "Resetting…" : "Start over"}
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className={styles.wrap} aria-label="Upload media">
@@ -112,7 +150,7 @@ export function UploadArea({ projectId, onUploaded }: Props) {
             const file = e.target.files?.[0];
             e.target.value = "";
             if (file) {
-              reset();
+              clearError();
               start(file);
             }
           }}
@@ -121,9 +159,9 @@ export function UploadArea({ projectId, onUploaded }: Props) {
           Choose a file
         </label>
       </div>
-      {message !== null && (
-        <p className={message.kind === "error" ? "notice notice-error" : "notice notice-warning"} role="alert">
-          {message.text}
+      {state.error !== null && (
+        <p className="notice notice-error" role="alert">
+          {state.error}
         </p>
       )}
     </section>

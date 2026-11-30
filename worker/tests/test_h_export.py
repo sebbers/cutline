@@ -125,6 +125,14 @@ def sources(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes]:
     }
 
 
+@pytest.fixture(scope="module")
+def tone_pcm(sources: dict[str, bytes], tmp_path_factory: pytest.TempPathFactory) -> npt.NDArray[np.float32]:
+    """The tone source decoded the way the exports are (mono float at SR)."""
+    path = tmp_path_factory.mktemp("h-tone") / "tone.wav"
+    path.write_bytes(sources["tone"])
+    return decode_audio(path)
+
+
 # --- recording fake for queue.publish_event -------------------------------------------
 
 
@@ -463,6 +471,35 @@ def check_no_cut_audio(audio: npt.NDArray[np.float32], tl: Timeline) -> LeakRepo
     return rep
 
 
+def check_matches_source(
+    audio: npt.NDArray[np.float32], source: npt.NDArray[np.float32], tl: Timeline
+) -> list[str]:
+    """Sample-level check: inside every kept range the export IS that range of the source.
+
+    The expected audio is the source's samples of the kept range, placed at the range's
+    edited offset. Away from the fades (FADE_MS + 1 ms at each end) the export must match
+    it to within AAC's error. On these tones a shift of a single millisecond, or any cut
+    audio before the range, gives a residual of the order of the signal itself.
+    """
+    problems: list[str] = []
+    edge = FADE_MS + 1
+    for (s, e), off in zip(tl.kept, tl.offsets, strict=True):
+        if e - s < 2 * edge + 2:
+            continue
+        a, b = (off + edge) * SR // 1000, (off + e - s - edge) * SR // 1000
+        src0 = (s + edge) * SR // 1000
+        want = source[src0 : src0 + (b - a)]
+        got = audio[a:b]
+        rel = float(np.sqrt(np.mean((got - want) ** 2)) / max(np.sqrt(np.mean(want**2)), 1e-9))
+        if rel > MAX_RESIDUAL:
+            problems.append(f"kept range [{s}, {e}) at edited {off} ms: residual {rel:.3f}")
+    return problems
+
+
+# A correct render measures about 0.001; a 1 ms misalignment measures above 1.
+MAX_RESIDUAL = 0.05
+
+
 def check_frames(frames: npt.NDArray[np.uint8], tl: Timeline) -> list[str]:
     """Every frame comes from a kept range; the first frame after each join from the new range."""
     problems: list[str] = []
@@ -529,7 +566,7 @@ async def test_c4_speech_m4a_duration_matches_timeline(
 
 @pytest.mark.parametrize("seed", range(3))
 async def test_c4_video_duration_frames_and_audio(
-    video: World, rec: Recorder, tmp_path: Path, seed: int
+    video: World, rec: Recorder, tmp_path: Path, tone_pcm: npt.NDArray[np.float32], seed: int
 ) -> None:
     rng = random.Random(100 + seed)
     cuts = random_cuts(rng, video.words, video.duration_ms)
@@ -547,13 +584,16 @@ async def test_c4_video_duration_frames_and_audio(
     assert check_frames(decode_frames(path, VIDEO_W, VIDEO_H), tl) == []
     rep = check_no_cut_audio(audio, tl)
     assert rep.failures == [] and rep.strict > 500
+    assert check_matches_source(audio, tone_pcm, tl) == []
 
 
 # --- No cut content: the export twin of the player's leak check --------------------------
 
 
 @pytest.mark.parametrize("seed", range(3))
-async def test_no_cut_audio_in_export(tone: World, rec: Recorder, tmp_path: Path, seed: int) -> None:
+async def test_no_cut_audio_in_export(
+    tone: World, rec: Recorder, tmp_path: Path, tone_pcm: npt.NDArray[np.float32], seed: int
+) -> None:
     rng = random.Random(200 + seed)
     cuts = random_cuts(rng, tone.words, tone.duration_ms)
     # and fixed interior cuts: a pause cut that splits a block between kept and cut audio,
@@ -572,15 +612,25 @@ async def test_no_cut_audio_in_export(tone: World, rec: Recorder, tmp_path: Path
     rep = check_no_cut_audio(audio, tl)
     assert rep.failures == []
     assert rep.strict > 1000 and rep.loose > 50
+    assert check_matches_source(audio, tone_pcm, tl) == []
 
 
-def test_leak_check_catches_a_leak() -> None:
-    """The checker itself: audio that keeps 60 ms of a cut range fails it."""
+@pytest.mark.parametrize("leak_ms", [1, 3, 60])
+def test_leak_checks_catch_a_leak(leak_ms: int) -> None:
+    """The checkers themselves: audio that keeps `leak_ms` of a cut range fails them.
+
+    The sample-level check catches a 1 ms leak; the frequency windows (which also look
+    at the joins themselves) catch tens of milliseconds.
+    """
     full = stepped_tone(3000)
     tl = compute_timeline([], 3000, [PauseCut(0, 1000, 1400)])
-    leaked = np.concatenate([full[: 1060 * SR // 1000], full[1400 * SR // 1000 : 2940 * SR // 1000]])
-    assert check_no_cut_audio(leaked, tl).failures != []
-    exact = np.concatenate([full[: 1000 * SR // 1000], full[1400 * SR // 1000 :]])
+    ms = SR // 1000
+    leaked = np.concatenate([full[: (1000 + leak_ms) * ms], full[1400 * ms : (3000 - leak_ms) * ms]])
+    assert check_matches_source(leaked, full, tl) != []
+    if leak_ms >= 20:
+        assert check_no_cut_audio(leaked, tl).failures != []
+    exact = np.concatenate([full[: 1000 * ms], full[1400 * ms :]])
+    assert check_matches_source(exact, full, tl) == []
     assert check_no_cut_audio(exact, tl).failures == []
 
 
@@ -588,7 +638,11 @@ def test_leak_check_catches_a_leak() -> None:
 
 
 async def test_three_hundred_ranges(
-    pool: asyncpg.Pool, sources: dict[str, bytes], rec: Recorder, tmp_path: Path
+    pool: asyncpg.Pool,
+    sources: dict[str, bytes],
+    rec: Recorder,
+    tmp_path: Path,
+    tone_pcm: npt.NDArray[np.float32],
 ) -> None:
     # 18 ms per word slot: 666 words in 12 s; cutting every other word leaves 300+ ranges.
     words = make_words(SOURCE_MS, pitch_ms=18, length_ms=9, lead_ms=4)
@@ -608,6 +662,7 @@ async def test_three_hundred_ranges(
         assert all(any(s <= n * FRAME_MS < e for s, e in tl.kept) for n in nums)
         rep = check_no_cut_audio(audio, tl)
         assert rep.failures == []
+        assert check_matches_source(audio, tone_pcm, tl) == []
     finally:
         await pool.execute("DELETE FROM users WHERE id = $1", w.user_id)
 

@@ -646,13 +646,17 @@ async def run_ffmpeg(
                 with contextlib.suppress(ValueError):
                     await on_progress(int(value) / 1000 / total_ms)
 
+    readers = [asyncio.ensure_future(drain_stderr()), asyncio.ensure_future(read_progress())]
     try:
         async with asyncio.timeout(timeout_s):
-            await asyncio.gather(drain_stderr(), read_progress())
+            await asyncio.gather(*readers)
             code = await proc.wait()
     except BaseException:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
+        for task in readers:
+            task.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
         await proc.wait()
         raise
     if code != 0:
@@ -898,15 +902,16 @@ async def _render_and_upload(
     with tempfile.TemporaryDirectory(prefix="cutline-export-") as tmp:
         work = Path(tmp)
         src, out, graph_file = work / "source", work / f"media.{export.format}", work / "graph.txt"
-        # Bound the temp disk: the source, the output (twice: faststart rewrites it).
-        estimate = output_size_limit_for(export.format, timeline.total_ms)
-        await _check_disk(work, inp.media_size_bytes + 2 * estimate + DISK_MARGIN_BYTES)
+        # Bound the temp disk: room for the source now, then for the output (whose size
+        # `-fs` caps) once the picture size is known. faststart rewrites the file in place.
+        await _check_disk(work, inp.media_size_bytes + DISK_MARGIN_BYTES)
         await ctx.storage.download_to_file(inp.media_storage_key, src)
         try:
             source = parse_source(await ffprobe_json(src))
         except (RenderError, ValueError) as exc:
             raise RenderError(f"source unreadable: {exc}", permanent=True) from exc
         plan = await make_plan(export, timeline, inp.media_duration_ms, source, prepared, work)
+        await _check_disk(work, output_size_limit(plan) + DISK_MARGIN_BYTES)
         await asyncio.to_thread(graph_file.write_text, build_filtergraph(plan))
         args = await render_args(src, out, graph_file, plan)
         log.info("export %s: rendering %d kept ranges, %d ms", e, len(plan.kept), plan.total_ms)
@@ -932,13 +937,6 @@ async def _render_and_upload(
         width=facts.width,
         height=facts.height,
     )
-
-
-def output_size_limit_for(fmt: ExportFormat, total_ms: int) -> int:
-    """The `-fs` bound before the picture size is known (assumes the larger bitrate)."""
-    frame = Frame(3840, 2160, 3840, 2160) if fmt == "mp4" else None
-    plan = RenderPlan(fmt, (), total_ms, total_ms, frame, None, None, None)
-    return output_size_limit(plan)
 
 
 async def make_plan(

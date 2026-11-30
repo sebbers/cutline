@@ -2206,6 +2206,78 @@
         ]
       }
     },
+    "/v1/media/{media_id}/upload": {
+      "delete": {
+        "description": "For media that is uploading, has failed, or whose completion claim has gone stale: aborts the multipart upload, deletes the stored object and the media row, so the project can start a new upload with POST /v1/projects/{project_id}/media. Media that is completing, uploaded, probing, transcribing or ready is a 409.",
+        "operationId": "abort_upload",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "media_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Media Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No valid session cookie"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not found, or not owned by the current user (C8)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project already has media, or the upload is not in progress"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Abort an upload and remove its media",
+        "tags": [
+          "media"
+        ]
+      }
+    },
     "/v1/media/{media_id}/upload/complete": {
       "post": {
         "description": "Checks the stored object's real size. On any failure the object is deleted and the media is marked failed; start a new upload to retry.",

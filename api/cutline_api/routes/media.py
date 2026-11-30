@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Response, status
 
 from cutline_api.deps import AppSettings, DbErrorGuard, Pool, StorageDep, track_a_startup
 from cutline_api.errors import OWNED, ApiError, _error
@@ -67,6 +67,10 @@ _REPLACEABLE = {"uploading", "completing", "failed"}
 
 def media_not_found() -> ApiError:
     return ApiError(404, "not_found", "Media not found")
+
+
+def media_has_edits() -> ApiError:
+    return ApiError(409, "media_has_edits", "This project has saved edits; create a new project instead")
 
 
 def storage_key_for(project_id: UUID) -> str:
@@ -188,9 +192,7 @@ async def init_upload(
                 # Edits name a transcript version, not a media file, so after a replacement
                 # they would point at a different recording. Refuse instead.
                 if await edits_q.has_revisions(conn, project_id):
-                    raise ApiError(
-                        409, "media_has_edits", "This project has saved edits; create a new project instead"
-                    )
+                    raise media_has_edits()
                 await media_q.delete_media(conn, existing.id)
                 replaced = existing
             row = await media_q.insert_uploading_media(
@@ -396,6 +398,50 @@ async def _abandon(storage: Storage, row: MediaRow) -> None:
         await storage.delete(row.storage_key)
     except Exception:
         log.exception("could not delete %s after a failed upload", row.storage_key)
+
+
+def _check_abortable(row: MediaRow, settings: Settings) -> None:
+    if row.state not in _REPLACEABLE:
+        raise ApiError(409, "upload_finished", f"The upload has finished (media is {row.state})")
+    if row.claimed_within(settings.upload_complete_claim_ttl_s):
+        raise ApiError(409, "upload_completing", "The upload is being completed")
+
+
+@router.delete(
+    "/media/{media_id}/upload",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    summary="Abort an upload and remove its media",
+    description=(
+        "For media that is uploading, has failed, or whose completion claim has gone stale: "
+        "aborts the multipart upload, deletes the stored object and the media row, so the "
+        "project can start a new upload with POST /v1/projects/{project_id}/media. Media that "
+        "is completing, uploaded, probing, transcribing or ready is a 409."
+    ),
+    responses={**OWNED, **_CONFLICT},
+)
+async def abort_upload(
+    user: CurrentUser, media_id: UUID, pool: Pool, storage: StorageDep, settings: AppSettings
+) -> Response:
+    current = await media_q.get_owned_media(pool, owner_id=user.id, media_id=media_id)
+    if current is None:
+        raise media_not_found()
+    _check_abortable(current, settings)  # refuse early, without locks
+    async with pool.acquire() as conn, conn.transaction():
+        # Project, then media: the same lock order as init, complete and project delete.
+        if not await projects_q.lock_owned_project(conn, owner_id=user.id, project_id=current.project_id):
+            raise media_not_found()
+        row = await media_q.lock_project_media(conn, current.project_id)
+        if row is None or row.id != media_id:
+            raise media_not_found()
+        _check_abortable(row, settings)
+        if await edits_q.has_revisions(conn, row.project_id):
+            raise media_has_edits()
+        await media_q.delete_media(conn, media_id)
+    # After the commit, with no connection held: the bucket's lifecycle rule aborts any
+    # multipart upload this best-effort cleanup misses.
+    await _discard(storage, row)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/media/{media_id}", summary="Get media and its processing state", responses=OWNED)

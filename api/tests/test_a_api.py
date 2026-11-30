@@ -923,6 +923,74 @@ async def test_part_count_uses_the_part_size_stored_at_init(env: Env) -> None:
     assert r.status_code == 200, r.text  # still 3 parts, not 1
 
 
+async def test_abort_an_upload_then_start_over(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"], size=3)).json()
+    env.storage.put_part(init["upload_id"], 1, b"abc")
+    r = await c.delete(f"/v1/media/{init['media_id']}/upload")
+    assert r.status_code == 204, r.text
+    assert init["upload_id"] not in env.storage.uploads  # the multipart upload was aborted
+    assert await env.pool.fetchval("SELECT count(*) FROM media WHERE project_id = $1", UUID(p["id"])) == 0
+    assert (await c.get(f"/v1/media/{init['media_id']}")).status_code == 404
+    assert (await c.delete(f"/v1/media/{init['media_id']}/upload")).status_code == 404
+    # Start over: a new init works.
+    _, r = await upload(env, c, p["id"], b"xyz")
+    assert r.status_code == 200, r.text
+
+
+async def test_abort_a_failed_upload_deletes_its_object(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    media_id, r = await upload(env, c, p["id"], b"abc")
+    assert r.status_code == 200, r.text
+    key = await key_of(env, media_id)
+    await env.pool.execute("UPDATE media SET state = 'failed', error = 'bad' WHERE id = $1", UUID(media_id))
+    assert key in env.storage.objects
+    assert (await c.delete(f"/v1/media/{media_id}/upload")).status_code == 204
+    assert key not in env.storage.objects
+
+
+@pytest.mark.parametrize("state", ["completing", "uploaded", "probing", "transcribing", "ready"])
+async def test_abort_refuses_media_past_uploading(env: Env, state: str) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"], size=3)).json()
+    await env.pool.execute(
+        """UPDATE media SET state = $2, duration_ms = 1000,
+                            claim_token = CASE WHEN $2 = 'completing' THEN 't' END
+           WHERE id = $1""",
+        UUID(init["media_id"]),
+        state,
+    )
+    r = await c.delete(f"/v1/media/{init['media_id']}/upload")
+    assert r.status_code == 409, r.text
+    assert r.json()["error"]["code"] == ("upload_completing" if state == "completing" else "upload_finished")
+    assert await env.pool.fetchval("SELECT state FROM media WHERE id = $1", UUID(init["media_id"])) == state
+
+
+async def test_abort_takes_over_a_stale_completing_claim(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"], size=3)).json()
+    await env.pool.execute(
+        "UPDATE media SET state = 'completing', claim_token = 'dead' WHERE id = $1", UUID(init["media_id"])
+    )
+    env.configure(upload_complete_claim_ttl_s=0)
+    assert (await c.delete(f"/v1/media/{init['media_id']}/upload")).status_code == 204
+
+
+async def test_abort_keeps_media_with_saved_edits(env: Env) -> None:
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    await seed_transcript(env.pool, p["id"], WORDS, 2000)
+    assert (await c.put(f"/v1/projects/{p['id']}/edit", json=save_body(0))).status_code == 200
+    await env.pool.execute("UPDATE media SET state = 'failed' WHERE project_id = $1", UUID(p["id"]))
+    media_id = (await c.get(f"/v1/projects/{p['id']}")).json()["media_id"]
+    r = await c.delete(f"/v1/media/{media_id}/upload")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "media_has_edits"
+
+
 async def test_transcript_of_someone_elses_media_is_404(env: Env) -> None:
     a, _ = await env.sign_in()
     b, _ = await env.sign_in()
@@ -1162,6 +1230,7 @@ OWNERSHIP_CASES: dict[tuple[str, str], Body] = {
     ("POST", "/v1/media/{media_id}/upload/parts"): _json({"part_numbers": [1]}),
     ("POST", "/v1/media/{media_id}/upload/complete"): _json({"parts": [{"part_number": 1, "etag": "e"}]}),
     ("GET", "/v1/media/{media_id}"): _no_body,
+    ("DELETE", "/v1/media/{media_id}/upload"): _no_body,
     ("GET", "/v1/media/{media_id}/transcript"): _no_body,
     ("GET", "/v1/projects/{project_id}/edit"): _no_body,
     ("PUT", "/v1/projects/{project_id}/edit"): _json(save_body(0)),

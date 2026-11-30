@@ -51,6 +51,7 @@ ROUTES: list[tuple[str, str, str, dict[str, Any] | None]] = [
         {"parts": [{"part_number": 1, "etag": "abc"}]},
     ),
     ("GET", "/v1/media/{media_id}", f"/v1/media/{U}", None),
+    ("DELETE", "/v1/media/{media_id}/upload", f"/v1/media/{U}/upload", None),
     ("GET", "/v1/media/{media_id}/transcript", f"/v1/media/{U}/transcript", None),
     ("GET", "/v1/projects/{project_id}/edit", f"/v1/projects/{U}/edit", None),
     (

@@ -30,7 +30,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** End the current session */
+        /**
+         * End the current session
+         * @description Revokes the session if there is one, and always clears the cookie.
+         */
         post: operations["logout"];
         delete?: never;
         options?: never;
@@ -49,7 +52,7 @@ export interface paths {
         put?: never;
         /**
          * Email a sign-in link
-         * @description Always 202, whether or not the address has an account.
+         * @description 202 whether or not the address has an account, and also when the address (or the whole service) has asked for too many links recently, in which case no email is sent. Too many requests from one IP get 429.
          */
         post: operations["request_magic_link"];
         delete?: never;
@@ -84,7 +87,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Exchange a magic-link token for a session cookie */
+        /**
+         * Exchange a magic-link token for a session cookie
+         * @description A token works once, and using it also cancels the address's other outstanding links. The account is created on first sign-in.
+         */
         post: operations["verify_magic_link"];
         delete?: never;
         options?: never;
@@ -187,7 +193,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The latest transcript with word timings */
+        /**
+         * The latest transcript with word timings
+         * @description 404 with code no_transcript until transcription has finished.
+         */
         get: operations["get_transcript"];
         put?: never;
         post?: never;
@@ -206,7 +215,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Finish the multipart upload and queue the probe job */
+        /**
+         * Finish the multipart upload and queue the probe job
+         * @description Checks the stored object's real size. On any failure the object is deleted and the media is marked failed; start a new upload to retry.
+         */
         post: operations["complete_upload"];
         delete?: never;
         options?: never;
@@ -260,7 +272,10 @@ export interface paths {
         get: operations["get_project"];
         put?: never;
         post?: never;
-        /** Delete a project and everything in it */
+        /**
+         * Delete a project and everything in it
+         * @description Deletes the rows, then (best effort) the stored media, peaks and exports.
+         */
         delete: operations["delete_project"];
         options?: never;
         head?: never;
@@ -317,7 +332,7 @@ export interface paths {
         put?: never;
         /**
          * Start a presigned multipart upload
-         * @description The server generates the object key (C7). Size and duration are re-checked by ffprobe.
+         * @description The server generates the object key (C7). Size and duration are re-checked by ffprobe. Media that is still uploading or has failed is replaced; any other media is a 409.
          */
         post: operations["init_upload"];
         delete?: never;
@@ -1083,15 +1098,6 @@ export interface operations {
                     "application/json": components["schemas"]["OkResponse"];
                 };
             };
-            /** @description No valid session cookie */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
             /** @description Not implemented yet (Phase 0 stub) */
             501: {
                 headers: {
@@ -1134,8 +1140,26 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Too many sign-in requests from this IP */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Not implemented yet (Phase 0 stub) */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No email provider is configured */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1210,7 +1234,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1591,6 +1617,15 @@ export interface operations {
                     "application/json": components["schemas"]["UploadCompleteResponse"];
                 };
             };
+            /** @description The parts do not make a complete upload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description No valid session cookie */
             401: {
                 headers: {
@@ -1614,7 +1649,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The stored object is larger than the upload limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1660,6 +1706,15 @@ export interface operations {
                     "application/json": components["schemas"]["PartUrlsResponse"];
                 };
             };
+            /** @description A part number is beyond the upload's part count */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description No valid session cookie */
             401: {
                 headers: {
@@ -1683,7 +1738,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1724,6 +1781,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectList"];
+                };
+            };
+            /** @description The cursor is malformed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description No valid session cookie */
@@ -2064,6 +2130,15 @@ export interface operations {
                     "application/json": components["schemas"]["Edit"];
                 };
             };
+            /** @description base_transcript_version does not exist, or the cuts do not fit the transcript */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description No valid session cookie */
             401: {
                 headers: {
@@ -2227,14 +2302,27 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Larger than the upload limit */
             413: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not an accepted media type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

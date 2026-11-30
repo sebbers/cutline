@@ -1601,6 +1601,7 @@
     },
     "/v1/auth/logout": {
       "post": {
+        "description": "Revokes the session if there is one, and always clears the cookie.",
         "operationId": "logout",
         "responses": {
           "200": {
@@ -1612,16 +1613,6 @@
               }
             },
             "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "No valid session cookie"
           },
           "501": {
             "content": {
@@ -1647,7 +1638,7 @@
     },
     "/v1/auth/magic-link": {
       "post": {
-        "description": "Always 202, whether or not the address has an account.",
+        "description": "202 whether or not the address has an account, and also when the address (or the whole service) has asked for too many links recently, in which case no email is sent. Too many requests from one IP get 429.",
         "operationId": "request_magic_link",
         "requestBody": {
           "content": {
@@ -1680,6 +1671,16 @@
             },
             "description": "Validation Error"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many sign-in requests from this IP"
+          },
           "501": {
             "content": {
               "application/json": {
@@ -1689,6 +1690,16 @@
               }
             },
             "description": "Not implemented yet (Phase 0 stub)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No email provider is configured"
           }
         },
         "summary": "Email a sign-in link",
@@ -1745,6 +1756,7 @@
     },
     "/v1/auth/verify": {
       "post": {
+        "description": "A token works once, and using it also cancels the address's other outstanding links. The account is created on first sign-in.",
         "operationId": "verify_magic_link",
         "requestBody": {
           "content": {
@@ -1768,6 +1780,13 @@
             "description": "Successful Response"
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "Token unknown, used or expired"
           },
           "422": {
@@ -2161,6 +2180,7 @@
     },
     "/v1/media/{media_id}/transcript": {
       "get": {
+        "description": "404 with code no_transcript until transcription has finished.",
         "operationId": "get_transcript",
         "parameters": [
           {
@@ -2239,6 +2259,7 @@
     },
     "/v1/media/{media_id}/upload/complete": {
       "post": {
+        "description": "Checks the stored object's real size. On any failure the object is deleted and the media is marked failed; start a new upload to retry.",
         "operationId": "complete_upload",
         "parameters": [
           {
@@ -2273,6 +2294,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The parts do not make a complete upload"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -2294,7 +2325,24 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The project already has media, or the upload is not in progress"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The stored object is larger than the upload limit"
           },
           "422": {
             "content": {
@@ -2364,6 +2412,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A part number is beyond the upload's part count"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -2385,6 +2443,13 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The project already has media, or the upload is not in progress"
           },
           "422": {
@@ -2463,6 +2528,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The cursor is malformed"
           },
           "401": {
             "content": {
@@ -2572,6 +2647,7 @@
     },
     "/v1/projects/{project_id}": {
       "delete": {
+        "description": "Deletes the rows, then (best effort) the stored media, peaks and exports.",
         "operationId": "delete_project",
         "parameters": [
           {
@@ -2916,6 +2992,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "base_transcript_version does not exist, or the cuts do not fit the transcript"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -3071,7 +3157,7 @@
     },
     "/v1/projects/{project_id}/media": {
       "post": {
-        "description": "The server generates the object key (C7). Size and duration are re-checked by ffprobe.",
+        "description": "The server generates the object key (C7). Size and duration are re-checked by ffprobe. Media that is still uploading or has failed is replaced; any other media is a 409.",
         "operationId": "init_upload",
         "parameters": [
           {
@@ -3127,10 +3213,34 @@
             "description": "Not found, or not owned by the current user (C8)"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "The project already has media, or the upload is not in progress"
           },
           "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "Larger than the upload limit"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not an accepted media type"
           },
           "422": {
             "content": {

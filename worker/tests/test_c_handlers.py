@@ -57,6 +57,10 @@ class Recorder:
     enqueued: list[dict[str, Any]] = field(default_factory=list)
     events: list[tuple[uuid.UUID, ServerEvent, bool]] = field(default_factory=list)
 
+    def media_events(self) -> list[ServerEvent]:
+        """Media events only: transcription also publishes progress JobEvents."""
+        return [ev for _, ev, _ in self.events if ev.root.type == "media"]
+
     def states(self) -> list[str]:
         out: list[str] = []
         for _, ev, _ in self.events:
@@ -226,7 +230,7 @@ async def test_probe_rerun_after_success_only_requeues(speech: World, rec: Recor
         f"transcribe:{speech.media_id}",
         f"peaks:{speech.media_id}",
     ]
-    assert rec.events == []
+    assert rec.media_events() == []
 
 
 async def test_probe_rerun_after_crash_while_probing(speech: World, rec: Recorder) -> None:
@@ -280,7 +284,7 @@ async def test_probe_does_nothing_for_failed_media(speech: World, rec: Recorder)
     await speech.set_state("failed", error="earlier")
     await probe_handler(speech.ctx("probe", await speech.job("probe")))
     assert (await speech.media()).error == "earlier"
-    assert rec.events == [] and rec.enqueued == []
+    assert rec.media_events() == [] and rec.enqueued == []
 
 
 async def test_probe_bad_payload_is_permanent(speech: World) -> None:
@@ -423,7 +427,7 @@ async def test_crash_mid_transcription_leaves_nothing(
         assert fake.calls == 2
         assert await w.transcript_count() == 0
         assert (await w.media()).state == "transcribing"
-        assert rec.events == []
+        assert rec.media_events() == []
 
         # The retry succeeds and produces exactly one transcript.
         fake.fail_on_call = None
@@ -450,7 +454,7 @@ async def test_crash_while_writing_words_rolls_back_the_transcript(
         await handler(speech.ctx("transcribe", job_id))
     assert await speech.transcript_count() == 0
     assert (await speech.media()).state == "transcribing"
-    assert rec.events == []
+    assert rec.media_events() == []
 
 
 async def test_failure_after_insert_leaves_neither_transcript_nor_ready(
@@ -472,7 +476,7 @@ async def test_failure_after_insert_leaves_neither_transcript_nor_ready(
         await handler(speech.ctx("transcribe", job_id))
     assert await speech.transcript_count() == 0 and await speech.word_count() == 0
     assert (await speech.media()).state == "transcribing"
-    assert rec.events == []
+    assert rec.media_events() == []
 
     monkeypatch.setattr(media_worker, "mark_ready", original)
     await handler(speech.ctx("transcribe", job_id, attempts=2))
@@ -541,9 +545,11 @@ async def test_events_are_media_events_with_ids_not_transcripts(speech: World, r
     await handler(speech.ctx("transcribe", await speech.job("transcribe")))
     for _, ev, _ in rec.events:
         dumped = ev.model_dump(mode="json")
-        assert dumped["type"] == "media"
+        assert dumped["type"] in ("media", "job")  # job: the transcribe progress events
         assert "words" not in json.dumps(dumped)
-        assert "id" in _media_event_fields(dumped)
+        if dumped["type"] == "media":
+            assert "id" in _media_event_fields(dumped)
+    assert rec.media_events()
 
 
 async def test_probe_storage_error_retries_then_fails_on_last_attempt(
@@ -789,7 +795,7 @@ async def test_cancel_mid_ffmpeg_kills_it_and_leaves_no_state(
     m = await speech.media()
     assert m.state == "transcribing" and m.peaks_key is None
     assert await speech.transcript_count() == 0 and fake.calls == 0
-    assert rec.events == []
+    assert rec.media_events() == []
     assert not any(k.startswith("peaks/") for k in speech.storage.objects)
 
 
@@ -823,7 +829,7 @@ async def test_transcribe_after_losing_the_lease_writes_nothing(speech: World, r
         await handler(speech.ctx("transcribe", job_id))
     assert await speech.transcript_count() == 0
     assert (await speech.media()).state == "transcribing"
-    assert rec.events == []
+    assert rec.media_events() == []
 
 
 async def test_probe_and_peaks_after_losing_the_lease_write_nothing(speech: World, rec: Recorder) -> None:
@@ -840,4 +846,4 @@ async def test_probe_and_peaks_after_losing_the_lease_write_nothing(speech: Worl
     with pytest.raises(queue.LeaseLostError):
         await peaks_handler(speech.ctx("peaks", job_id))
     assert (await speech.media()).peaks_key is None
-    assert rec.events == []
+    assert rec.media_events() == []

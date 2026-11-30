@@ -181,6 +181,20 @@ same fields (`kept`, `total_ms`, `offsets`, `sourceToEdited()`, `editedToSource(
 - **Snapping:** a source time inside a cut maps to the start of the next kept range
   (or `total_ms` if none). An edited time on a boundary maps to the later range.
 
+## Canonical cuts (TypeScript only)
+
+`web/src/timeline/timeline.ts` also exports two helpers for the editor. They share the
+normalization code above, so they can never disagree with `computeTimeline`:
+
+- `normalizeCuts(input)` returns the smallest cut list with the same timeline: the
+  normalization above (clamp, drop empty, merge touching or overlapping word spans), then
+  pause cuts lying entirely inside a word cut's removed span are dropped and pause cuts in
+  one gap that overlap or touch are merged. Word cuts come first by start word, then pause
+  cuts by gap and start. The editor stores and saves cuts only in this form. It is not
+  part of C3 (the api accepts any well-formed cuts), and it is tested on every fixture:
+  the timeline is unchanged and the output is a fixed point.
+- `gapBounds(words, duration_ms, g)` returns gap `g`'s `[gapStart(g), gapEnd(g))`.
+
 ## Fixture format
 
 `contracts/fixtures/timeline/<name>.json`:

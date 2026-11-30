@@ -135,23 +135,31 @@ function mergeRanges(ranges: [number, number][]): [number, number][] {
   return out;
 }
 
-export function computeTimeline(input: TimelineInput): Timeline {
-  const padding = input.padding_ms === undefined ? DEFAULT_PADDING_MS : input.padding_ms;
-  validate(input, padding);
+interface Clamped {
+  /** Word spans `[s, e)` after clamping, sorted and merged. */
+  spans: [number, number][];
+  /** Surviving pause cuts after clamping to the padded interior of their gap. */
+  pauses: PauseCut[];
+  /** The source span `[L, R)` each merged word span removes (same order as `spans`). */
+  wordRemoved: [number, number][];
+}
+
+/** The normalization step of docs/timeline.md, shared by computeTimeline and normalizeCuts. */
+function clampCuts(input: TimelineInput, padding: number): Clamped {
   const { words, duration_ms: duration, cuts } = input;
   const n = words.length;
   const word = (i: number): TimelineWord => words[i] as TimelineWord;
   const gapStart = (g: number): number => (g === 0 ? 0 : word(g - 1).end_ms);
   const gapEnd = (g: number): number => (g === n ? duration : word(g).start_ms);
 
-  const removed: [number, number][] = [];
-  const spans: [number, number][] = [];
+  const rawSpans: [number, number][] = [];
+  const pauses: PauseCut[] = [];
 
   for (const c of cuts) {
     if (c.kind === "words") {
       const s = Math.min(Math.max(c.start_word, 0), n);
       const e = Math.min(Math.max(c.end_word, 0), n);
-      if (s < e) spans.push([s, e]);
+      if (s < e) rawSpans.push([s, e]);
     } else {
       const g = c.gap;
       if (g < 0 || g > n) continue;
@@ -159,15 +167,27 @@ export function computeTimeline(input: TimelineInput): Timeline {
       const hi = gapEnd(g) - (g === n ? 0 : padding);
       const a = Math.max(c.start_ms, lo);
       const b = Math.min(c.end_ms, hi);
-      if (a < b) removed.push([a, b]);
+      if (a < b) pauses.push({ kind: "pause", gap: g, start_ms: a, end_ms: b });
     }
   }
 
-  for (const [s, e] of mergeRanges(spans)) {
-    const left = s === 0 ? 0 : mid(word(s - 1).end_ms, word(s).start_ms);
-    const right = e === n ? duration : mid(word(e - 1).end_ms, word(e).start_ms);
-    removed.push([left, right]);
-  }
+  const spans = mergeRanges(rawSpans);
+  const wordRemoved = spans.map(([s, e]): [number, number] => [
+    s === 0 ? 0 : mid(word(s - 1).end_ms, word(s).start_ms),
+    e === n ? duration : mid(word(e - 1).end_ms, word(e).start_ms),
+  ]);
+  return { spans, pauses, wordRemoved };
+}
+
+export function computeTimeline(input: TimelineInput): Timeline {
+  const padding = input.padding_ms === undefined ? DEFAULT_PADDING_MS : input.padding_ms;
+  validate(input, padding);
+  const { duration_ms: duration } = input;
+  const { pauses, wordRemoved } = clampCuts(input, padding);
+  const removed: [number, number][] = [
+    ...pauses.map((p): [number, number] => [p.start_ms, p.end_ms]),
+    ...wordRemoved,
+  ];
 
   const kept: [number, number][] = [];
   let cursor = 0;
@@ -214,4 +234,54 @@ export function computeTimeline(input: TimelineInput): Timeline {
       return (kept[k] as [number, number])[0] + (xx - (offsets[k] as number));
     },
   };
+}
+
+/**
+ * The canonical form of an edit's cuts: the smallest list that gives the same timeline.
+ * TypeScript only (the editor stores cuts in this form); it is not part of the C3 contract,
+ * and computeTimeline gives the same kept ranges for the input and the output.
+ *
+ * It applies the normalization above (clamp, drop empty, merge touching or overlapping word
+ * spans), then also drops pause cuts that lie entirely inside a word cut's removed span and
+ * merges overlapping or touching pause cuts within one gap. The output lists the word cuts
+ * by start word, then the pause cuts by gap and start. Structurally invalid input throws
+ * TimelineError exactly as computeTimeline does.
+ */
+export function normalizeCuts(input: TimelineInput): Cut[] {
+  const padding = input.padding_ms === undefined ? DEFAULT_PADDING_MS : input.padding_ms;
+  validate(input, padding);
+  const { spans, pauses, wordRemoved } = clampCuts(input, padding);
+
+  // wordRemoved is sorted and non-overlapping, because spans are merged and words are ordered.
+  const starts = wordRemoved.map(([l]) => l);
+  const covered = (a: number, b: number): boolean => {
+    const k = lastAtOrBefore(starts, a);
+    if (k < 0) return false;
+    return b <= (wordRemoved[k] as [number, number])[1];
+  };
+
+  pauses.sort((x, y) => x.gap - y.gap || x.start_ms - y.start_ms || x.end_ms - y.end_ms);
+  const merged: PauseCut[] = [];
+  for (const p of pauses) {
+    if (covered(p.start_ms, p.end_ms)) continue;
+    const last = merged[merged.length - 1];
+    if (last !== undefined && last.gap === p.gap && p.start_ms <= last.end_ms) {
+      last.end_ms = Math.max(last.end_ms, p.end_ms);
+    } else {
+      merged.push({ ...p });
+    }
+  }
+  return [...spans.map(([s, e]): WordCut => ({ kind: "words", start_word: s, end_word: e })), ...merged];
+}
+
+/**
+ * The source span of gap `g` (the silence before word `g`; gap `n` is the trailing silence),
+ * as docs/timeline.md defines it. Throws TimelineError("invalid_cut") for a gap outside `0..n`.
+ */
+export function gapBounds(words: readonly TimelineWord[], durationMs: number, g: number): Range {
+  const n = words.length;
+  if (!isInt(g) || g < 0 || g > n) throw new TimelineError("invalid_cut", `gap ${String(g)} is outside 0..${n}`);
+  const start = g === 0 ? 0 : (words[g - 1] as TimelineWord).end_ms;
+  const end = g === n ? durationMs : (words[g] as TimelineWord).start_ms;
+  return [start, end];
 }

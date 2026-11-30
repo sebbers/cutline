@@ -161,8 +161,7 @@ IpLimiter = Annotated[SlidingWindowLimiter, Depends(get_ip_limiter)]
 class BodySizeLimit:
     """ASGI middleware: 413 for request bodies over `max_bytes`, declared or streamed.
 
-    Not installed yet: app.py is outside Track A. Install with
-    `app.add_middleware(BodySizeLimit, max_bytes=settings.max_request_body_bytes)`.
+    app.py installs it with `settings.max_request_body_bytes`.
     """
 
     def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:

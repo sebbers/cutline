@@ -1031,6 +1031,14 @@ async def test_db_error_guard_maps_lost_races(exc: Exception, status: int) -> No
     assert r.json()["error"]["code"] in ("conflict", "not_found")
 
 
+async def test_the_app_enforces_max_request_body_bytes() -> None:
+    app = create_app(Settings(max_request_body_bytes=200))  # no lifespan: refused before routing
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://t") as c:
+        r = await c.post("/v1/auth/magic-link", json={"email": "a@example.com", "pad": "x" * 500})
+    assert r.status_code == 413
+    assert r.json() == {"error": {"code": "body_too_large", "message": "The request body is too large"}}
+
+
 async def test_body_size_limit_middleware() -> None:
     app = FastAPI()
 

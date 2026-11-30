@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
+from cutline_api.deps import BodySizeLimit
 from cutline_api.errors import BODY_TOO_LARGE, install_error_handlers
 from cutline_api.events_hub import EventsHub
 from cutline_api.routes import auth, edits, events, exports, health, media, projects, share
@@ -42,6 +43,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         generate_unique_id_function=_operation_id,
     )
     install_error_handlers(app)
+    # Uploads go browser -> bucket, so no api request needs a large body.
+    app.add_middleware(BodySizeLimit, max_bytes=s.max_request_body_bytes)
     for module in (health, auth, projects, media, edits, events, exports, share):
         app.include_router(module.router)
 

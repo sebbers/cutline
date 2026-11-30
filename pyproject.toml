@@ -12,6 +12,7 @@ dev = [
   "httpx>=0.28",
   "ruff>=0.8",
   "mypy>=1.13",
+  "asyncpg-stubs>=0.30",
 ]
 
 [tool.uv]
@@ -39,8 +40,9 @@ known-first-party = ["cutline_core", "cutline_api", "cutline_worker"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["cutline_core", "cutline_api", "cutline_worker"]
+files = ["core", "api", "worker", "scripts"]
 mypy_path = ["core", "api", "worker"]
+explicit_package_bases = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]

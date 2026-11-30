@@ -4,9 +4,9 @@ from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
-from cutline_core.models.common import ApiModel, StrictNonNegInt
+from cutline_core.models.common import ApiModel, StrictPosInt
 
 ExportFormat = Literal["mp4", "m4a"]
 CaptionMode = Literal["none", "vtt", "srt", "burn_in"]
@@ -15,7 +15,9 @@ ExportState = Literal["queued", "rendering", "ready", "failed"]
 
 
 class ExportCreate(ApiModel):
-    revision: StrictNonNegInt
+    revision: StrictPosInt = Field(
+        description="A saved edit revision (>= 1); save an empty edit to export uncut"
+    )
     format: ExportFormat
     captions: CaptionMode = "none"
     aspect: AspectRatio = "source"

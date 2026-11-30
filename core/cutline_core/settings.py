@@ -21,7 +21,6 @@ class Settings(BaseSettings):
     s3_secret_key: str = "cutline-secret"
 
     public_base_url: str = "http://localhost:5173"
-    session_cookie_name: str = "cutline_session"
 
     max_upload_bytes: int = 500 * 1024 * 1024
     max_duration_ms: int = 60 * 60 * 1000

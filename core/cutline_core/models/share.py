@@ -3,13 +3,14 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from cutline_core.models.common import ApiModel, StrictNonNegInt
-from cutline_core.models.edits import Cut
+from pydantic import Field
+
+from cutline_core.models.common import ApiModel, Ms, StrictPosInt
 from cutline_core.models.media import TranscriptWord
 
 
 class ShareLinkCreate(ApiModel):
-    revision: StrictNonNegInt
+    revision: StrictPosInt = Field(description="A saved edit revision (>= 1)")
 
 
 class ShareLink(ApiModel):
@@ -37,10 +38,16 @@ class PublicMedia(ApiModel):
 
 
 class PublicShare(ApiModel):
-    """What an anonymous viewer gets. The client builds the kept timeline from words + cuts."""
+    """What an anonymous viewer gets: only the edited version.
+
+    The server computes the kept ranges with cutline_core.timeline, and `words` holds
+    only the words that survive the edit (source times, original indices), so the text
+    of cut words never reaches a viewer. Captions come from the kept words.
+    """
 
     title: str
     revision: int
     media: PublicMedia
+    kept: list[tuple[Ms, Ms]] = Field(description="Kept source ranges [start_ms, end_ms), sorted")
+    total_ms: Ms
     words: list[TranscriptWord]
-    cuts: list[Cut]

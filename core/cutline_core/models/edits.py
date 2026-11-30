@@ -38,9 +38,15 @@ Cut = Annotated[WordCut | PauseCut, Field(discriminator="kind")]
 
 
 class Edit(ApiModel):
+    """The current edit of a project.
+
+    Saved revisions start at 1 and only go up. Before the first save, GET returns
+    revision 0 with no cuts, no base transcript version and no created_at.
+    """
+
     project_id: UUID
     revision: StrictNonNegInt = Field(description="Only goes up. 0 means no edit saved yet.")
-    base_transcript_version: int
+    base_transcript_version: int | None = Field(description="Null only at revision 0")
     cuts: list[Cut]
     created_at: datetime | None = None
 

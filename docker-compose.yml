@@ -1,0 +1,58 @@
+# Local services for Cutline. `make up` starts them and waits until they are healthy.
+# Host ports: Postgres 5435, MinIO S3 API 9010, MinIO console 9011
+# (5433 and 5434 are used by other local projects).
+name: cutline
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: cutline
+      POSTGRES_PASSWORD: cutline
+      POSTGRES_DB: cutline
+    ports:
+      - "5435:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cutline -d cutline"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The upstream minio/minio images are no longer published, so this uses the
+  # community build of the same MinIO server, pinned to one release.
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: cutline
+      MINIO_ROOT_PASSWORD: cutline-secret
+    ports:
+      - "9010:9000"
+      - "9011:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: creates the media bucket (idempotent), then exits 0.
+  createbucket:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        mc alias set local http://minio:9000 cutline cutline-secret &&
+        mc mb --ignore-existing local/cutline-media &&
+        echo "bucket cutline-media ready"
+    restart: "no"
+
+volumes:
+  pgdata:
+  miniodata:

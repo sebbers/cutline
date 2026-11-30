@@ -7,6 +7,10 @@ from pydantic import EmailStr, Field
 
 from cutline_core.models.common import ApiModel
 
+# The session token travels only in this HttpOnly cookie. A constant, not a setting,
+# because it is part of the published API contract.
+SESSION_COOKIE = "cutline_session"
+
 
 class MagicLinkRequest(ApiModel):
     email: EmailStr

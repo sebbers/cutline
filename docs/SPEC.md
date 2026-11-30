@@ -82,4 +82,4 @@ Multi-track editing, overdub or voice cloning, collaboration on one project at t
 
 ## Deploy
 
-Fly.io: `web` as static files served by `api`, one `api` app, one `worker` app (performance-cpu, 4 GB RAM, with the model baked into the image), Fly Managed Postgres, Tigris for media. The demo account limits uploads to 10 minutes so CPU transcription stays quick.
+Fly.io: `web` as static files served by `api`, one `api` app, one `worker` app (performance-cpu, 4 GB RAM, with the model baked into the image), Fly Managed Postgres, Tigris for media. The demo account limits uploads to 10 minutes so CPU transcription stays quick. Fly no longer offers GPUs (ended 2026-08-01). If CPU transcription is too slow, move only the transcribe job to a per-second GPU service (Modal or RunPod) behind the same job queue.

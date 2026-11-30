@@ -789,11 +789,43 @@ async def test_no_connection_is_held_during_s3_calls(env: Env, gated: GatedStora
     again = await c.post(
         f"/v1/media/{init['media_id']}/upload/complete", json={"parts": [{"part_number": 1, "etag": etag}]}
     )
-    assert again.status_code == 409
+    assert again.status_code == 409 and again.json()["error"]["code"] == "upload_completing"
     assert (await init_upload(c, p["id"])).json()["error"]["code"] == "upload_completing"
     assert (await c.get(f"/v1/media/{init['media_id']}")).json()["error"] is None  # marker stays internal
     gated.release.set()
     assert (await task).status_code == 200
+
+
+@pytest.mark.parametrize("what", ["aborted", "taken_over"])
+async def test_complete_that_lost_its_claim_mid_s3(env: Env, gated: GatedStorage, what: str) -> None:
+    """Aborted while we were in S3: our object is nobody's, delete it (404). Taken over by
+    another request for the same upload: the object is its result too, leave it (409)."""
+    c, _ = await env.sign_in()
+    p = await new_project(c)
+    init = (await init_upload(c, p["id"], size=3)).json()
+    media_id = UUID(init["media_id"])
+    key = await key_of(env, init["media_id"])
+    etag = gated.put_part(init["upload_id"], 1, b"abc")
+    gated.gate = "head"
+    task = asyncio.create_task(
+        c.post(f"/v1/media/{media_id}/upload/complete", json={"parts": [{"part_number": 1, "etag": etag}]})
+    )
+    await asyncio.wait_for(gated.reached.wait(), 5)
+    if what == "aborted":  # e.g. DELETE .../upload after the claim went stale
+        await env.pool.execute("DELETE FROM media WHERE id = $1", media_id)
+    else:
+        await env.pool.execute("UPDATE media SET claim_token = 'someone-else' WHERE id = $1", media_id)
+    gated.release.set()
+    r = await asyncio.wait_for(task, 10)
+    if what == "aborted":
+        assert r.status_code == 404 and r.json()["error"]["code"] == "not_found", r.text
+        assert key not in gated.objects
+    else:
+        assert r.status_code == 409 and r.json()["error"]["code"] == "upload_completing", r.text
+        assert key in gated.objects
+        row = await env.pool.fetchrow("SELECT state, claim_token FROM media WHERE id = $1", media_id)
+        assert row is not None and tuple(row) == ("completing", "someone-else")
+    assert env.queue.jobs == []
 
 
 async def test_delete_racing_complete_does_not_deadlock(env: Env, gated: GatedStorage) -> None:

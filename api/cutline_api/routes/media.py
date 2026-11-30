@@ -119,15 +119,21 @@ async def to_api_media(row: MediaRow, storage: Storage, settings: Settings, *, u
 
 
 async def _discard(storage: Storage, row: MediaRow) -> None:
-    """Best-effort removal of a replaced media's upload, object and peaks."""
-    try:
-        if row.upload_id:
+    """Best-effort removal of a replaced media's upload, object and peaks.
+
+    Each step is tried on its own, so a failed abort still lets the deletes run.
+    """
+    if row.upload_id:
+        try:
             await storage.abort_multipart_upload(row.storage_key, upload_id=row.upload_id)
-        await storage.delete(row.storage_key)
-        if row.peaks_key:
-            await storage.delete(row.peaks_key)
-    except Exception:
-        log.exception("could not clean up replaced media %s", row.id)
+        except Exception:
+            log.exception("could not abort the upload of replaced media %s", row.id)
+    for key in (row.storage_key, row.peaks_key):
+        if key:
+            try:
+                await storage.delete(key)
+            except Exception:
+                log.exception("could not delete %s of replaced media %s", key, row.id)
 
 
 def _check_replaceable(existing: MediaRow, settings: Settings) -> None:
@@ -307,6 +313,8 @@ async def complete_upload(
         pool, owner_id=user.id, media_id=media_id, token=token, ttl_s=settings.upload_complete_claim_ttl_s
     )
     if row is None:
+        if current.claimed_within(settings.upload_complete_claim_ttl_s):
+            raise ApiError(409, "upload_completing", "The upload is being completed")
         raise ApiError(409, "not_uploading", "The upload is not in progress, or is being completed")
     assert row.upload_id is not None
 
@@ -331,7 +339,7 @@ async def complete_upload(
                 conn, media_id=media_id, size_bytes=info.size_bytes, token=token
             )
             if uploaded is None:
-                raise ApiError(409, "not_uploading", "Another request took over this upload")
+                raise _ClaimLost
             job_id = await queue.enqueue(
                 conn,
                 kind="probe",
@@ -341,6 +349,17 @@ async def complete_upload(
             )
             event_media = await to_api_media(uploaded, storage, settings, urls=False)
             await queue.publish_event(conn, user.id, ServerEvent(MediaEvent(type="media", media=event_media)))
+    except _ClaimLost:
+        # While we were in S3 the row was aborted or replaced (our object is now nobody's),
+        # or another request took over the same upload (the object is its result too).
+        now = await media_q.get_owned_media(pool, owner_id=user.id, media_id=media_id)
+        if now is None or now.storage_key != row.storage_key:
+            try:
+                await storage.delete(row.storage_key)
+            except Exception:
+                log.exception("could not delete orphaned %s", row.storage_key)
+            raise media_not_found() from None
+        raise ApiError(409, "upload_completing", "Another request took over this upload") from None
     except _ProjectGone:
         # Deleted while we were in S3. Its cleanup ran before the object existed.
         try:
@@ -360,6 +379,10 @@ async def complete_upload(
 
 
 class _ProjectGone(Exception):
+    pass
+
+
+class _ClaimLost(Exception):
     pass
 
 

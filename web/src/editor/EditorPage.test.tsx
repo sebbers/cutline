@@ -13,6 +13,9 @@ import type { Services } from "../app/services";
 import { createFakeClock, type FakeClock } from "./testing/fakeClock";
 import { seedEditorProject, type SeedOptions } from "./testing/backend";
 import { FIXTURE } from "./testing/fixtures";
+import { createPlayerClock } from "./player";
+import { FakeEnv } from "./player/testing/fakeEnv";
+import type { PlaybackClock } from "./core/clock";
 import { WAVEFORM_SHORTCUTS } from "./waveform";
 
 const fake = setupFakeBackend();
@@ -40,6 +43,37 @@ function open(seed: SeedOptions = {}, beforeRender?: (seeded: ReturnType<typeof 
     return c;
   };
   return { ...view, ...seeded, state, clock };
+}
+
+/** The editor on Track F's real player clock, over its fake media and Web Audio. */
+function openWithPlayer() {
+  const state = fake.reset();
+  const seeded = seedEditorProject(state, {});
+  const envs: FakeEnv[] = [];
+  const clocks: PlaybackClock[] = [];
+  const editor: Services["editor"] = {
+    autosaveDebounceMs: 20,
+    createClock: (options) => {
+      const env = new FakeEnv({ durationMs: FIXTURE.durationMs });
+      envs.push(env);
+      const clock = createPlayerClock({ ...options, env });
+      clocks.push(clock);
+      return clock;
+    },
+  };
+  const view = renderApp(`/projects/${seeded.project.id}`, { editor });
+  const last = <T,>(xs: T[]): T => {
+    const x = xs[xs.length - 1];
+    if (x === undefined) throw new Error("no clock yet");
+    return x;
+  };
+  /** Advance the live player's fake media time (StrictMode mounts twice; the last one is live). */
+  const advance = (ms: number) => {
+    act(() => {
+      last(envs).advance(ms);
+    });
+  };
+  return { ...view, ...seeded, clock: () => last(clocks), advance };
 }
 
 const word = (i: number) => document.querySelector(`[data-word="${i}"]`) as HTMLElement;
@@ -252,5 +286,58 @@ describe("EditorPage", () => {
     expect(word(3).hasAttribute("data-playing")).toBe(false);
     expect(word(4).hasAttribute("data-playing")).toBe(true);
     expect(screen.getByLabelText("Playback position").textContent).toMatch(/^0:02 \/ 0:14$/);
+  });
+});
+
+describe("EditorPage with the real player", () => {
+  it("defaults to createPlayerClock, mounts the player's own controls, and keys drive it once", async () => {
+    const { user, clock, advance } = openWithPlayer();
+    await ready();
+    advance(50);
+    expect(clock().state.ready).toBe(true);
+    // getPlayerControls(clock) found the real player: its extra controls are shown.
+    const player = screen.getByRole("region", { name: "Player" });
+    expect(within(player).getByRole("combobox", { name: "Playback speed" })).toBeTruthy();
+    expect(within(player).getByRole("slider", { name: "Volume" })).toBeTruthy();
+    expect(within(player).getByRole("button", { name: "Play original" })).toBeTruthy();
+
+    // Space and J/K/L from the page go through the registry to the real clock.
+    await user.keyboard(" ");
+    expect(clock().state.playing).toBe(true);
+    await user.keyboard("k");
+    expect(clock().state.playing).toBe(false);
+    await user.keyboard("l");
+    advance(50);
+    expect(clock().state.editedMs).toBe(5000);
+    await user.keyboard("j");
+    advance(50);
+    expect(clock().state.editedMs).toBe(0);
+
+    // Space on the focused Play button presses it once: the registry leaves it to the button.
+    const play = within(player).getByRole("button", { name: "Play" });
+    play.focus();
+    await user.keyboard(" ");
+    expect(clock().state.playing).toBe(true);
+    await user.keyboard(" ");
+    expect(clock().state.playing).toBe(false);
+
+    // The player's position slider owns its arrows and Space: no editor key fires behind it.
+    const position = within(player).getByRole("slider", { name: "Position in the edit" });
+    position.focus();
+    await user.keyboard(" l");
+    expect(clock().state.playing).toBe(false);
+    expect(clock().state.editedMs).toBe(0);
+
+    // The waveform handles its arrows itself (no selection move); Space still reaches play/pause once.
+    const strip = screen.getByRole("slider", { name: "Waveform" });
+    strip.focus();
+    await user.keyboard("{ArrowRight}");
+    advance(50);
+    expect(clock().state.editedMs).toBe(1000);
+    expect(word(0).getAttribute("aria-selected")).toBe("false");
+    await user.keyboard(" ");
+    expect(clock().state.playing).toBe(true);
+    await user.keyboard("k");
+    expect(clock().state.playing).toBe(false);
   });
 });

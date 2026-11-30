@@ -39,3 +39,4 @@ Built by coding agents in phases, following the agent-workflow rules ([agent-wor
 
 ## Phase 5: Deploy
 - Fly apps, Tigris bucket, secrets, the demo-account limits, and a README with a live link and a design write-up.
+- Bucket CORS: allow `GET` with the `Range` header from the app's origin (and expose `Content-Range`, `Content-Length`, `Accept-Ranges`). The editor's player loads media with `crossOrigin="anonymous"` to route it through Web Audio; without CORS it plays silence. See web/src/editor/README.md, "Storage CORS".

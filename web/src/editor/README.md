@@ -147,8 +147,20 @@ React: `useClockState(clock)` for coarse state (buttons, the time readout);
 `useClockFrame(clock, cb)` for per-frame work (the word highlight, the waveform
 playhead), which must update the DOM or canvas directly and never set React state.
 
-`core/simulatedClock.ts` is the reference behaviour: it is what the page plays until
-Track F lands, and the base of the test fake.
+The page plays Track F's real clock (`createPlayerClock` from `player/index.ts`);
+`services.editor.createClock` overrides it in tests. `core/simulatedClock.ts` is the
+reference behaviour and the base of the test fake (`testing/fakeClock.ts`); production
+never uses it.
+
+### Storage CORS (production)
+
+The player routes the media through Web Audio, so its elements load with
+`crossOrigin="anonymous"`, and a cross-origin response without CORS headers plays as
+silence (or fails to load). The production bucket (Tigris/S3) therefore needs a CORS rule
+allowing `GET` from the app's origin, with the `Range` request header allowed (media
+elements fetch in byte ranges) and `Content-Range`, `Content-Length` and `Accept-Ranges`
+exposed. The player logs a hint about bucket CORS to the console from the second load
+failure. This is on the Phase 5 deploy list in docs/ROADMAP.md.
 
 ## Shortcuts
 

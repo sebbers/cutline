@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { Link, Route, Routes } from "react-router";
 
 import { AuthProvider } from "../auth/AuthProvider";
@@ -11,6 +12,14 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { FullPageMessage } from "./FullPage";
 import { ServicesProvider, type Services } from "./services";
 
+/**
+ * DEV ONLY: the player's real-browser harness (editor/player/README.md). `import.meta.env.DEV`
+ * is false in a production build, so the branch and its lazy chunk are dropped.
+ */
+const PlayerHarness = import.meta.env.DEV
+  ? lazy(() => import("../editor/player/dev/PlayerHarness").then((m) => ({ default: m.PlayerHarness })))
+  : null;
+
 /** The route table. The router itself (Browser or Memory) is provided by the caller. */
 export function App({ services }: { services: Services }) {
   return (
@@ -20,6 +29,16 @@ export function App({ services }: { services: Services }) {
           <Routes>
             <Route path="/signin" element={<SignInPage />} />
             <Route path="/auth/verify" element={<VerifyPage />} />
+            {PlayerHarness !== null && (
+              <Route
+                path="/__dev/player"
+                element={
+                  <Suspense fallback={null}>
+                    <PlayerHarness />
+                  </Suspense>
+                }
+              />
+            )}
             <Route element={<RequireAuth />}>
               <Route element={<AppShell />}>
                 <Route index element={<ProjectsPage />} />

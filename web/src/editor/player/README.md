@@ -152,7 +152,9 @@ Files:
 ## The dev harness (manual QA for C9)
 
 `dev/harness.html` is served by the Vite dev server only (it is not a build input). Open
-`http://localhost:5173/src/editor/player/dev/harness.html`.
+`http://localhost:5173/src/editor/player/dev/harness.html`, or the app route
+`http://localhost:5173/__dev/player` (wired in `app/App.tsx` behind `import.meta.env.DEV`
+with a lazy import, so a production build contains none of it).
 
 - **measure**: a synthesised float WAV with a 1 kHz sine on the left and a position ramp on
   the right. An AudioWorklet taps each deck before and after its gain, and reads back the
